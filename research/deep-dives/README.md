@@ -7,6 +7,10 @@ experiment, source revision or dataset record and check its scope.
 
 ## What changes the design?
 
+Two starting points: [Koenig's measured wind and key data](koenig/README.md)
+for the modern experimental record, and [historical builders](historical-builders.md)
+for what period instruments were intended to do.
+
 | Decision | Evidence and limits |
 | --- | --- |
 | Which wind parameters can we fit? | [Wind evidence](wind-evidence.md) separates instrument tests from lab supply experiments. A pressure drop measured on one trunk is not a preset for every organ. [Dataset verification](dataset-verification.md) identifies simultaneous pressure, key and sound measurements. |
