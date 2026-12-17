@@ -17,8 +17,10 @@ from adding stops with the crescendo wheel. The Klais example's roughly
 50 dB change near 2 kHz is for the latter, not the shutter attenuation.
 The open–closed difference depends on band and measurement position.
 
-**Sign-in lead:** [Miklós et al., Academia.edu](https://www.academia.edu/18418667/Reed_vibration_in_lingual_organ_pipes_without_the_resonators)
-lists 11 pages and 14 figures; only the listing was verified. OpenAlex
+**Recovered:** [Miklós et al., Academia.edu](https://www.academia.edu/18418667/Reed_vibration_in_lingual_organ_pipes_without_the_resonators).
+The 11-page download on Pikachu contains DOI 10.1121/1.1534101, the experimental
+sections, figures and final references. See the [measurement notes](digital/reed.md).
+OpenAlex
 and Semantic Scholar both point to the same [archived EPFL record](https://web.archive.org/web/20200626013118/https://infoscience.epfl.ch/record/80655).
 Its Files tab has no link and the archive index yielded HTML only.
 [Fraunhofer](https://publica.fraunhofer.de/handle/publica/204134) supplied
@@ -64,7 +66,7 @@ records a lower-priority Hammond paper timeout.
 
 ## Acquired files
 
-Eleven PDFs are under `~/Downloads/Schwellwerk/primary-sources/` outside Git.
+Twelve PDFs are under `~/Downloads/Schwellwerk/primary-sources/` outside Git.
 Paths in the original search notes under `recovery/downloads/` refer to the
 same topic folders on Pikachu. From the local PDF directory run
 `sha256sum -c ~/dev/projects/schwellwerk/research/source-recovery/SHA256SUMS`.
@@ -73,5 +75,6 @@ same topic folders on Pikachu. From the local PDF directory run
 - [Five transient and jet studies](flue.md), including Verge's thesis and
   two Castellengo papers. Recorder studies are comparative evidence.
 - [The DAGA 2004 enclosure paper](enclosure.md) and the [2008 article](digital/braasch.md).
+- [Miklós et al. on reed vibration](digital/reed.md).
 - [DAFx 2022 and SMC 2005](synthesis.md): reed modeling and independent
   component analysis. Numerical simulations are not measurements of real pipes.
