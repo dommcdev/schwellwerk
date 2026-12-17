@@ -11,6 +11,18 @@ Two starting points: [Koenig's measured wind and key data](koenig/README.md)
 for the modern experimental record, and [historical builders](historical-builders.md)
 for what period instruments were intended to do.
 
+### Follow-up primary sources and measurements
+
+- [Scandinavian wind systems and DAGA 1999](carlsson.md): the recovered paper
+  reports maximum fluctuations, not a typical percentage to use for every organ.
+- [Jet formation, onset and extinction](transients.md): where the evidence
+  supports separate attack and shutdown models.
+- [Conference proceedings and theses](proceedings.md): alternatives to
+  replaying a fixed sustain.
+- [St. Jakobus room measurements](acoustics.md): analysis of 108 responses,
+  with code, derived results and corrected dataset rights. The 20 dB decay
+  interval is distinct from the extrapolated reverberation time.
+
 | Decision | Evidence and limits |
 | --- | --- |
 | Which wind parameters can we fit? | [Wind evidence](wind-evidence.md) separates instrument tests from lab supply experiments. A pressure drop measured on one trunk is not a preset for every organ. [Dataset verification](dataset-verification.md) identifies simultaneous pressure, key and sound measurements. |
