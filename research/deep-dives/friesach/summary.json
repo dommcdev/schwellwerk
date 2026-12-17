@@ -1,0 +1,19 @@
+{
+  "wav_count": 12148,
+  "wav_ok": 12148,
+  "wav_errors": 0,
+  "directories": 50,
+  "format_counts": {
+    "(2, 'PCM_24', 48000)": 12144,
+    "(2, 'FLOAT', 22050)": 2,
+    "(1, 'FLOAT', 22050)": 2
+  },
+  "loop_file_count": 2277,
+  "loop_region_count": 2277,
+  "odf_attack_pipe_entries": 2392,
+  "odf_rank_sections": 44,
+  "release_entry_total": 9625,
+  "pitch_sample_rows": 220,
+  "pitch_errors": 0,
+  "errors": []
+}

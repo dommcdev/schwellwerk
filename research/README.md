@@ -1,5 +1,8 @@
 # Schwellwerk research
 
+**[Second-pass evidence and corrections](deep-dives/README.md)** — start
+here before relying on numerical claims or implementing the proposals below.
+
 **Start with [the held-pipe experiment](00-first-experiment.md).** Play a
 note, add a chord elsewhere, then let the chord go. What should happen to
 the note you never released? That question connects the organ builder's
