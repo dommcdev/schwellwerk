@@ -23,14 +23,14 @@ use std::time::Instant;
 fn usage() {
     eprintln!(
         "Usage:
-  schwellwerk-cli inspect <organ.organ|organ.Organ_Hauptwerk_xml>
-  schwellwerk-cli bench-release <organ> [max_pipes]
+  schwellwerk-cli inspect <organ.Organ_Hauptwerk_xml>
+  schwellwerk-cli bench-release <organ.Organ_Hauptwerk_xml> [max_pipes]
   schwellwerk-cli bench-wind
   schwellwerk-cli bench-swell
   schwellwerk-cli bench-room
-  schwellwerk-cli bench-stream <organ> [block_frames]
-  schwellwerk-cli render-demo <organ> <output.wav>
-  schwellwerk-cli ab-kit <organ> <out_dir> [seed]
+  schwellwerk-cli bench-stream <organ.Organ_Hauptwerk_xml> [block_frames]
+  schwellwerk-cli render-demo <organ.Organ_Hauptwerk_xml> <output.wav>
+  schwellwerk-cli ab-kit <organ.Organ_Hauptwerk_xml> <out_dir> [seed]
   schwellwerk-cli devices"
     );
 }
@@ -50,7 +50,7 @@ fn cmd_inspect(odf_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         organ.voicing.gain_db, organ.voicing.amplitude_percent
     );
     println!();
-    println!("Sections:    {} total ({} GUI/aux skipped)", report.total_sections, report.gui_or_auxiliary_sections_skipped);
+    println!("Objects:     {} total ({} included XML files)", report.total_objects, report.included_files);
     println!("Manuals:     {}", report.manuals_imported);
     println!("Windchests:  {}", report.windchests_imported);
     println!("Enclosures:  {}", report.enclosures_imported);
@@ -58,12 +58,15 @@ fn cmd_inspect(odf_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     println!("Ranks:       {}", report.ranks_imported);
     println!("Stops:       {}", report.stops_imported);
     println!("Couplers:    {}", report.couplers_imported);
+    println!("Combinations:{}", report.combinations_imported);
+    println!("Perspectives:{} ({:?})", report.perspectives_imported, organ.perspective_names);
     println!(
-        "Pipes:       {} ({} attacks, {} releases, {} borrowed, {} dummy)",
+        "Pipes:       {} ({} attacks, {} releases, {} 3D-pos, {} wind-flow, {} dummy)",
         report.total_pipes,
         report.total_attack_samples,
         report.total_release_samples,
-        report.borrowed_pipes,
+        report.pipes_with_3d_pos,
+        report.pipes_with_wind_flow,
         report.dummy_pipes
     );
     if !report.warnings.is_empty() {

@@ -31,6 +31,8 @@ pub struct Voice {
     pub active: bool,
     pub kind: VoiceKind,
     pub pipe_id: PipeId,
+    /// Microphone perspective index (`0..8`). Only `layer_index == 0` charges the wind chest!
+    pub layer_index: u8,
     pub windchest_id: WindchestId,
     pub sample_id: Option<SampleId>,
     pub stream: Option<StreamHandle>,
@@ -60,6 +62,7 @@ impl Default for Voice {
             active: false,
             kind: VoiceKind::Sustain,
             pipe_id: PipeId { rank: 0, index: 0 },
+            layer_index: 0,
             windchest_id: 1,
             sample_id: None,
             stream: None,
@@ -79,9 +82,11 @@ impl Default for Voice {
 }
 
 impl Voice {
+    #[allow(clippy::too_many_arguments)]
     pub fn start_sustain(
         &mut self,
         pipe_id: PipeId,
+        layer_index: u8,
         windchest_id: WindchestId,
         sample_id: SampleId,
         stream: Option<StreamHandle>,
@@ -91,6 +96,7 @@ impl Voice {
         self.active = true;
         self.kind = VoiceKind::Sustain;
         self.pipe_id = pipe_id;
+        self.layer_index = layer_index;
         self.windchest_id = windchest_id;
         self.sample_id = Some(sample_id);
         self.stream = stream;
@@ -111,6 +117,7 @@ impl Voice {
     pub fn start_release(
         &mut self,
         pipe_id: PipeId,
+        layer_index: u8,
         windchest_id: WindchestId,
         sample_id: SampleId,
         stream: Option<StreamHandle>,
@@ -123,6 +130,7 @@ impl Voice {
         self.active = true;
         self.kind = VoiceKind::Release;
         self.pipe_id = pipe_id;
+        self.layer_index = layer_index;
         self.windchest_id = windchest_id;
         self.sample_id = Some(sample_id);
         self.stream = stream;

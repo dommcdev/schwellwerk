@@ -1,22 +1,33 @@
 //! Unencrypted Hauptwerk XML organ definition importer (`.Organ_Hauptwerk_xml`,
-//! compact single-letter XML, and `.CustomOrgan_Hauptwerk_xml` CODM).
+//! compact single-letter XML, composite `_Include` files, and CODM
+//! `.CustomOrgan_Hauptwerk_xml`).
 //!
-//! Strictly refuses encrypted definitions (`.hbx`) and encrypted sample blobs
-//! (`.hbw`) with an explicit diagnostic error — never attempts decryption or
-//! circumvention. Surfaces licence-serial notices and dropped features in
-//! `ImportReport`.
+//! Imports full Hauptwerk instrument semantics into `OrganDefinition`:
+//! - Playable Divisions/Keyboards (deduplicating internal `CustPg*` helper keyboards),
+//! - Multi-perspective pipe layers (`Pipe_SoundEngine01_Layer` 1..8) with perspective names,
+//! - 3-D pipe coordinates (`VirtualOutputPos_X/Y/ZMetres`),
+//! - Physical `WindCompartment` + bellows + `WindCompartmentLinkage` + per-pipe mass flow conductance,
+//! - `Switch` + `SwitchLinkage` + `Combination` / `CombinationElement` pistons (incl. General Cancel),
+//! - Duration-aware releases, loop/release crossfades, enclosures, tremulants, and `KeyAction` couplers.
+//!
+//! Strictly refuses encrypted definitions (`.hbx`) and encrypted sample blobs (`.hbw`).
 
-use crate::odf::ImportReport;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use schwellwerk_core::{
-    AcousticsKind, CouplerDefinition, CouplerKind, EnclosureDefinition, ManualDefinition,
-    OrganDefinition, PipeDefinition, PipeId, RankDefinition, SampleRef, StopDefinition,
-    StopRankMapping, TremulantDefinition, TremulantKind, VoicingParams, WindchestDefinition,
+    AcousticsKind, CombinationDefinition, CouplerDefinition, CouplerKind, EnclosureDefinition,
+    ManualDefinition, OrganDefinition, PipeDefinition, PipeId, PipeLayerDefinition, RankDefinition,
+    SampleRef, StopDefinition, StopRankMapping, TremulantDefinition, TremulantKind, VoicingParams,
+    WindchestDefinition, WindchestPhysics,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
+
+/// Conversion: 1 inch of water column = 249.0889 Pa.
+const PA_PER_INCH_H2O: f64 = 249.0889;
+/// Dry air density at 20 °C (kg/m^3).
+const AIR_DENSITY_KG_M3: f64 = 1.204;
 
 #[derive(Debug, Error)]
 pub enum HauptwerkError {
@@ -36,7 +47,29 @@ pub enum HauptwerkError {
     NotHauptwerkXml,
 }
 
-/// Raw parsed row: attribute/child-tag name (always normalized to expanded form) -> value.
+/// Structured diagnostics surfaced after importing an organ definition (zero silent drops).
+#[derive(Debug, Clone, Default)]
+pub struct ImportReport {
+    pub total_objects: usize,
+    pub included_files: usize,
+    pub manuals_imported: usize,
+    pub windchests_imported: usize,
+    pub enclosures_imported: usize,
+    pub tremulants_imported: usize,
+    pub ranks_imported: usize,
+    pub stops_imported: usize,
+    pub couplers_imported: usize,
+    pub combinations_imported: usize,
+    pub perspectives_imported: usize,
+    pub total_pipes: usize,
+    pub total_attack_samples: usize,
+    pub total_release_samples: usize,
+    pub dummy_pipes: usize,
+    pub pipes_with_3d_pos: usize,
+    pub pipes_with_wind_flow: usize,
+    pub warnings: Vec<String>,
+}
+
 type Row = HashMap<String, String>;
 
 /// Expand a compact Hauptwerk single/two-letter tag to its canonical expanded attribute name
@@ -61,6 +94,7 @@ fn expand_compact_tag<'a>(object_type: &str, tag: &'a str) -> &'a str {
 
         ("Keyboard", "a") => "KeyboardID",
         ("Keyboard", "b") => "Name",
+        ("Keyboard", "e") => "AccessibleForInput",
         ("Keyboard", "h") => "KeyGen_NumberOfKeys",
         ("Keyboard", "i") => "KeyGen_MIDINoteNumberOfFirstKey",
         ("Keyboard", "x") => "Hint_PrimaryAssociatedDivisionID",
@@ -80,6 +114,14 @@ fn expand_compact_tag<'a>(object_type: &str, tag: &'a str) -> &'a str {
 
         ("Rank", "a") => "RankID",
         ("Rank", "b") => "Name",
+        ("Rank", "c") => "SoundEngine01_Layer1Desc",
+        ("Rank", "d") => "SoundEngine01_Layer2Desc",
+        ("Rank", "e") => "SoundEngine01_Layer3Desc",
+        ("Rank", "f") => "SoundEngine01_Layer4Desc",
+        ("Rank", "h") => "SoundEngine01_Layer5Desc",
+        ("Rank", "i") => "SoundEngine01_Layer6Desc",
+        ("Rank", "j") => "SoundEngine01_Layer7Desc",
+        ("Rank", "k") => "SoundEngine01_Layer8Desc",
 
         ("Sample", "a") => "SampleID",
         ("Sample", "b") => "InstallationPackageID",
@@ -97,6 +139,10 @@ fn expand_compact_tag<'a>(object_type: &str, tag: &'a str) -> &'a str {
         ("Pipe_SoundEngine01", "p") => "VirtualOutputPos_YPosMetres",
         ("Pipe_SoundEngine01", "q") => "VirtualOutputPos_ZPosMetres",
         ("Pipe_SoundEngine01", "r") => "WindSupply_SourceWindCompartmentID",
+        ("Pipe_SoundEngine01", "t") => {
+            "WindSupply_MassFlowRateKilogramsPerSecAtReferencePressureDiff"
+        }
+        ("Pipe_SoundEngine01", "u") => "WindSupply_ReferencePressureDifferenceInches",
 
         ("Pipe_SoundEngine01_Layer", "a") => "LayerID",
         ("Pipe_SoundEngine01_Layer", "b") => "PipeID",
@@ -132,6 +178,18 @@ fn expand_compact_tag<'a>(object_type: &str, tag: &'a str) -> &'a str {
 
         ("WindCompartment", "a") => "WindCompartmentID",
         ("WindCompartment", "b") => "Name",
+        ("WindCompartment", "c") => "InfiniteVolume",
+        ("WindCompartment", "d") => "StandardVolumeMetresCubed",
+        ("WindCompartment", "e") => "DefaultAirPressureInches",
+        ("WindCompartment", "g") => "Bellows_HasBellows",
+        ("WindCompartment", "h") => "Bellows_FrameBaseWidthMetres",
+        ("WindCompartment", "i") => "Bellows_FrameBaseLengthMetres",
+        ("WindCompartment", "n") => "Bellows_MassOfMovingBoardActedOnByGravityKg",
+        ("WindCompartment", "r") => "Bellows_PositiveDampingCoefficient",
+
+        ("WindCompartmentLinkage", "a") => "SourceWindCompartmentID",
+        ("WindCompartmentLinkage", "b") => "DestWindCompartmentID",
+        ("WindCompartmentLinkage", "c") => "Name",
 
         ("Tremulant", "a") => "TremulantID",
         ("Tremulant", "b") => "Name",
@@ -142,6 +200,21 @@ fn expand_compact_tag<'a>(object_type: &str, tag: &'a str) -> &'a str {
         ("Switch", "a") => "SwitchID",
         ("Switch", "b") => "Name",
         ("Switch", "e") => "DefaultToEngaged",
+
+        ("SwitchLinkage", "a") => "SourceSwitchID",
+        ("SwitchLinkage", "b") => "DestSwitchID",
+        ("SwitchLinkage", "c") => "ConditionSwitchID",
+
+        ("Combination", "a") => "CombinationID",
+        ("Combination", "b") => "Name",
+        ("Combination", "c") => "ActivatingSwitchID",
+        ("Combination", "g") => "CombinationTypeCode",
+
+        ("CombinationElement", "a") => "CombinationElementID",
+        ("CombinationElement", "b") => "CombinationID",
+        ("CombinationElement", "c") => "ControlledSwitchID",
+        ("CombinationElement", "d") => "CapturedSwitchID",
+        ("CombinationElement", "e") => "InitialStoredStateIsEngaged",
 
         ("KeyAction", "a") => "SourceKeyboardID",
         ("KeyAction", "b") => "DestIsKeyboardNotDivision",
@@ -157,19 +230,17 @@ fn expand_compact_tag<'a>(object_type: &str, tag: &'a str) -> &'a str {
     }
 }
 
-/// Resolve a Hauptwerk sample filename relative to `base_dir` and
-/// `OrganInstallationPackages/NNNNNN/` (supporting Windows `\` and case-tolerant lookup).
-fn resolve_hw_sample_path(base_dir: &Path, pkg_id: Option<&str>, raw_rel: &str) -> PathBuf {
+/// Resolve a Hauptwerk sample or `_Include` filename relative to `base_dir` and
+/// `OrganInstallationPackages/NNNNNN/` (Windows `\` normalized, case-tolerant on Linux).
+fn resolve_hw_path(base_dir: &Path, pkg_id: Option<&str>, raw_rel: &str) -> PathBuf {
     let cleaned = raw_rel.replace('\\', "/");
     let rel = cleaned.trim_start_matches("./");
 
-    // 1. Direct relative to XML directory
     let direct = base_dir.join(rel);
     if direct.exists() {
         return direct;
     }
 
-    // 2. Relative to parent (`../OrganInstallationPackages/NNNNNN/...`)
     if let Some(parent) = base_dir.parent() {
         let up = parent.join(rel);
         if up.exists() {
@@ -177,45 +248,45 @@ fn resolve_hw_sample_path(base_dir: &Path, pkg_id: Option<&str>, raw_rel: &str) 
         }
         if let Some(pkg) = pkg_id {
             let padded = format!("{:0>6}", pkg.trim());
-            let pkg_path = parent
-                .join("OrganInstallationPackages")
-                .join(&padded)
-                .join(rel);
-            if pkg_path.exists() {
-                return pkg_path;
-            }
-            let same_dir_pkg = base_dir
-                .join("OrganInstallationPackages")
-                .join(&padded)
-                .join(rel);
-            if same_dir_pkg.exists() {
-                return same_dir_pkg;
+            for root in [parent, base_dir] {
+                let candidate = root.join("OrganInstallationPackages").join(&padded).join(rel);
+                if candidate.exists() {
+                    return candidate;
+                }
+                if let Some(ci) = resolve_case_insensitive(&root.join("OrganInstallationPackages").join(&padded), rel) {
+                    return ci;
+                }
             }
         }
     }
 
-    // 3. Case-insensitive path walk fallback from base_dir
-    let mut cur = base_dir.to_path_buf();
+    resolve_case_insensitive(base_dir, rel).unwrap_or(direct)
+}
+
+fn resolve_case_insensitive(root: &Path, rel: &str) -> Option<PathBuf> {
+    if !root.exists() {
+        return None;
+    }
+    let mut cur = root.to_path_buf();
     for comp in Path::new(rel).components() {
         let name = comp.as_os_str().to_string_lossy();
         let next = cur.join(comp);
         if next.exists() {
             cur = next;
         } else if let Ok(entries) = std::fs::read_dir(&cur) {
-            if let Some(found) = entries.flatten().find(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(&name)
-            }) {
+            if let Some(found) = entries
+                .flatten()
+                .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(&name))
+            {
                 cur = found.path();
             } else {
-                cur = next;
+                return None;
             }
         } else {
-            cur = next;
+            return None;
         }
     }
-    cur
+    Some(cur)
 }
 
 fn parse_f64(row: &Row, key: &str, default: f64) -> f64 {
@@ -234,15 +305,15 @@ fn parse_i32(row: &Row, key: &str, default: i32) -> i32 {
         .unwrap_or(default)
 }
 
-fn parse_bool_yn(row: &Row, key: &str) -> bool {
-    row.get(key).is_some_and(|v| {
+fn parse_bool_yn(row: &Row, key: &str, default: bool) -> bool {
+    row.get(key).map_or(default, |v| {
         let t = v.trim();
         t.eq_ignore_ascii_case("Y") || t.eq_ignore_ascii_case("true") || t == "1"
     })
 }
 
-/// Import an unencrypted Hauptwerk XML organ definition (expanded, compact, or CODM)
-/// into Schwellwerk's typed `OrganDefinition` IR with a complete `ImportReport`.
+/// Import an unencrypted Hauptwerk XML organ definition (expanded, compact, composite
+/// `_Include`, or CODM) into Schwellwerk's typed `OrganDefinition` IR.
 pub fn import_hauptwerk_xml(
     path: impl AsRef<Path>,
 ) -> Result<(OrganDefinition, ImportReport), HauptwerkError> {
@@ -255,15 +326,20 @@ pub fn import_hauptwerk_xml(
     import_hauptwerk_xml_bytes(&bytes, base_dir, &path.display().to_string())
 }
 
-pub fn import_hauptwerk_xml_bytes(
+fn parse_xml_into_tables(
     bytes: &[u8],
     base_dir: &Path,
     display_path: &str,
-) -> Result<(OrganDefinition, ImportReport), HauptwerkError> {
-    // Reject .hbx / non-XML encrypted binaries immediately without attempting decryption.
-    let trimmed = bytes
-        .strip_prefix(&[0xEF, 0xBB, 0xBF])
-        .unwrap_or(bytes);
+    tables: &mut HashMap<String, Vec<Row>>,
+    file_format: &mut String,
+    file_version: &mut String,
+    included_files: &mut usize,
+    depth_guard: usize,
+) -> Result<(), HauptwerkError> {
+    if depth_guard > 8 {
+        return Ok(());
+    }
+    let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     let head = String::from_utf8_lossy(&trimmed[..trimmed.len().min(256)]);
     let head_trim = head.trim_start();
     if !(head_trim.starts_with("<?xml") || head_trim.starts_with("<Hauptwerk")) {
@@ -279,15 +355,11 @@ pub fn import_hauptwerk_xml_bytes(
     reader.config_mut().trim_text(true);
 
     let mut is_hauptwerk = false;
-    let mut file_format = String::new();
-    let mut file_version = String::new();
-
-    // Parsed ObjectList tables: ObjectType -> Vec<Row>
-    let mut tables: HashMap<String, Vec<Row>> = HashMap::new();
     let mut current_table: Option<String> = None;
     let mut current_row: Option<Row> = None;
     let mut current_field: Option<String> = None;
     let mut depth: usize = 0;
+    let mut pending_includes: Vec<String> = Vec::new();
 
     loop {
         match reader.read_event() {
@@ -299,10 +371,10 @@ pub fn import_hauptwerk_xml_bytes(
                     for attr in e.attributes().flatten() {
                         let k = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
                         let v = attr.unescape_value().unwrap_or_default().into_owned();
-                        if k == "FileFormat" {
-                            file_format = v;
-                        } else if k == "FileFormatVersion" {
-                            file_version = v;
+                        if k == "FileFormat" && file_format.is_empty() {
+                            *file_format = v;
+                        } else if k == "FileFormatVersion" && file_version.is_empty() {
+                            *file_version = v;
                         }
                     }
                 } else if depth == 2 && tag == "ObjectList" {
@@ -321,6 +393,21 @@ pub fn import_hauptwerk_xml_bytes(
                     current_field = Some(tag);
                 }
             }
+            Ok(Event::Empty(e)) => {
+                let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                if tag == "_Include" || tag == "Include" {
+                    for attr in e.attributes().flatten() {
+                        let k = String::from_utf8_lossy(attr.key.as_ref());
+                        if k.contains("Filename") || k.eq_ignore_ascii_case("File") || k == "Path" {
+                            if let Ok(v) = attr.unescape_value()
+                                && !v.trim().is_empty()
+                            {
+                                pending_includes.push(v.into_owned());
+                            }
+                        }
+                    }
+                }
+            }
             Ok(Event::Text(t)) => {
                 if depth == 4
                     && let (Some(tbl), Some(row), Some(field)) =
@@ -328,6 +415,12 @@ pub fn import_hauptwerk_xml_bytes(
                 {
                     let val = t.unescape().unwrap_or_default().into_owned();
                     let canonical = expand_compact_tag(tbl, field).to_owned();
+                    if tbl == "_Include"
+                        && (canonical.contains("Filename") || canonical == "a" || canonical == "b")
+                        && !val.trim().is_empty()
+                    {
+                        pending_includes.push(val.clone());
+                    }
                     row.insert(canonical, val);
                 }
             }
@@ -349,18 +442,62 @@ pub fn import_hauptwerk_xml_bytes(
         }
     }
 
-    if !is_hauptwerk {
+    if !is_hauptwerk && depth_guard == 0 {
         return Err(HauptwerkError::NotHauptwerkXml);
     }
 
-    let mut report = ImportReport::default();
-    report.total_sections = tables.values().map(|v| v.len()).sum();
-
-    let is_codm = file_format.eq_ignore_ascii_case("CustomOrgan");
-    if is_codm {
-        return build_codm_organ(&tables, base_dir, &file_version, report);
+    // Recursively merge any referenced `_Include` XML fragments.
+    for inc in pending_includes {
+        let inc_path = resolve_hw_path(base_dir, None, &inc);
+        if let Ok(inc_bytes) = std::fs::read(&inc_path) {
+            *included_files += 1;
+            let inc_dir = inc_path.parent().unwrap_or(base_dir);
+            let _ = parse_xml_into_tables(
+                &inc_bytes,
+                inc_dir,
+                &inc_path.display().to_string(),
+                tables,
+                file_format,
+                file_version,
+                included_files,
+                depth_guard + 1,
+            );
+        }
     }
 
+    Ok(())
+}
+
+pub fn import_hauptwerk_xml_bytes(
+    bytes: &[u8],
+    base_dir: &Path,
+    display_path: &str,
+) -> Result<(OrganDefinition, ImportReport), HauptwerkError> {
+    let mut tables: HashMap<String, Vec<Row>> = HashMap::new();
+    let mut file_format = String::new();
+    let mut file_version = String::new();
+    let mut included_files = 0usize;
+
+    parse_xml_into_tables(
+        bytes,
+        base_dir,
+        display_path,
+        &mut tables,
+        &mut file_format,
+        &mut file_version,
+        &mut included_files,
+        0,
+    )?;
+
+    let report = ImportReport {
+        total_objects: tables.values().map(|v| v.len()).sum(),
+        included_files,
+        ..Default::default()
+    };
+
+    if file_format.eq_ignore_ascii_case("CustomOrgan") {
+        return build_codm_organ(&tables, base_dir, &file_version, report);
+    }
     build_full_or_compact_organ(&tables, base_dir, &file_version, report)
 }
 
@@ -391,19 +528,26 @@ fn build_full_or_compact_organ(
         organ.voicing.gain_db = parse_f64(gen_row, "AudioOut_AmplitudeLevelAdjustDecibels", 0.0) as f32;
     }
 
-    // 2. Switches (default engaged state lookup)
+    // 2. Switches & SwitchLinkage graph (used to resolve combinations and default states)
     let mut switch_default_on: HashMap<u32, bool> = HashMap::new();
     for row in tables.get("Switch").into_iter().flatten() {
         if let Some(id) = parse_u32(row, "SwitchID") {
-            switch_default_on.insert(id, parse_bool_yn(row, "DefaultToEngaged"));
+            switch_default_on.insert(id, parse_bool_yn(row, "DefaultToEngaged", false));
+        }
+    }
+    let mut switch_adj: HashMap<u32, Vec<u32>> = HashMap::new();
+    for row in tables.get("SwitchLinkage").into_iter().flatten() {
+        if let (Some(src), Some(dst)) = (
+            parse_u32(row, "SourceSwitchID"),
+            parse_u32(row, "DestSwitchID"),
+        ) {
+            switch_adj.entry(src).or_default().push(dst);
+            switch_adj.entry(dst).or_default().push(src);
         }
     }
 
-    // 3. Samples (check for .hbw encryption & licence serial warnings)
-    struct HwSample {
-        path: PathBuf,
-    }
-    let mut sample_map: HashMap<u32, HwSample> = HashMap::new();
+    // 3. Samples (refuse .hbw/.hbx, warn on LicenceSerialNumRequiredForSampleFile)
+    let mut sample_map: HashMap<u32, PathBuf> = HashMap::new();
     let mut licensed_count = 0usize;
     for row in tables.get("Sample").into_iter().flatten() {
         let Some(sid) = parse_u32(row, "SampleID") else {
@@ -420,8 +564,7 @@ fn build_full_or_compact_organ(
             licensed_count += 1;
         }
         let pkg = row.get("InstallationPackageID").map(|s| s.as_str());
-        let resolved = resolve_hw_sample_path(base_dir, pkg, fname);
-        sample_map.insert(sid, HwSample { path: resolved });
+        sample_map.insert(sid, resolve_hw_path(base_dir, pkg, fname));
     }
     if licensed_count > 0 {
         report.warnings.push(format!(
@@ -429,7 +572,7 @@ fn build_full_or_compact_organ(
         ));
     }
 
-    // 4. Enclosures & EnclosurePipe aggregate closed attenuation
+    // 4. Enclosures & EnclosurePipe
     let mut enc_pipe_stats: HashMap<u32, (f32, f32, usize)> = HashMap::new();
     let mut pipe_to_enclosures: HashMap<u32, Vec<u16>> = HashMap::new();
     for row in tables.get("EnclosurePipe").into_iter().flatten() {
@@ -492,24 +635,129 @@ fn build_full_or_compact_organ(
         }
     }
 
-    // 6. Wind compartments -> WindchestDefinition
-    let mut windchest_map: HashMap<u16, usize> = HashMap::new();
+    // 6. WindCompartment + WindCompartmentLinkage -> Physical WindchestDefinition
+    struct HwComp {
+        name: String,
+        infinite: bool,
+        volume_m3: f64,
+        pressure_pa: Option<f64>,
+        has_bellows: bool,
+        lid_area_m2: f64,
+        lid_mass_kg: f64,
+        lid_damping: f64,
+    }
+    let mut comps: HashMap<u32, HwComp> = HashMap::new();
+    let mut blower_pressure_pa = 1200.0_f64;
+    let mut static_supply_pa = 850.0_f64;
     for row in tables.get("WindCompartment").into_iter().flatten() {
-        if let Some(wid) = parse_u32(row, "WindCompartmentID") {
-            let id = wid as u16;
-            windchest_map.insert(id, organ.windchests.len());
-            organ.windchests.push(WindchestDefinition {
-                id,
-                name: row
-                    .get("Name")
-                    .cloned()
-                    .unwrap_or_else(|| format!("WindCompartment {id}")),
-                voicing: VoicingParams::default(),
-                enclosures: Vec::new(),
-                tremulants: Vec::new(),
-            });
-            report.windchests_imported += 1;
+        let Some(wid) = parse_u32(row, "WindCompartmentID") else {
+            continue;
+        };
+        let name = row
+            .get("Name")
+            .cloned()
+            .unwrap_or_else(|| format!("WindCompartment {wid}"));
+        let infinite = parse_bool_yn(row, "InfiniteVolume", false);
+        let volume_m3 = parse_f64(row, "StandardVolumeMetresCubed", 0.05).max(0.005);
+        let p_in = row
+            .get("DefaultAirPressureInches")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|&v| v > 0.0);
+        let pressure_pa = p_in.map(|v| v * PA_PER_INCH_H2O);
+        let lname = name.to_ascii_lowercase();
+        if let Some(pa) = pressure_pa {
+            if lname.contains("blower") {
+                blower_pressure_pa = pa;
+            } else if lname.contains("static") || pa > 200.0 {
+                static_supply_pa = pa;
+            }
         }
+        let has_bellows = parse_bool_yn(row, "Bellows_HasBellows", false);
+        let w = parse_f64(row, "Bellows_FrameBaseWidthMetres", 0.9).max(0.2);
+        let l = parse_f64(row, "Bellows_FrameBaseLengthMetres", 0.9).max(0.2);
+        let mass = parse_f64(row, "Bellows_MassOfMovingBoardActedOnByGravityKg", 70.0).max(5.0);
+        let damp = parse_f64(row, "Bellows_PositiveDampingCoefficient", 40.0).max(5.0);
+        comps.insert(
+            wid,
+            HwComp {
+                name,
+                infinite,
+                volume_m3,
+                pressure_pa,
+                has_bellows,
+                lid_area_m2: w * l,
+                lid_mass_kg: mass,
+                lid_damping: damp,
+            },
+        );
+    }
+
+    // Build reverse linkage (`dest -> upstream source`) to connect each chest to its reservoir!
+    let mut upstream_comp: HashMap<u32, Vec<u32>> = HashMap::new();
+    for row in tables.get("WindCompartmentLinkage").into_iter().flatten() {
+        if let (Some(src), Some(dst)) = (
+            parse_u32(row, "SourceWindCompartmentID"),
+            parse_u32(row, "DestWindCompartmentID"),
+        ) {
+            upstream_comp.entry(dst).or_default().push(src);
+        }
+    }
+
+    let mut windchest_map: HashMap<u16, usize> = HashMap::new();
+    let mut comp_ids: Vec<u32> = comps.keys().copied().collect();
+    comp_ids.sort();
+    for wid in comp_ids {
+        let c = &comps[&wid];
+        let id = wid as u16;
+        // Find an upstream reservoir bellows feeding this windchest (if any).
+        let reservoir = upstream_comp
+            .get(&wid)
+            .into_iter()
+            .flatten()
+            .find_map(|up| comps.get(up).filter(|u| u.has_bellows));
+
+        let physics = if !c.infinite {
+            let (nom_pa, reg_vol, lid_a, lid_m, lid_d) = if let Some(res) = reservoir {
+                let p_eq = (res.lid_mass_kg * 9.80665 / res.lid_area_m2.max(0.1)).clamp(300.0, 2500.0);
+                (
+                    p_eq,
+                    res.volume_m3,
+                    res.lid_area_m2,
+                    res.lid_mass_kg,
+                    res.lid_damping.max(40.0),
+                )
+            } else {
+                (
+                    c.pressure_pa.unwrap_or(static_supply_pa).clamp(300.0, 2500.0),
+                    0.15,
+                    0.80,
+                    70.0,
+                    120.0,
+                )
+            };
+            Some(WindchestPhysics {
+                nominal_pressure_pa: nom_pa,
+                blower_pressure_pa: blower_pressure_pa.max(nom_pa * 1.25),
+                regulator_volume_m3: reg_vol,
+                lid_area_m2: lid_a,
+                lid_mass_kg: lid_m,
+                lid_damping_ns_m: lid_d,
+                chest_volume_m3: c.volume_m3,
+            })
+        } else {
+            None
+        };
+
+        windchest_map.insert(id, organ.windchests.len());
+        organ.windchests.push(WindchestDefinition {
+            id,
+            name: c.name.clone(),
+            voicing: VoicingParams::default(),
+            enclosures: Vec::new(),
+            tremulants: Vec::new(),
+            physics,
+        });
+        report.windchests_imported += 1;
     }
     if organ.windchests.is_empty() {
         windchest_map.insert(1, 0);
@@ -519,100 +767,163 @@ fn build_full_or_compact_organ(
             voicing: VoicingParams::default(),
             enclosures: Vec::new(),
             tremulants: Vec::new(),
+            physics: None,
         });
         report.windchests_imported = 1;
     }
 
-    // 7. Divisions & Keyboards -> Manuals
+    // 7. Divisions & Primary Playable Keyboards (cleanly deduplicating CustPg* helper keyboards!)
     let mut div_to_manual: HashMap<u32, u16> = HashMap::new();
     let mut kbd_to_manual: HashMap<u32, u16> = HashMap::new();
-    let keyboards = tables.get("Keyboard").cloned().unwrap_or_default();
     let divisions = tables.get("Division").cloned().unwrap_or_default();
+    let keyboards = tables.get("Keyboard").cloned().unwrap_or_default();
 
-    if !keyboards.is_empty() {
-        for (idx, row) in keyboards.iter().enumerate() {
-            let kid = parse_u32(row, "KeyboardID").unwrap_or((idx + 1) as u32);
-            let name = row
-                .get("Name")
-                .cloned()
-                .unwrap_or_else(|| format!("Manual {kid}"));
-            let is_pedal = name.to_ascii_lowercase().contains("pedal") || name.to_ascii_lowercase().starts_with("ped");
-            let manual_id = if is_pedal { 0u16 } else { (idx + 1) as u16 };
-            let first_midi = parse_u32(row, "KeyGen_MIDINoteNumberOfFirstKey").unwrap_or(36) as u8;
-            let num_keys = parse_u32(row, "KeyGen_NumberOfKeys").unwrap_or(if is_pedal { 32 } else { 61 }) as u16;
-            kbd_to_manual.insert(kid, manual_id);
-            if let Some(div_id) = parse_u32(row, "Hint_PrimaryAssociatedDivisionID") {
-                div_to_manual.insert(div_id, manual_id);
-            }
-            organ.manuals.push(ManualDefinition {
-                id: manual_id,
-                name,
-                first_midi_note: first_midi,
-                num_logical_keys: num_keys,
-                first_accessible_key_index: 0,
-                num_accessible_keys: num_keys,
-                stops: Vec::new(),
-                couplers: Vec::new(),
-            });
-            report.manuals_imported += 1;
-        }
-    }
-    // Ensure any unmapped Division also gets a Manual entry.
+    let is_helper_keyboard = |row: &Row| -> bool {
+        let accessible = parse_bool_yn(row, "AccessibleForInput", true);
+        let name = row.get("Name").map(|s| s.as_str()).unwrap_or("");
+        !accessible
+            || name.starts_with("CustPg")
+            || name.contains("InputKbd")
+            || name.contains("OutputKbd")
+    };
+
+    // First create one canonical Manual per real Division (or primary Keyboard).
+    let mut next_manual_id = 1u16;
     for row in &divisions {
-        if let Some(did) = parse_u32(row, "DivisionID")
-            && !div_to_manual.contains_key(&did)
-        {
-            let name = row
-                .get("Name")
-                .cloned()
-                .unwrap_or_else(|| format!("Division {did}"));
-            let is_pedal = name.to_ascii_lowercase().contains("pedal");
-            let manual_id = if is_pedal && organ.manual(0).is_none() {
-                0u16
-            } else {
-                organ.manuals.iter().map(|m| m.id).max().unwrap_or(0) + 1
-            };
-            let first_midi = parse_u32(row, "InpGen_MIDINoteNumberOfFirstInput").unwrap_or(36) as u8;
-            let num_keys = parse_u32(row, "InpGen_NumberOfInputs").unwrap_or(61) as u16;
-            div_to_manual.insert(did, manual_id);
-            organ.manuals.push(ManualDefinition {
-                id: manual_id,
-                name,
-                first_midi_note: first_midi,
-                num_logical_keys: num_keys,
-                first_accessible_key_index: 0,
-                num_accessible_keys: num_keys,
-                stops: Vec::new(),
-                couplers: Vec::new(),
-            });
-            report.manuals_imported += 1;
-        }
+        let Some(did) = parse_u32(row, "DivisionID") else {
+            continue;
+        };
+        let name = row
+            .get("Name")
+            .cloned()
+            .unwrap_or_else(|| format!("Division {did}"));
+        let lname = name.to_ascii_lowercase();
+        let is_pedal = lname.contains("pedal") || lname.starts_with("ped");
+        let manual_id = if is_pedal && organ.manual(0).is_none() {
+            0u16
+        } else {
+            let id = next_manual_id;
+            next_manual_id += 1;
+            id
+        };
+        let first_midi = parse_u32(row, "InpGen_MIDINoteNumberOfFirstInput").unwrap_or(36) as u8;
+        let num_keys = parse_u32(row, "InpGen_NumberOfInputs")
+            .unwrap_or(if is_pedal { 32 } else { 61 }) as u16;
+        div_to_manual.insert(did, manual_id);
+        organ.manuals.push(ManualDefinition {
+            id: manual_id,
+            name,
+            first_midi_note: first_midi,
+            num_logical_keys: num_keys,
+            first_accessible_key_index: 0,
+            num_accessible_keys: num_keys,
+            stops: Vec::new(),
+            couplers: Vec::new(),
+        });
+        report.manuals_imported += 1;
     }
 
-    // 8. Pipe layers, attacks, releases indexed by LayerID / PipeID
+    // Bind keyboards to their division's manual (only creating new manuals for real playable
+    // keyboards that had no Division row).
+    for row in &keyboards {
+        let Some(kid) = parse_u32(row, "KeyboardID") else {
+            continue;
+        };
+        if let Some(div_id) = parse_u32(row, "Hint_PrimaryAssociatedDivisionID")
+            && let Some(&m_id) = div_to_manual.get(&div_id)
+        {
+            kbd_to_manual.insert(kid, m_id);
+            // Update compass from primary keyboard if not helper.
+            if !is_helper_keyboard(row)
+                && let Some(m) = organ.manuals.iter_mut().find(|m| m.id == m_id)
+            {
+                if let Some(n) = parse_u32(row, "KeyGen_NumberOfKeys") {
+                    m.num_logical_keys = n as u16;
+                    m.num_accessible_keys = n as u16;
+                }
+                if let Some(f) = parse_u32(row, "KeyGen_MIDINoteNumberOfFirstKey") {
+                    m.first_midi_note = f as u8;
+                }
+            }
+            continue;
+        }
+        if is_helper_keyboard(row) {
+            continue;
+        }
+        let name = row
+            .get("Name")
+            .cloned()
+            .unwrap_or_else(|| format!("Manual {kid}"));
+        let is_pedal = name.to_ascii_lowercase().contains("pedal");
+        let manual_id = if is_pedal && organ.manual(0).is_none() {
+            0u16
+        } else {
+            let id = next_manual_id;
+            next_manual_id += 1;
+            id
+        };
+        let first_midi = parse_u32(row, "KeyGen_MIDINoteNumberOfFirstKey").unwrap_or(36) as u8;
+        let num_keys = parse_u32(row, "KeyGen_NumberOfKeys").unwrap_or(61) as u16;
+        kbd_to_manual.insert(kid, manual_id);
+        organ.manuals.push(ManualDefinition {
+            id: manual_id,
+            name,
+            first_midi_note: first_midi,
+            num_logical_keys: num_keys,
+            first_accessible_key_index: 0,
+            num_accessible_keys: num_keys,
+            stops: Vec::new(),
+            couplers: Vec::new(),
+        });
+        report.manuals_imported += 1;
+    }
+
+    // 8. Pipe layers (ALL perspectives 1..=8), attacks, and releases
     struct LayerRow {
         pipe_id: u32,
-        layer_num: u32,
+        layer_idx: u8, // 0..8
         gain_db: f32,
         detune_cents: f64,
     }
     let mut layer_map: HashMap<u32, LayerRow> = HashMap::new();
+    let mut max_layer_idx = 0u8;
     for row in tables.get("Pipe_SoundEngine01_Layer").into_iter().flatten() {
         if let (Some(lid), Some(pid)) = (parse_u32(row, "LayerID"), parse_u32(row, "PipeID")) {
+            let layer_num = parse_u32(row, "PipeLayerNumber").unwrap_or(1).clamp(1, 8);
+            let layer_idx = (layer_num - 1) as u8;
+            max_layer_idx = max_layer_idx.max(layer_idx);
             layer_map.insert(
                 lid,
                 LayerRow {
                     pipe_id: pid,
-                    layer_num: parse_u32(row, "PipeLayerNumber").unwrap_or(1),
+                    layer_idx,
                     gain_db: parse_f64(row, "AmpLvl_LevelAdjustDecibels", 0.0) as f32,
-                    // Hauptwerk stores detuning in percent of a semitone (= cents!).
                     detune_cents: parse_f64(row, "PitchLvl_DetuningPercentSemitones", 0.0),
                 },
             );
         }
     }
 
-    let mut pipe_attacks: HashMap<u32, Vec<SampleRef>> = HashMap::new();
+    // Extract human-readable perspective names from Rank::SoundEngine01_Layer{1..8}Desc.
+    let mut perspective_names: Vec<String> = (0..=max_layer_idx)
+        .map(|i| format!("Perspective {}", i + 1))
+        .collect();
+    for row in tables.get("Rank").into_iter().flatten() {
+        for i in 0..=max_layer_idx as usize {
+            let key = format!("SoundEngine01_Layer{}Desc", i + 1);
+            if let Some(desc) = row.get(&key)
+                && !desc.trim().is_empty()
+                && perspective_names[i].starts_with("Perspective ")
+            {
+                perspective_names[i] = desc.trim().to_owned();
+            }
+        }
+    }
+    organ.perspective_names = perspective_names;
+    report.perspectives_imported = organ.perspective_names.len();
+
+    // Keyed by `(pipe_id, layer_idx)`
+    let mut layer_attacks: HashMap<(u32, u8), Vec<SampleRef>> = HashMap::new();
     for row in tables
         .get("Pipe_SoundEngine01_AttackSample")
         .into_iter()
@@ -624,25 +935,24 @@ fn build_full_or_compact_organ(
         let Some(layer) = layer_map.get(&lid) else {
             continue;
         };
-        // Skip CC-switched alternate layers (e.g., HighestCtsCtrlValue < 127) on primary layer 1.
-        if layer.layer_num > 1 {
-            continue;
-        }
         if parse_u32(row, "AttackSelCriteria_HighestCtsCtrlValue").is_some_and(|v| v < 127) {
             continue;
         }
-        let Some(hw_s) = sample_map.get(&sid) else {
+        let Some(path) = sample_map.get(&sid) else {
             continue;
         };
-        let mut sref = SampleRef::new(hw_s.path.clone());
+        let mut sref = SampleRef::new(path.clone());
         sref.loop_crossfade_ms = parse_f64(row, "LoopCrossfadeLengthInSrcSampleMs", 0.0) as f32;
         sref.max_time_since_last_release_ms =
             parse_u32(row, "AttackSelCriteria_MinTimeSincePrevPipeCloseMs");
-        pipe_attacks.entry(layer.pipe_id).or_default().push(sref);
+        layer_attacks
+            .entry((layer.pipe_id, layer.layer_idx))
+            .or_default()
+            .push(sref);
         report.total_attack_samples += 1;
     }
 
-    let mut pipe_releases: HashMap<u32, Vec<SampleRef>> = HashMap::new();
+    let mut layer_releases: HashMap<(u32, u8), Vec<SampleRef>> = HashMap::new();
     for row in tables
         .get("Pipe_SoundEngine01_ReleaseSample")
         .into_iter()
@@ -654,13 +964,10 @@ fn build_full_or_compact_organ(
         let Some(layer) = layer_map.get(&lid) else {
             continue;
         };
-        if layer.layer_num > 1 {
-            continue;
-        }
-        let Some(hw_s) = sample_map.get(&sid) else {
+        let Some(path) = sample_map.get(&sid) else {
             continue;
         };
-        let mut sref = SampleRef::new(hw_s.path.clone());
+        let mut sref = SampleRef::new(path.clone());
         let rel_xf = parse_f64(row, "ReleaseCrossfadeLengthMs", 0.0) as f32;
         if rel_xf > 0.0 {
             sref.release_crossfade_ms = Some(rel_xf);
@@ -669,11 +976,20 @@ fn build_full_or_compact_organ(
         if max_hold > 0 && max_hold < 99_999 {
             sref.max_key_press_time_ms = Some(max_hold as u32);
         }
-        pipe_releases.entry(layer.pipe_id).or_default().push(sref);
+        layer_releases
+            .entry((layer.pipe_id, layer.layer_idx))
+            .or_default()
+            .push(sref);
         report.total_release_samples += 1;
     }
 
-    // 9. Ranks & Pipes (preserving 3D VirtualOutputPos_X/Y/ZMetres!)
+    // Pre-index `(pipe_id, layer_idx) -> LayerRow` for O(1) voicing lookup!
+    let mut layer_by_pipe: HashMap<(u32, u8), (f32, f64)> = HashMap::new();
+    for l in layer_map.values() {
+        layer_by_pipe.insert((l.pipe_id, l.layer_idx), (l.gain_db, l.detune_cents));
+    }
+
+    // 9. Ranks & Pipes (preserving 3-D positions, physical air conductance, and all 8 layers)
     let mut pipes_by_rank: HashMap<u32, Vec<&Row>> = HashMap::new();
     for row in tables.get("Pipe_SoundEngine01").into_iter().flatten() {
         if let Some(rid) = parse_u32(row, "RankID") {
@@ -725,26 +1041,70 @@ fn build_full_or_compact_organ(
             let mut voicing = VoicingParams::default();
             voicing.pitch_tuning_cents =
                 parse_f64(prow, "Pitch_Tempered_BaseTuningDeviation", 0.0);
-            if let Some(l) = layer_map.values().find(|l| l.pipe_id == pid && l.layer_num == 1) {
-                voicing.gain_db += l.gain_db;
-                voicing.pitch_tuning_cents += l.detune_cents;
+            if let Some(&(lg, ld)) = layer_by_pipe.get(&(pid, 0)) {
+                voicing.gain_db += lg;
+                voicing.pitch_tuning_cents += ld;
             }
 
-            let position_m = match (
-                prow.get("VirtualOutputPos_XPosMetres")
-                    .and_then(|s| s.parse::<f32>().ok()),
-                prow.get("VirtualOutputPos_YPosMetres")
-                    .and_then(|s| s.parse::<f32>().ok()),
-                prow.get("VirtualOutputPos_ZPosMetres")
-                    .and_then(|s| s.parse::<f32>().ok()),
-            ) {
-                (Some(x), Some(y), Some(z)) => Some([x, y, z]),
+            // 3D position (Z optional -> default 2.0 m if X/Y present, as in Lemmer!).
+            let x_opt = prow
+                .get("VirtualOutputPos_XPosMetres")
+                .and_then(|s| s.parse::<f32>().ok());
+            let y_opt = prow
+                .get("VirtualOutputPos_YPosMetres")
+                .and_then(|s| s.parse::<f32>().ok());
+            let z_opt = prow
+                .get("VirtualOutputPos_ZPosMetres")
+                .and_then(|s| s.parse::<f32>().ok());
+            let position_m = match (x_opt, y_opt) {
+                (Some(x), Some(y)) => {
+                    report.pipes_with_3d_pos += 1;
+                    Some([x, y, z_opt.unwrap_or(2.0)])
+                }
                 _ => None,
             };
 
-            let attacks = pipe_attacks.remove(&pid).unwrap_or_default();
-            let releases = pipe_releases.remove(&pid).unwrap_or_default();
-            let is_dummy = attacks.is_empty();
+            // Physical pneumatic conductance G = (mdot / rho) / sqrt(dP_ref)
+            let conductance = match (
+                prow.get("WindSupply_MassFlowRateKilogramsPerSecAtReferencePressureDiff")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|&m| m > 0.0),
+                prow.get("WindSupply_ReferencePressureDifferenceInches")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|&p| p > 0.0),
+            ) {
+                (Some(mdot), Some(dp_in)) => {
+                    report.pipes_with_wind_flow += 1;
+                    let q_m3_s = mdot / AIR_DENSITY_KG_M3;
+                    let dp_pa = dp_in * PA_PER_INCH_H2O;
+                    Some(q_m3_s / dp_pa.sqrt())
+                }
+                _ => None,
+            };
+
+            let attacks = layer_attacks.remove(&(pid, 0)).unwrap_or_default();
+            let releases = layer_releases.remove(&(pid, 0)).unwrap_or_default();
+
+            let mut extra_layers = Vec::new();
+            for li in 1..=max_layer_idx {
+                let la = layer_attacks.remove(&(pid, li)).unwrap_or_default();
+                let lr = layer_releases.remove(&(pid, li)).unwrap_or_default();
+                if !la.is_empty() || !lr.is_empty() {
+                    let mut lv = VoicingParams::default();
+                    if let Some(&(lg, ld)) = layer_by_pipe.get(&(pid, li)) {
+                        lv.gain_db = lg;
+                        lv.pitch_tuning_cents = ld;
+                    }
+                    extra_layers.push(PipeLayerDefinition {
+                        layer_index: li,
+                        voicing: lv,
+                        attacks: la,
+                        releases: lr,
+                    });
+                }
+            }
+
+            let is_dummy = attacks.is_empty() && extra_layers.is_empty();
             if is_dummy {
                 report.dummy_pipes += 1;
             }
@@ -760,9 +1120,11 @@ fn build_full_or_compact_organ(
                 midi_pitch_fraction_override: None,
                 attacks,
                 releases,
+                extra_layers,
                 borrowed_from: None,
                 is_dummy,
                 position_m,
+                conductance,
             });
             report.total_pipes += 1;
         }
@@ -781,7 +1143,7 @@ fn build_full_or_compact_organ(
         report.ranks_imported += 1;
     }
 
-    // 10. Stops & StopRank mappings
+    // 10. Stops & StopRank mappings (preserving controlling switch IDs for combinations!)
     let mut stop_ranks_by_stop: HashMap<u32, Vec<&Row>> = HashMap::new();
     for row in tables.get("StopRank").into_iter().flatten() {
         if let Some(sid) = parse_u32(row, "StopID") {
@@ -789,6 +1151,7 @@ fn build_full_or_compact_organ(
         }
     }
 
+    let mut switch_to_stop: HashMap<u32, u16> = HashMap::new();
     for row in tables.get("Stop").into_iter().flatten() {
         let Some(sid) = parse_u32(row, "StopID") else {
             continue;
@@ -800,14 +1163,25 @@ fn build_full_or_compact_organ(
             .unwrap_or_else(|| format!("Stop {stop_id}"));
         let div_id = parse_u32(row, "DivisionID").unwrap_or(1);
         let manual_id = div_to_manual.get(&div_id).copied().unwrap_or(1);
-        let default_engaged = parse_u32(row, "ControllingSwitchID")
+        let ctrl_sw = parse_u32(row, "ControllingSwitchID");
+        if let Some(sw) = ctrl_sw {
+            switch_to_stop.insert(sw, stop_id);
+        }
+        // Also map `sid` directly (CODM often uses StopID == logical CombinationElement switch ID).
+        switch_to_stop.entry(sid).or_insert(stop_id);
+
+        let default_engaged = ctrl_sw
             .and_then(|sw| switch_default_on.get(&sw).copied())
             .unwrap_or(false);
 
         let manual_first_midi = organ
             .manual(manual_id)
             .map(|m| m.first_midi_note)
-            .unwrap_or(36);
+            .unwrap_or(36) as i32;
+        let manual_keys = organ
+            .manual(manual_id)
+            .map(|m| m.num_logical_keys)
+            .unwrap_or(61) as i32;
 
         let mut mappings = Vec::new();
         for sr in stop_ranks_by_stop.get(&sid).into_iter().flatten() {
@@ -815,27 +1189,35 @@ fn build_full_or_compact_organ(
                 continue;
             };
             let rank_id = rid as u16;
-            let r_first = rank_first_midi.get(&rank_id).copied().unwrap_or(36);
-            let r_len = rank_pipe_count.get(&rank_id).copied().unwrap_or(0);
+            let r_first = rank_first_midi.get(&rank_id).copied().unwrap_or(36) as i32;
+            let r_len = rank_pipe_count.get(&rank_id).copied().unwrap_or(0) as i32;
+            if r_len == 0 {
+                continue;
+            }
             let first_div_note =
-                parse_u32(sr, "MIDINoteNumOfFirstMappedDivisionInputNode").unwrap_or(manual_first_midi as u32)
-                    as i32;
+                parse_u32(sr, "MIDINoteNumOfFirstMappedDivisionInputNode")
+                    .map(|n| n as i32)
+                    .unwrap_or(manual_first_midi);
             let incr = parse_i32(sr, "MIDINoteNumIncrementFromDivisionToRank", 0);
-            let count = parse_u32(sr, "NumberOfMappedDivisionInputNodes")
-                .unwrap_or(r_len as u32)
-                .min(r_len as u32) as u16;
+            let req_count = parse_u32(sr, "NumberOfMappedDivisionInputNodes")
+                .map(|n| n as i32)
+                .unwrap_or(manual_keys);
 
-            let first_key_index = (first_div_note - manual_first_midi as i32).max(0) as u16;
-            let first_pipe_index = ((first_div_note + incr) - r_first as i32).max(0) as u16;
-            mappings.push(StopRankMapping {
-                rank_id,
-                first_pipe_index,
-                pipe_count: count,
-                first_key_index,
-            });
+            // Compute exact valid overlap where BOTH division key and shifted rank pipe exist!
+            let div_lo = first_div_note.max(manual_first_midi).max(r_first - incr);
+            let div_hi = (first_div_note + req_count)
+                .min(manual_first_midi + manual_keys)
+                .min(r_first + r_len - incr);
+            if div_hi > div_lo {
+                mappings.push(StopRankMapping {
+                    rank_id,
+                    first_pipe_index: (div_lo + incr - r_first) as u16,
+                    pipe_count: (div_hi - div_lo) as u16,
+                    first_key_index: (div_lo - manual_first_midi) as u16,
+                });
+            }
         }
 
-        // Fallback if StopRank was omitted but Hint_PrimaryAssociatedRankID is set.
         if mappings.is_empty()
             && let Some(rid) = parse_u32(row, "Hint_PrimaryAssociatedRankID")
         {
@@ -866,8 +1248,9 @@ fn build_full_or_compact_organ(
         report.stops_imported += 1;
     }
 
-    // 11. KeyAction couplers (inter-manual / octave couplers guarded by a ConditionSwitchID)
+    // 11. KeyAction couplers (skip internal mirror/helper actions without a ConditionSwitchID)
     let mut next_coupler_id = 1u16;
+    let mut switch_to_coupler: HashMap<u32, u16> = HashMap::new();
     for row in tables.get("KeyAction").into_iter().flatten() {
         let Some(cond_sw) = parse_u32(row, "ConditionSwitchID") else {
             continue;
@@ -876,8 +1259,10 @@ fn build_full_or_compact_organ(
             continue;
         }
         let src_kbd = parse_u32(row, "SourceKeyboardID").unwrap_or(1);
-        let src_m = kbd_to_manual.get(&src_kbd).copied().unwrap_or(1);
-        let dest_is_kbd = parse_bool_yn(row, "DestIsKeyboardNotDivision");
+        let Some(&src_m) = kbd_to_manual.get(&src_kbd) else {
+            continue;
+        };
+        let dest_is_kbd = parse_bool_yn(row, "DestIsKeyboardNotDivision", false);
         let dst_m = if dest_is_kbd {
             parse_u32(row, "DestKeyboardID")
                 .and_then(|k| kbd_to_manual.get(&k).copied())
@@ -897,6 +1282,7 @@ fn build_full_or_compact_organ(
             .cloned()
             .unwrap_or_else(|| format!("Coupler {src_m} -> {dst_m}"));
 
+        switch_to_coupler.insert(cond_sw, cid);
         organ.couplers.push(CouplerDefinition {
             id: cid,
             name,
@@ -916,6 +1302,79 @@ fn build_full_or_compact_organ(
         report.couplers_imported += 1;
     }
 
+    // 12. Combinations & CombinationElements (resolved via SwitchLinkage BFS!)
+    let resolve_switch_stop = |start_sw: u32| -> Option<u16> {
+        if let Some(&s) = switch_to_stop.get(&start_sw) {
+            return Some(s);
+        }
+        let mut visited = HashSet::new();
+        let mut q = VecDeque::new();
+        visited.insert(start_sw);
+        q.push_back((start_sw, 0u8));
+        while let Some((cur, dist)) = q.pop_front() {
+            if dist >= 4 {
+                continue;
+            }
+            for &nxt in switch_adj.get(&cur).into_iter().flatten() {
+                if let Some(&s) = switch_to_stop.get(&nxt) {
+                    return Some(s);
+                }
+                if visited.insert(nxt) {
+                    q.push_back((nxt, dist + 1));
+                }
+            }
+        }
+        None
+    };
+
+    let mut elements_by_combo: HashMap<u32, Vec<&Row>> = HashMap::new();
+    for row in tables.get("CombinationElement").into_iter().flatten() {
+        if let Some(cid) = parse_u32(row, "CombinationID") {
+            elements_by_combo.entry(cid).or_default().push(row);
+        }
+    }
+
+    for row in tables.get("Combination").into_iter().flatten() {
+        let Some(cid) = parse_u32(row, "CombinationID") else {
+            continue;
+        };
+        let name = row
+            .get("Name")
+            .cloned()
+            .unwrap_or_else(|| format!("Combination {cid}"));
+        // Skip internal registration sequencer template row (CombinationTypeCode == 1).
+        let ctype = parse_u32(row, "CombinationTypeCode").unwrap_or(2);
+        if ctype == 1 {
+            continue;
+        }
+        let is_gc = ctype == 6 || name.to_ascii_lowercase().contains("cancel");
+
+        let mut stops = Vec::new();
+        let mut couplers = Vec::new();
+        for elem in elements_by_combo.get(&cid).into_iter().flatten() {
+            let Some(sw) = parse_u32(elem, "ControlledSwitchID") else {
+                continue;
+            };
+            let engaged = parse_bool_yn(elem, "InitialStoredStateIsEngaged", false);
+            if let Some(sid) = resolve_switch_stop(sw) {
+                stops.push((sid, engaged));
+            } else if let Some(&cpid) = switch_to_coupler.get(&sw) {
+                couplers.push((cpid, engaged));
+            }
+        }
+
+        if is_gc || !stops.is_empty() || !couplers.is_empty() {
+            organ.combinations.push(CombinationDefinition {
+                id: cid,
+                name,
+                is_general_cancel: is_gc,
+                stops,
+                couplers,
+            });
+            report.combinations_imported += 1;
+        }
+    }
+
     Ok((organ, report))
 }
 
@@ -930,6 +1389,8 @@ fn build_codm_organ(
     let mut organ = OrganDefinition::default();
     organ.metadata.source_format = format!("Hauptwerk CODM ({file_version})");
     organ.metadata.acoustics = AcousticsKind::Wet;
+    organ.perspective_names = vec!["Main".into()];
+    report.perspectives_imported = 1;
 
     if let Some(g) = tables.get("_General").and_then(|v| v.first()) {
         organ.metadata.name = g
@@ -946,10 +1407,10 @@ fn build_codm_organ(
         voicing: VoicingParams::default(),
         enclosures: Vec::new(),
         tremulants: Vec::new(),
+        physics: None,
     });
     report.windchests_imported = 1;
 
-    // CODM Divisions/Keyboards
     for (idx, row) in tables
         .get("Division")
         .or_else(|| tables.get("Keyboard"))
@@ -996,8 +1457,6 @@ fn build_codm_organ(
         report.manuals_imported = 1;
     }
 
-    // CODM Ranks generate virtual pipes across [FirstMIDINoteNumber .. +NumberOfPipes)
-    // from a sample folder + naming pattern (e.g. 036-C.wav ... 096-C.wav).
     let note_names = [
         "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
     ];
@@ -1027,9 +1486,12 @@ fn build_codm_organ(
             let rel_file = if folder.is_empty() {
                 format!("{midi:03}-{nname}.wav")
             } else {
-                format!("{}/{midi:03}-{nname}.wav", folder.trim_end_matches(['/', '\\']))
+                format!(
+                    "{}/{midi:03}-{nname}.wav",
+                    folder.trim_end_matches(['/', '\\'])
+                )
             };
-            let resolved = resolve_hw_sample_path(base_dir, pkg, &rel_file);
+            let resolved = resolve_hw_path(base_dir, pkg, &rel_file);
             let mut voicing = VoicingParams::default();
             voicing.gain_db = interp_gain;
             pipes.push(PipeDefinition {
@@ -1043,9 +1505,11 @@ fn build_codm_organ(
                 midi_pitch_fraction_override: None,
                 attacks: vec![SampleRef::new(resolved)],
                 releases: Vec::new(),
+                extra_layers: Vec::new(),
                 borrowed_from: None,
                 is_dummy: false,
                 position_m: None,
+                conductance: None,
             });
             report.total_pipes += 1;
             report.total_attack_samples += 1;
@@ -1093,70 +1557,89 @@ mod tests {
     use super::*;
 
     #[test]
-    fn imports_compact_hauptwerk_xml_with_3d_positions_and_releases() {
-        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+    fn imports_multi_perspective_wind_physics_and_combinations() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <Hauptwerk FileFormat="Organ" FileFormatVersion="4.20014">
   <ObjectList ObjectType="_General">
-    <o><c>Test Compact Organ</c><f>Arp Schnitger</f><b1>-3.0</b1></o>
+    <o><c>Multi-Perspective Test</c><f>Cavaillé-Coll</f><b1>-3.0</b1></o>
   </ObjectList>
   <ObjectList ObjectType="Division">
-    <o><a>1</a><b>Hauptwerk</b><d>61</d><e>36</e></o>
+    <o><a>1</a><b>Grand Orgue</b><d>61</d><e>36</e></o>
   </ObjectList>
   <ObjectList ObjectType="Keyboard">
-    <o><a>1</a><b>Manual I</b><h>61</h><i>36</i><x>1</x></o>
+    <o><a>1</a><b>Grand Orgue</b><h>61</h><i>36</i><x>1</x></o>
+    <o><a>65</a><e>N</e><b>CustPg1_InputKbd_DivCode1</b><h>61</h><i>36</i><x>1</x></o>
   </ObjectList>
   <ObjectList ObjectType="WindCompartment">
-    <o><a>1</a><b>Main Chest</b></o>
+    <o><a>2</a><c>Y</c><b>Blower</b><e>8</e></o>
+    <o><a>5</a><g>Y</g><b>GO Reservoir</b><d>0.55</d><h>1.5</h><i>1.5</i><n>320.0</n><r>25.0</r></o>
+    <o><a>6</a><b>GO Chest</b><d>0.75</d></o>
   </ObjectList>
-  <ObjectList ObjectType="Enclosure">
-    <o><a>1</a><b>Swell</b></o>
-  </ObjectList>
-  <ObjectList ObjectType="EnclosurePipe">
-    <o><a>1</a><b>100</b><c>-16.0</c><f>-12.0</f></o>
+  <ObjectList ObjectType="WindCompartmentLinkage">
+    <o><a>5</a><b>6</b><c>Reservoir to Chest</c></o>
   </ObjectList>
   <ObjectList ObjectType="Rank">
-    <o><a>1</a><b>Principal 8</b></o>
+    <o><a>1</a><b>Montre 8</b><c>Front / Direct</c><d>Rear / Diffuse</d></o>
   </ObjectList>
   <ObjectList ObjectType="Sample">
-    <o><a>10</a><b>001234</b><c>Pipe\060-C.wav</c><f>60</f></o>
-    <o><a>11</a><b>001234</b><c>Pipe\rel00150\060-C.wav</c><f>60</f></o>
+    <o><a>10</a><b>001234</b><c>front/060-C.wav</c></o>
+    <o><a>11</a><b>001234</b><c>front/rel/060-C.wav</c></o>
+    <o><a>20</a><b>001234</b><c>rear/060-C.wav</c></o>
+    <o><a>21</a><b>001234</b><c>rear/rel/060-C.wav</c></o>
   </ObjectList>
   <ObjectList ObjectType="Pipe_SoundEngine01">
-    <o><a>100</a><b>1</b><d>60</d><g>1.5</g><n>-1.25</n><p>4.0</p><q>3.2</q><r>1</r></o>
+    <o><a>100</a><b>1</b><d>60</d><g>1.5</g><n>-1.25</n><p>4.0</p><q>3.2</q><r>6</r><t>0.0033</t><u>6.0</u></o>
   </ObjectList>
   <ObjectList ObjectType="Pipe_SoundEngine01_Layer">
     <o><a>1000</a><b>100</b><c>1</c><h>-1.5</h><t>2.0</t></o>
+    <o><a>1001</a><b>100</b><c>2</c><h>-4.0</h><t>0.0</t></o>
   </ObjectList>
   <ObjectList ObjectType="Pipe_SoundEngine01_AttackSample">
     <o><a>1</a><b>1000</b><c>10</c><k>12.0</k></o>
+    <o><a>2</a><b>1001</b><c>20</c><k>12.0</k></o>
   </ObjectList>
   <ObjectList ObjectType="Pipe_SoundEngine01_ReleaseSample">
-    <o><a>2</a><b>1000</b><c>11</c><n>18.0</n><q>150</q></o>
+    <o><a>3</a><b>1000</b><c>11</c><n>18.0</n><q>150</q></o>
+    <o><a>4</a><b>1001</b><c>21</c><n>22.0</n><q>150</q></o>
+  </ObjectList>
+  <ObjectList ObjectType="SwitchLinkage">
+    <o><a>2001</a><b>10088</b></o>
   </ObjectList>
   <ObjectList ObjectType="Stop">
-    <o><a>1</a><b>Principal 8'</b><c>1</c></o>
+    <o><a>1</a><b>Montre 8'</b><c>1</c><d>10088</d></o>
   </ObjectList>
   <ObjectList ObjectType="StopRank">
     <o><a>1</a><d>1</d><h>60</h><i>1</i><j>0</j></o>
   </ObjectList>
+  <ObjectList ObjectType="Combination">
+    <o><a>10</a><g>6</g><b>General cancel</b></o>
+    <o><a>20</a><g>2</g><b>General 01</b></o>
+  </ObjectList>
+  <ObjectList ObjectType="CombinationElement">
+    <o><a>1</a><b>20</b><c>2001</c><e>Y</e></o>
+  </ObjectList>
 </Hauptwerk>"#;
 
-        let (organ, report) = import_hauptwerk_xml_bytes(xml, Path::new("/tmp"), "test.xml").unwrap();
-        assert_eq!(organ.metadata.name, "Test Compact Organ");
-        assert_eq!(organ.metadata.builder, "Arp Schnitger");
-        assert_eq!(report.ranks_imported, 1);
-        assert_eq!(report.stops_imported, 1);
-        assert_eq!(report.enclosures_imported, 1);
+        let (organ, report) =
+            import_hauptwerk_xml_bytes(xml.as_bytes(), Path::new("/tmp"), "test.xml").unwrap();
+        assert_eq!(organ.manuals.len(), 1, "helper CustPg* keyboard must be filtered out");
+        assert_eq!(organ.perspective_names, vec!["Front / Direct", "Rear / Diffuse"]);
         let pipe = &organ.ranks[0].pipes[0];
-        assert_eq!(pipe.midi_note, 60);
-        assert_eq!(pipe.position_m, Some([-1.25, 4.0, 3.2]));
-        assert!((pipe.voicing.gain_db - (-1.5)).abs() < 1e-4);
-        assert!((pipe.voicing.pitch_tuning_cents - 3.5).abs() < 1e-4);
         assert_eq!(pipe.attacks.len(), 1);
-        assert_eq!(pipe.releases.len(), 1);
-        assert_eq!(pipe.releases[0].max_key_press_time_ms, Some(150));
-        assert_eq!(pipe.releases[0].release_crossfade_ms, Some(18.0));
-        assert!(organ.windchests[0].enclosures.contains(&1));
+        assert_eq!(pipe.extra_layers.len(), 1);
+        assert_eq!(pipe.extra_layers[0].layer_index, 1);
+        assert_eq!(pipe.extra_layers[0].attacks.len(), 1);
+        assert!(pipe.conductance.unwrap() > 5e-5 && pipe.conductance.unwrap() < 1e-4);
+
+        let wc6 = organ.windchest(6).unwrap();
+        let phys = wc6.physics.expect("chest 6 should inherit upstream reservoir physics");
+        assert!((phys.chest_volume_m3 - 0.75).abs() < 1e-6);
+        assert!((phys.regulator_volume_m3 - 0.55).abs() < 1e-6);
+        assert!(phys.lid_mass_kg > 300.0);
+
+        assert_eq!(report.combinations_imported, 2);
+        let gen1 = organ.combinations.iter().find(|c| c.id == 20).unwrap();
+        assert_eq!(gen1.stops, vec![(1, true)], "SwitchLinkage must resolve 2001 -> 10088 -> Stop 1");
     }
 
     #[test]

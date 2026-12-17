@@ -13,8 +13,8 @@
    - derived from primary acoustic literature or measured datasets (Koenig 2026 wind data, MusicSphere St. Jakobus paired room/pipe captures, Braasch 2008 & Dal Moro 2023 swell-box acoustics, Verge 1995 / Castellengo / Woolley 2006 onset/action dynamics),
    - **strictly non-destructive when bypassed** (bit-clean reference playback of existing sample sets first), and
    - backed by automated quantitative tests (stopband alias rejection, continuous pitch accuracy, release seam cross-correlation & RMS dip, wind RMSE in Pa, room decay/early-energy error, p99.99 callback latency).
-4. **Two-track realism strategy:**
-   - *Track 1 (Immediate):* Load GrandOrgue `.organ` / `.orgue` and unencrypted Hauptwerk XML cleanly, playing existing sample sets with measurably superior resampling, release alignment, streaming/RAM efficiency, and console ergonomics.
+4. **Hauptwerk-first realism strategy:**
+   - *Track 1 (Primary):* Load unencrypted Hauptwerk XML (`*.Organ_Hauptwerk_xml`, compact/expanded/composite `_Include`, and CODM `*.CustomOrgan_Hauptwerk_xml`) directly, unlocking Hauptwerk's richer physical metadata (3-D pipe coordinates, up to 8 phase-locked microphone perspectives, physical `WindCompartment` + bellows + per-pipe mass flow rates, per-pipe enclosures, and `SwitchLinkage` / `Combination` pistons).
    - *Track 2 (Next-gen realism):* Support a native, versioned Schwellwerk organ IR (`OrganDefinition`) carrying explicit pipe/chest/wind-network topology, dry/multi-perspective metadata, spatial coordinates, and SRIR room routing — enabling causal wind modeling, dry-source enclosures/tremulants, and persistent distributed room acoustics without double ambience.
 
 ---
@@ -97,9 +97,9 @@ Structured directly on the verified cavity-and-channel topology from Villegas Cu
 - **Tremulant:** Supports both recorded wave-tremulant sample selection and causal pressure-driven modulation sharing one clock per tremulant mechanism with smooth startup/shutdown ramps and zero note retriggering.
 
 ### 3.6 Formats & Importer (`schwellwerk-formats`)
-- **WAV/RIFF reader:** Strict chunk-boundary-validated reader parsing `fmt `, `data`, `smpl` (all loop tuples, MIDI unity note, MIDI pitch fraction), and `cue ` (release marker offsets), supporting PCM 8/16/24-bit and 32-bit float, mono/stereo/multichannel.
-- **GrandOrgue `.organ` parser:** Handles ISO-8859-1 and UTF-8-with-BOM, `;` comments, `[Organ]`, `[ManualNNN]`, `[WindchestGroupNNN]`, `[EnclosureNNN]`, `[TremulantNNN]`, `[StopNNN]` (inline and `[RankNNN]` references, `REF:mm:ss:pp` borrowing, `DUMMY`), `[CouplerNNN]`, per-pipe `PipeNNN`, `AttackCount`, `ReleaseCount`, `MaxKeyPressTime`, `MaxTimeSinceLastRelease`, `IsTremulant`, loop/crossfade overrides, and 4-level multiplicative/additive voicing inheritance (`Organ × Windchest × Rank × Pipe` for `AmplitudeLevel`, summed for `Gain` dB and `PitchTuning`/`PitchCorrection`).
-- **Explicit `ImportReport`:** Every unsupported or defaulted key is counted and surfaced — zero silent drops.
+- **WAV/RIFF reader & frame-range streamer:** Strict chunk-boundary-validated reader parsing `fmt `, `data`, `smpl` (all loop tuples, MIDI unity note, MIDI pitch fraction), and `cue ` (release marker offsets), supporting PCM 8/16/24/32-bit and 32-bit float, mono/stereo/multichannel, plus header-only scanning and zero-alloc frame-range streaming.
+- **Unencrypted Hauptwerk XML importer (`hauptwerk.rs`):** Handles expanded, compact single-letter, composite `_Include`, and CODM definitions, extracting playable divisions/keyboards, all 8 microphone perspective layers, 3-D pipe coordinates, physical `WindCompartment` + bellows + per-pipe mass flow conductance, `SwitchLinkage` + `Combination` pistons, duration-aware releases, enclosures, tremulants, and `KeyAction` couplers — while strictly refusing encrypted `.hbx`/`.hbw` files.
+- **Explicit `ImportReport`:** Every imported object, 3-D position, wind-flow pipe, and licence/compatibility warning is counted and surfaced — zero silent drops.
 
 ---
 

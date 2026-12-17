@@ -241,6 +241,60 @@ impl ConsoleState {
         self.reconcile_pipes(organ)
     }
 
+    /// Recall a combination piston (`CombinationDefinition`), applying its stored
+    /// stop/coupler states (or performing general cancel) and reconciling pipes.
+    pub fn recall_combination(
+        &mut self,
+        organ: &OrganDefinition,
+        combo_id: u32,
+    ) -> Vec<ConsoleAction> {
+        let Some(combo) = organ.combinations.iter().find(|c| c.id == combo_id) else {
+            return Vec::new();
+        };
+        if combo.is_general_cancel {
+            return self.general_cancel(organ);
+        }
+        for &(sid, on) in &combo.stops {
+            if on {
+                self.stops_engaged.insert(sid);
+            } else {
+                self.stops_engaged.remove(&sid);
+            }
+        }
+        for &(cid, on) in &combo.couplers {
+            if on {
+                self.couplers_engaged.insert(cid);
+            } else {
+                self.couplers_engaged.remove(&cid);
+            }
+        }
+        self.reconcile_pipes(organ)
+    }
+
+    /// Capture the current stop/coupler registration into a combination preset.
+    pub fn capture_combination(
+        &self,
+        organ: &OrganDefinition,
+        combo_id: u32,
+        name: String,
+    ) -> CombinationDefinition {
+        CombinationDefinition {
+            id: combo_id,
+            name,
+            is_general_cancel: false,
+            stops: organ
+                .stops
+                .iter()
+                .map(|s| (s.id, self.stops_engaged.contains(&s.id)))
+                .collect(),
+            couplers: organ
+                .couplers
+                .iter()
+                .map(|c| (c.id, self.couplers_engaged.contains(&c.id)))
+                .collect(),
+        }
+    }
+
     /// Handle transport disconnect for a specific MIDI device:
     /// - Synthesizes note-offs ONLY for keys held by `device` (leaving other
     ///   devices' overlapping notes untouched).
@@ -458,9 +512,11 @@ mod tests {
                 midi_pitch_fraction_override: None,
                 attacks: vec![SampleRef::new(PathBuf::from(format!("pipe_{i}.wav")))],
                 releases: Vec::new(),
+                extra_layers: Vec::new(),
                 borrowed_from: None,
                 is_dummy: false,
                 position_m: None,
+                conductance: None,
             });
         }
         let rank1 = RankDefinition {
@@ -477,6 +533,7 @@ mod tests {
                 ..Default::default()
             },
             voicing: VoicingParams::default(),
+            perspective_names: Vec::new(),
             manuals: vec![
                 ManualDefinition {
                     id: 1,
@@ -505,6 +562,7 @@ mod tests {
                 voicing: VoicingParams::default(),
                 enclosures: vec![1],
                 tremulants: Vec::new(),
+                physics: None,
             }],
             enclosures: vec![EnclosureDefinition {
                 id: 1,
@@ -607,6 +665,7 @@ mod tests {
                     default_engaged: false,
                 },
             ],
+            combinations: Vec::new(),
         }
     }
 

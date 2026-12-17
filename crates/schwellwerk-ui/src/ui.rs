@@ -37,16 +37,14 @@ pub fn kit(dark: bool) -> &'static Kit {
 pub fn open_organ_dialog(tx: &mut Tx) {
     let dir = std::env::var("HOME")
         .ok()
-        .map(|h| PathBuf::from(h).join("programs/GrandOrgue/Organs"))
+        .map(|h| PathBuf::from(h).join("programs/GrandOrgue/Organs/Hauptwerk"))
         .filter(|d| d.is_dir());
     let options = rune::FileDialogOptions {
-        title: "Open Organ Definition".into(),
+        title: "Open Hauptwerk Organ Definition".into(),
         directory: dir,
         ..Default::default()
     }
-    .filter("Organs (GO & Hauptwerk)", &["organ", "Organ_Hauptwerk_xml", "CustomOrgan_Hauptwerk_xml", "xml"])
-    .filter("GrandOrgue Organs", &["organ"])
-    .filter("Hauptwerk XML", &["Organ_Hauptwerk_xml", "CustomOrgan_Hauptwerk_xml", "xml"]);
+    .filter("Hauptwerk Organ XML", &["Organ_Hauptwerk_xml", "CustomOrgan_Hauptwerk_xml", "xml"]);
     tx.open_file(options, |s: &mut AppState, result, _tx| {
         if let Ok(Some(path)) = result {
             s.start_load_organ(path);
@@ -69,7 +67,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| {
                         let l = e.to_ascii_lowercase();
-                        l == "organ" || l == "xml" || l.contains("hauptwerk")
+                        l == "xml" || l.contains("hauptwerk")
                     })
             }) {
                 s.start_load_organ(p.clone());
@@ -392,10 +390,68 @@ fn console_view(s: &AppState, k: &Kit) -> El {
         );
     }
 
-    // 3. Interactive Test Keyboard Strip (also driven by A W S E D F T G Y H U J K!)
+    // 3. Multi-Perspective Microphone Mixer (shown whenever organ has >1 perspective layer)
+    let mut persp_row = row().w_full().gap(14.0).flex_wrap();
+    if organ.perspective_names.len() > 1 {
+        for (li, pname) in organ.perspective_names.iter().enumerate().take(8) {
+            let g = s.perspective_gains[li];
+            let layer_idx = li as u8;
+            let slider = Slider::new(format!("persp-{li}"), g * 100.0)
+                .range(0.0..=150.0)
+                .step(1.0)
+                .label(pname.clone())
+                .hide_label()
+                .width(140.0)
+                .value_text(format!("{:.0}%", g * 100.0))
+                .on_change(move |s: &mut AppState, v: f32, _done: bool| {
+                    s.set_perspective_gain(layer_idx, v / 100.0);
+                })
+                .build(k);
+            persp_row = persp_row.child(
+                row()
+                    .key(format!("persp-box-{li}"))
+                    .px(12.0)
+                    .py(8.0)
+                    .gap(10.0)
+                    .center_y()
+                    .radius(8.0)
+                    .fill(k.c.surface_raised_base)
+                    .border(1.0, k.c.border_weak)
+                    .child(text(pname.clone()).font(k.ty.text_small_medium).color(k.c.text_base))
+                    .child(slider)
+                    .child(
+                        text(format!("{:.0}%", g * 100.0))
+                            .font(k.ty.text_small)
+                            .color(k.c.text_muted)
+                            .min_w(38.0),
+                    ),
+            );
+        }
+    }
+
+    // 4. Combination Pistons (General Cancel + first 12 Generals/Divisionals)
+    let mut piston_row = row().w_full().gap(6.0).flex_wrap().center_y();
+    for combo in organ.combinations.iter().take(13) {
+        let cid = combo.id;
+        let variant = if combo.is_general_cancel {
+            ButtonVariant::Danger
+        } else {
+            ButtonVariant::Neutral
+        };
+        piston_row = piston_row.child(
+            Button::new(combo.name.clone())
+                .control_size(ControlSize::Small)
+                .variant(variant)
+                .on_press(move |s: &mut AppState| s.recall_combination(cid))
+                .build(k)
+                .key(format!("piston-{cid}")),
+        );
+    }
+
+    // 5. Interactive Test Keyboard Strip (also driven by A W S E D F T G Y H U J K!)
     let kb = keyboard_strip(s, k);
 
-    let mut content = col().w_full().px(24.0).py(20.0).gap(20.0);
+    let mut content = col().w_full().px(24.0).py(20.0).gap(18.0);
     if let Some(err) = &s.error_message {
         content = content.child(banner(k, err, true));
     } else if let Some(msg) = &s.status_message {
@@ -403,6 +459,12 @@ fn console_view(s: &AppState, k: &Kit) -> El {
     }
     if !organ.enclosures.is_empty() {
         content = content.child(enc_row);
+    }
+    if organ.perspective_names.len() > 1 {
+        content = content.child(persp_row);
+    }
+    if !organ.combinations.is_empty() {
+        content = content.child(piston_row);
     }
     content = content.child(columns);
 
@@ -541,12 +603,12 @@ fn welcome_view(s: &AppState, k: &Kit) -> El {
                 .color(k.c.text_base),
         )
         .child(
-            text("Open a GrandOrgue .organ file or drop it onto this window.")
+            text("Open an unencrypted Hauptwerk .Organ_Hauptwerk_xml file or drop it onto this window.")
                 .font(k.ty.body)
                 .color(k.c.text_muted),
         )
         .child(
-            Button::new("Choose .organ File…")
+            Button::new("Choose Hauptwerk XML…")
                 .variant(ButtonVariant::Submit)
                 .on_press(|_s: &mut AppState, tx: &mut Tx| open_organ_dialog(tx))
                 .build(k)

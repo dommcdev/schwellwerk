@@ -120,11 +120,20 @@ impl LoadedSample {
     }
 }
 
-/// All attack and release layers loaded for one physical `PipeId`.
+/// One loaded microphone perspective (`layer_index 0..8`) of a physical pipe.
 #[derive(Debug, Default)]
-pub struct LoadedPipeSamples {
+pub struct LoadedPipeLayer {
+    pub layer_index: u8,
+    pub linear_gain: f32,
+    pub pitch_cents: f64,
     pub attacks: Vec<SampleId>,
     pub releases: Vec<SampleId>,
+}
+
+/// All perspective layers loaded for one physical `PipeId`.
+#[derive(Debug, Default)]
+pub struct LoadedPipeSamples {
+    pub layers: Vec<LoadedPipeLayer>,
 }
 
 /// Deduplicated sample bank keyed by physical `PipeId` and indexed by `SampleId`.
@@ -207,13 +216,39 @@ impl SampleBank {
         }
 
         let mut loaded = LoadedPipeSamples::default();
-        for sref in &phys.attacks {
-            let id = self.load_sample_ref(sref, false)?;
-            loaded.attacks.push(id);
+        if !phys.attacks.is_empty() || !phys.releases.is_empty() {
+            let mut l0 = LoadedPipeLayer {
+                layer_index: 0,
+                linear_gain: 1.0,
+                pitch_cents: 0.0,
+                attacks: Vec::new(),
+                releases: Vec::new(),
+            };
+            for sref in &phys.attacks {
+                l0.attacks.push(self.load_sample_ref(sref, false)?);
+            }
+            for sref in &phys.releases {
+                l0.releases.push(self.load_sample_ref(sref, true)?);
+            }
+            loaded.layers.push(l0);
         }
-        for sref in &phys.releases {
-            let id = self.load_sample_ref(sref, true)?;
-            loaded.releases.push(id);
+        for extra in &phys.extra_layers {
+            let mut lx = LoadedPipeLayer {
+                layer_index: extra.layer_index.min(7),
+                linear_gain: extra.voicing.linear_gain(),
+                pitch_cents: extra.voicing.total_pitch_cents(),
+                attacks: Vec::new(),
+                releases: Vec::new(),
+            };
+            for sref in &extra.attacks {
+                lx.attacks.push(self.load_sample_ref(sref, false)?);
+            }
+            for sref in &extra.releases {
+                lx.releases.push(self.load_sample_ref(sref, true)?);
+            }
+            if !lx.attacks.is_empty() || !lx.releases.is_empty() {
+                loaded.layers.push(lx);
+            }
         }
         self.pipes.insert(phys.id, loaded);
         Ok(())

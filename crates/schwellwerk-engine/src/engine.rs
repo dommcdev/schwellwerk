@@ -107,6 +107,8 @@ pub struct OrganEngine {
     wind_branches: BTreeMap<WindchestId, WindDeltaTracker>,
     enclosures: BTreeMap<EnclosureId, SwellBoxProcessor>,
     room: SpatialRoomEngine,
+    /// Per-perspective mixer gains (`0.0..=2.0`, indexed by `layer_index 0..8`).
+    pub perspective_gains: [f32; 8],
     /// Reusable per-windchest scratch buffers (zero allocation in `render_block`).
     scratch_l: Vec<f32>,
     scratch_r: Vec<f32>,
@@ -136,7 +138,21 @@ impl OrganEngine {
 
         let mut wind_branches = BTreeMap::new();
         for wc in &organ.windchests {
-            wind_branches.insert(wc.id, WindDeltaTracker::new(WindBranchParams::default()));
+            let params = if let Some(phys) = wc.physics {
+                WindBranchParams {
+                    nominal_pressure_pa: phys.nominal_pressure_pa,
+                    blower_pressure_pa: phys.blower_pressure_pa,
+                    regulator_volume_m3: phys.regulator_volume_m3,
+                    lid_area_m2: phys.lid_area_m2,
+                    lid_mass_kg: phys.lid_mass_kg,
+                    lid_damping_ns_m: phys.lid_damping_ns_m,
+                    chest_volume_m3: phys.chest_volume_m3,
+                    ..WindBranchParams::default()
+                }
+            } else {
+                WindBranchParams::default()
+            };
+            wind_branches.insert(wc.id, WindDeltaTracker::new(params));
         }
         if wind_branches.is_empty() {
             wind_branches.insert(1, WindDeltaTracker::new(WindBranchParams::default()));
@@ -176,6 +192,7 @@ impl OrganEngine {
             wind_branches,
             enclosures,
             room,
+            perspective_gains: [1.0; 8],
             scratch_l: vec![0.0; 2048],
             scratch_r: vec![0.0; 2048],
             dir_l: vec![0.0; 2048],
@@ -197,6 +214,17 @@ impl OrganEngine {
     pub fn set_coupler(&mut self, coupler: CouplerId, engaged: bool) {
         let actions = self.console.set_coupler(&self.organ, coupler, engaged);
         self.apply_actions(&actions);
+    }
+
+    pub fn recall_combination(&mut self, combo_id: u32) {
+        let actions = self.console.recall_combination(&self.organ, combo_id);
+        self.apply_actions(&actions);
+    }
+
+    pub fn set_perspective_gain(&mut self, layer: u8, gain: f32) {
+        if (layer as usize) < self.perspective_gains.len() {
+            self.perspective_gains[layer as usize] = gain.clamp(0.0, 2.0);
+        }
     }
 
     pub fn key_down(&mut self, device: DeviceId, manual: ManualId, midi_note: u8, velocity: u8) {
@@ -283,15 +311,6 @@ impl OrganEngine {
     }
 
     fn trigger_pipe_on(&mut self, pipe_id: PipeId, velocity: u8) {
-        let Some(loaded) = self.samples.get(pipe_id) else {
-            return;
-        };
-        let Some(attack_id) = select_attack(&self.samples, &loaded.attacks, velocity, false) else {
-            return;
-        };
-        let Some(attack) = self.samples.sample(attack_id) else {
-            return;
-        };
         let Some(voicing) = self.organ.effective_pipe_voicing(pipe_id) else {
             return;
         };
@@ -301,124 +320,173 @@ impl OrganEngine {
             .map(|r| r.windchest_id)
             .unwrap_or(1);
 
-        let sr_ratio = attack.sample_rate as f64 / self.config.sample_rate as f64;
-        let pitch_ratio = cents_to_ratio(voicing.total_pitch_cents());
-        let base_ratio = sr_ratio * pitch_ratio;
-        let gain = voicing.linear_gain();
+        // Collect (layer_index, attack_id, sr, total_frames, res_end, needs_stream, layer_gain, layer_cents)
+        // into a fixed stack array (max 8 Hauptwerk perspectives) -> ZERO heap allocation!
+        let mut to_start: [(u8, SampleId, f64, f32, bool, usize, usize); 8] =
+            [(0, SampleId(0), 1.0, 1.0, false, 0, 0); 8];
+        let mut count = 0usize;
 
-        let stream = if attack.needs_streaming(attack.total_frames) {
-            let h = self.streams.open_stream(
-                attack_id,
-                attack.resident_end_frame(),
-                attack.total_frames,
-            );
-            if h.is_some() {
-                self.metrics.stream_opens += 1;
+        if let Some(loaded) = self.samples.get(pipe_id) {
+            for layer in &loaded.layers {
+                if count >= 8 {
+                    break;
+                }
+                let Some(attack_id) = select_attack(&self.samples, &layer.attacks, velocity, false)
+                else {
+                    continue;
+                };
+                let Some(attack) = self.samples.sample(attack_id) else {
+                    continue;
+                };
+                let sr_ratio = attack.sample_rate as f64 / self.config.sample_rate as f64;
+                let pitch_ratio = cents_to_ratio(voicing.total_pitch_cents() + layer.pitch_cents);
+                let base_ratio = sr_ratio * pitch_ratio;
+                let gain = voicing.linear_gain() * layer.linear_gain;
+                let needs_stream = attack.needs_streaming(attack.total_frames);
+                to_start[count] = (
+                    layer.layer_index,
+                    attack_id,
+                    base_ratio,
+                    gain,
+                    needs_stream,
+                    attack.resident_end_frame(),
+                    attack.total_frames,
+                );
+                count += 1;
             }
-            h
-        } else {
-            None
-        };
+        }
 
-        let slot = self.allocate_voice_slot();
-        self.voices[slot].start_sustain(pipe_id, windchest_id, attack_id, stream, base_ratio, gain);
+        for &(layer_idx, attack_id, base_ratio, gain, needs_stream, res_end, total_frames) in
+            &to_start[..count]
+        {
+            let stream = if needs_stream {
+                let h = self.streams.open_stream(attack_id, res_end, total_frames);
+                if h.is_some() {
+                    self.metrics.stream_opens += 1;
+                }
+                h
+            } else {
+                None
+            };
+            let slot = self.allocate_voice_slot();
+            self.voices[slot].start_sustain(
+                pipe_id,
+                layer_idx,
+                windchest_id,
+                attack_id,
+                stream,
+                base_ratio,
+                gain,
+            );
+        }
     }
 
     fn trigger_pipe_off(&mut self, pipe_id: PipeId) {
-        // Find active non-fading sustain voice for this pipe.
-        let Some(sus_idx) = self.voices.iter().position(|v| {
-            v.active && v.kind == VoiceKind::Sustain && v.pipe_id == pipe_id && v.fade_len == 0
-        }) else {
-            return;
-        };
-
-        let held_ms =
-            (self.voices[sus_idx].age_frames * 1000 / self.config.sample_rate as u64) as u32;
-        let base_ratio = self.voices[sus_idx].base_ratio;
-        let gain = self.voices[sus_idx].gain;
-        let windchest_id = self.voices[sus_idx].windchest_id;
-
-        let mut tail_buf = [0.0_f32; TAIL_HISTORY_FRAMES * 2];
-        let valid_tail = self.voices[sus_idx].copy_tail_history(&mut tail_buf);
-
-        let release_id_opt = self
-            .samples
-            .get(pipe_id)
-            .and_then(|lp| select_release(&self.samples, &lp.releases, held_ms, false));
-
-        let Some(release_id) = release_id_opt else {
-            let fade_frames = ((0.030 * self.config.sample_rate as f32) as usize).max(64);
-            self.voices[sus_idx].begin_fade_out(fade_frames, 0.5);
-            return;
-        };
-        let Some(release) = self.samples.sample(release_id) else {
-            return;
-        };
-
-        // Run multichannel NCC seam alignment on the resident release prefix.
-        let cue = release.cue_point_frame;
-        let ch = release.channels.max(1) as usize;
-        let rel_slice = release.resident_slice_from(cue);
-
-        let alignment = if valid_tail >= 16 && ch >= 2 {
-            align_release_multichannel(
-                &tail_buf[..valid_tail * 2],
-                rel_slice,
-                2,
-                ReleaseAlignConfig::default(),
-            )
-        } else {
-            schwellwerk_dsp::release_align::ReleaseAlignment {
-                offset_frames: 0,
-                correlation: 0.0,
-                score: 0.0,
-                linear_fade_blend: 0.0,
+        // Release ALL active sustain perspective layers for this physical pipe (max 8, stack-only).
+        let mut sus_slots = [0usize; 8];
+        let mut n_sus = 0usize;
+        for (idx, v) in self.voices.iter().enumerate() {
+            if v.active && v.kind == VoiceKind::Sustain && v.pipe_id == pipe_id && v.fade_len == 0 {
+                if n_sus < 8 {
+                    sus_slots[n_sus] = idx;
+                    n_sus += 1;
+                }
             }
-        };
+        }
+        if n_sus == 0 {
+            return;
+        }
 
-        self.metrics.total_releases_aligned += 1;
-        self.metrics.sum_release_ncc += alignment.correlation as f64;
-        self.metrics.min_release_ncc = self.metrics.min_release_ncc.min(alignment.correlation);
+        for &sus_idx in &sus_slots[..n_sus] {
+            let held_ms =
+                (self.voices[sus_idx].age_frames * 1000 / self.config.sample_rate as u64) as u32;
+            let base_ratio = self.voices[sus_idx].base_ratio;
+            let gain = self.voices[sus_idx].gain;
+            let windchest_id = self.voices[sus_idx].windchest_id;
+            let layer_idx = self.voices[sus_idx].layer_index;
 
-        let xfade_ms = release
-            .release_crossfade_ms
-            .unwrap_or(self.config.default_release_crossfade_ms)
-            .clamp(3.0, 200.0);
-        let xfade_frames =
-            ((xfade_ms * 0.001) * self.config.sample_rate as f32).round() as usize;
-        let xfade_frames = xfade_frames.max(32);
+            let mut tail_buf = [0.0_f32; TAIL_HISTORY_FRAMES * 2];
+            let valid_tail = self.voices[sus_idx].copy_tail_history(&mut tail_buf);
 
-        // Schedule asynchronous disk streaming for any release tail past the resident prefix.
-        let stream = if release.needs_streaming(release.release_end_frame) {
-            let h = self.streams.open_stream(
+            let release_id_opt = self.samples.get(pipe_id).and_then(|lp| {
+                lp.layers
+                    .iter()
+                    .find(|l| l.layer_index == layer_idx)
+                    .and_then(|l| select_release(&self.samples, &l.releases, held_ms, false))
+            });
+
+            let Some(release_id) = release_id_opt else {
+                let fade_frames = ((0.030 * self.config.sample_rate as f32) as usize).max(64);
+                self.voices[sus_idx].begin_fade_out(fade_frames, 0.5);
+                continue;
+            };
+            let Some(release) = self.samples.sample(release_id) else {
+                continue;
+            };
+
+            let cue = release.cue_point_frame;
+            let ch = release.channels.max(1) as usize;
+            let rel_slice = release.resident_slice_from(cue);
+
+            let alignment = if valid_tail >= 16 && ch >= 2 {
+                align_release_multichannel(
+                    &tail_buf[..valid_tail * 2],
+                    rel_slice,
+                    2,
+                    ReleaseAlignConfig::default(),
+                )
+            } else {
+                schwellwerk_dsp::release_align::ReleaseAlignment {
+                    offset_frames: 0,
+                    correlation: 0.0,
+                    score: 0.0,
+                    linear_fade_blend: 0.0,
+                }
+            };
+
+            self.metrics.total_releases_aligned += 1;
+            self.metrics.sum_release_ncc += alignment.correlation as f64;
+            self.metrics.min_release_ncc = self.metrics.min_release_ncc.min(alignment.correlation);
+
+            let xfade_ms = release
+                .release_crossfade_ms
+                .unwrap_or(self.config.default_release_crossfade_ms)
+                .clamp(3.0, 200.0);
+            let xfade_frames =
+                ((xfade_ms * 0.001) * self.config.sample_rate as f32).round() as usize;
+            let xfade_frames = xfade_frames.max(32);
+
+            let stream = if release.needs_streaming(release.release_end_frame) {
+                let h = self.streams.open_stream(
+                    release_id,
+                    release.resident_end_frame(),
+                    release.release_end_frame,
+                );
+                if h.is_some() {
+                    self.metrics.stream_opens += 1;
+                }
+                h
+            } else {
+                None
+            };
+
+            self.voices[sus_idx].begin_fade_out(xfade_frames, alignment.linear_fade_blend);
+
+            let rel_slot = self.allocate_voice_slot();
+            let start_phase = (cue + alignment.offset_frames) as f64;
+            self.voices[rel_slot].start_release(
+                pipe_id,
+                layer_idx,
+                windchest_id,
                 release_id,
-                release.resident_end_frame(),
-                release.release_end_frame,
+                stream,
+                start_phase,
+                base_ratio,
+                gain,
+                xfade_frames,
+                alignment.linear_fade_blend,
             );
-            if h.is_some() {
-                self.metrics.stream_opens += 1;
-            }
-            h
-        } else {
-            None
-        };
-
-        // Start fading sustain voice and launch aligned release voice inheriting `base_ratio`.
-        self.voices[sus_idx].begin_fade_out(xfade_frames, alignment.linear_fade_blend);
-
-        let rel_slot = self.allocate_voice_slot();
-        let start_phase = (cue + alignment.offset_frames) as f64;
-        self.voices[rel_slot].start_release(
-            pipe_id,
-            windchest_id,
-            release_id,
-            stream,
-            start_phase,
-            base_ratio,
-            gain,
-            xfade_frames,
-            alignment.linear_fade_blend,
-        );
+        }
     }
 
     /// Render `left.len()` frames into `(left, right)` (overwriting buffers).
@@ -472,11 +540,24 @@ impl OrganEngine {
                 .map(|w| w.id)
                 .unwrap_or(1);
 
-            // Count air-consuming pipes on this windchest (release tails never consume air!).
+            // Sum real physical pneumatic conductance ONLY for primary layer (`layer_index == 0`)
+            // sustain voices so multi-perspective pipes charge the windchest ONCE and release
+            // tails never consume wind!
             let mut active_sustain_wc = 0usize;
+            let mut g_pipes = 0.0_f64;
             for v in &self.voices {
-                if v.active && v.windchest_id == wc_id && v.kind == VoiceKind::Sustain {
+                if v.active
+                    && v.windchest_id == wc_id
+                    && v.kind == VoiceKind::Sustain
+                    && v.layer_index == 0
+                {
                     active_sustain_wc += 1;
+                    let pipe_g = self
+                        .organ
+                        .pipe(v.pipe_id)
+                        .and_then(|p| p.conductance)
+                        .unwrap_or(2.1e-5);
+                    g_pipes += pipe_g;
                 }
             }
 
@@ -485,16 +566,17 @@ impl OrganEngine {
             if self.config.enable_wind_model
                 && let Some(tracker) = self.wind_branches.get_mut(&wc_id)
             {
-                let per_pipe_g = 2.1e-5;
-                let g_pipes = active_sustain_wc as f64 * per_pipe_g;
+                let mean_single_g = if active_sustain_wc > 0 {
+                    g_pipes / active_sustain_wc as f64
+                } else {
+                    2.1e-5
+                };
                 for _ in 0..n {
-                    tracker.step(dt, g_pipes, per_pipe_g);
+                    tracker.step(dt, g_pipes, mean_single_g);
                 }
                 if wc_idx == 0 {
                     primary_p_pa = tracker.ensemble.chest_pressure_pa as f32;
                 }
-                // Recording-condition delta: isolated solo notes get delta == 0;
-                // coupled chords receive exact physical wind sag & recovery!
                 let rel_dp = tracker.relative_coupled_deviation();
                 if allow_pitch_mod {
                     let cents = rel_dp * 15.0;
@@ -514,13 +596,21 @@ impl OrganEngine {
                 if !v.active || v.windchest_id != wc_id {
                     continue;
                 }
+                let persp_g = self
+                    .perspective_gains
+                    .get(v.layer_index as usize)
+                    .copied()
+                    .unwrap_or(1.0);
+                if persp_g <= 1e-4 {
+                    continue;
+                }
                 let underrun = v.render_add(
                     &self.samples,
                     &self.streams,
                     &self.resampler,
                     self.config.resampler_quality,
                     pitch_mod,
-                    amp_mod,
+                    amp_mod * persp_g,
                     &mut self.scratch_l[..n],
                     &mut self.scratch_r[..n],
                 );

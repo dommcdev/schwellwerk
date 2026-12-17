@@ -68,6 +68,7 @@ pub struct AppState {
     pub master_gain_db: f32,
     pub wind_enabled: bool,
     pub room_enabled: bool,
+    pub perspective_gains: [f32; 8],
     pub telemetry: EngineTelemetry,
     pub last_telemetry_poll: f64,
 
@@ -103,6 +104,7 @@ impl AppState {
             master_gain_db: -3.0,
             wind_enabled: true,
             room_enabled: false,
+            perspective_gains: [1.0; 8],
             telemetry: EngineTelemetry::default(),
             last_telemetry_poll: 0.0,
             discovered_organs: discover_local_organs(),
@@ -288,6 +290,21 @@ impl AppState {
         }
     }
 
+    pub fn set_perspective_gain(&mut self, layer: u8, gain: f32) {
+        if (layer as usize) < self.perspective_gains.len() {
+            self.perspective_gains[layer as usize] = gain.clamp(0.0, 2.0);
+            if let Some(sess) = &self.session {
+                sess.controller.set_perspective_gain(layer, gain);
+            }
+        }
+    }
+
+    pub fn recall_combination(&mut self, combo_id: u32) {
+        if let Some(sess) = &self.session {
+            sess.controller.recall_combination(combo_id);
+        }
+    }
+
     pub fn panic_all_notes_off(&mut self) {
         self.held_ui_notes.clear();
         if let Some(sess) = &self.session {
@@ -393,20 +410,37 @@ fn load_organ_worker(
 
 fn discover_local_organs() -> Vec<PathBuf> {
     let mut found = Vec::new();
-    if let Ok(home) = std::env::var("HOME") {
-        let dir = PathBuf::from(home).join("programs/GrandOrgue/Organs");
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for e in entries.flatten() {
-                let p = e.path();
-                if p.extension()
-                    .and_then(|x| x.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("organ"))
-                {
-                    found.push(p);
-                }
-            }
-        }
+    let Ok(home) = std::env::var("HOME") else {
+        return found;
+    };
+    let roots = [
+        PathBuf::from(&home).join("programs/GrandOrgue/Organs/Hauptwerk"),
+        PathBuf::from(&home).join("Hauptwerk"),
+        PathBuf::from(&home).join("OrganDefinitions"),
+    ];
+    for root in roots {
+        collect_hw_xmls(&root, 4, &mut found);
     }
     found.sort();
     found
+}
+
+fn collect_hw_xmls(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth == 0 || !dir.is_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            collect_hw_xmls(&p, depth - 1, out);
+        } else if let Some(ext) = p.extension().and_then(|x| x.to_str()) {
+            let l = ext.to_ascii_lowercase();
+            if l == "organ_hauptwerk_xml" || l == "customorgan_hauptwerk_xml" {
+                out.push(p);
+            }
+        }
+    }
 }

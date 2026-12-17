@@ -44,6 +44,7 @@ pub enum AudioCommand {
     SetMasterGainDb(f32),
     SetWindEnabled(bool),
     SetRoomEnabled(bool),
+    SetPerspectiveGain { layer: u8, gain: f32 },
     AllNotesOff,
 }
 
@@ -292,6 +293,22 @@ impl OrganController {
         }
     }
 
+    pub fn set_perspective_gain(&self, layer: u8, gain: f32) {
+        if let Ok(mut g) = self.router.lock() {
+            let _ = g
+                .cmd_tx
+                .push(AudioCommand::SetPerspectiveGain { layer, gain });
+        }
+    }
+
+    pub fn recall_combination(&self, combo_id: u32) {
+        if let Ok(mut g) = self.router.lock() {
+            let r = &mut *g;
+            let actions = r.console.recall_combination(&r.organ, combo_id);
+            r.push_actions(&actions);
+        }
+    }
+
     pub fn all_notes_off(&self) {
         if let Ok(mut g) = self.router.lock() {
             let r = &mut *g;
@@ -504,6 +521,9 @@ impl LiveAudioSession {
                             }
                             AudioCommand::SetRoomEnabled(on) => {
                                 engine.config.enable_room_engine = on;
+                            }
+                            AudioCommand::SetPerspectiveGain { layer, gain } => {
+                                engine.set_perspective_gain(layer, gain);
                             }
                             AudioCommand::AllNotesOff => {
                                 engine.all_notes_off();

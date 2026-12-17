@@ -71,6 +71,7 @@ fn build_synthetic_organ(atk_path: &std::path::Path, rel_path: &std::path::Path)
         voicing: VoicingParams::default(),
         enclosures: vec![1],
         tremulants: Vec::new(),
+        physics: None,
     });
     organ.enclosures.push(EnclosureDefinition {
         id: 1,
@@ -127,9 +128,11 @@ fn build_synthetic_organ(atk_path: &std::path::Path, rel_path: &std::path::Path)
             midi_pitch_fraction_override: None,
             attacks: vec![atk_ref],
             releases: vec![rel_ref],
+            extra_layers: Vec::new(),
             borrowed_from: None,
             is_dummy: false,
             position_m: None,
+            conductance: None,
         }],
     });
     organ

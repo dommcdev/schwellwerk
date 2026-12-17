@@ -155,6 +155,18 @@ impl SampleRef {
     }
 }
 
+/// Additional microphone perspective / layer on a single physical pipe
+/// (Hauptwerk `Pipe_SoundEngine01_Layer` 2..8). Shares the pipe's single wind
+/// load and phase accumulator while carrying its own perspective gain & samples.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PipeLayerDefinition {
+    /// 0-based perspective layer index (`1..8` for extra perspectives).
+    pub layer_index: u8,
+    pub voicing: VoicingParams,
+    pub attacks: Vec<SampleRef>,
+    pub releases: Vec<SampleRef>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PipeDefinition {
     pub id: PipeId,
@@ -164,16 +176,25 @@ pub struct PipeDefinition {
     pub midi_key_override: Option<u8>,
     /// Optional explicit ODF override of WAV `smpl` pitch fraction (cents).
     pub midi_pitch_fraction_override: Option<f64>,
+    /// Primary (Layer 0) attack samples.
     pub attacks: Vec<SampleRef>,
+    /// Primary (Layer 0) release samples.
     pub releases: Vec<SampleRef>,
-    /// If borrowed (`REF:mm:ss:pp`), points to the physical pipe that speaks.
+    /// Additional microphone perspectives (`Pipe_SoundEngine01_Layer` 2..8).
+    #[serde(default)]
+    pub extra_layers: Vec<PipeLayerDefinition>,
+    /// If borrowed, points to the physical pipe that speaks.
     pub borrowed_from: Option<PipeId>,
-    /// Silent placeholder pipe (`DUMMY`).
+    /// Silent placeholder pipe.
     pub is_dummy: bool,
     /// Optional 3-D spatial position in metres `(x_right, y_forward, z_up)` relative
-    /// to console/case center (populated from Hauptwerk `VirtualOutputPos_*` or layout).
+    /// to console/case center (populated from Hauptwerk `VirtualOutputPos_*`).
     #[serde(default)]
     pub position_m: Option<[f32; 3]>,
+    /// Physical pneumatic conductance `G = Q / sqrt(dP)` in `m^3 / (s * sqrt(Pa))`
+    /// computed from Hauptwerk `WindSupply_MassFlowRateKilogramsPerSec` & reference pressure.
+    #[serde(default)]
+    pub conductance: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -280,6 +301,18 @@ pub struct TremulantDefinition {
     pub default_engaged: bool,
 }
 
+/// Physical pneumatic parameters imported from Hauptwerk `WindCompartment` + bellows.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WindchestPhysics {
+    pub nominal_pressure_pa: f64,
+    pub blower_pressure_pa: f64,
+    pub regulator_volume_m3: f64,
+    pub lid_area_m2: f64,
+    pub lid_mass_kg: f64,
+    pub lid_damping_ns_m: f64,
+    pub chest_volume_m3: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WindchestDefinition {
     pub id: WindchestId,
@@ -287,6 +320,19 @@ pub struct WindchestDefinition {
     pub voicing: VoicingParams,
     pub enclosures: Vec<EnclosureId>,
     pub tremulants: Vec<TremulantId>,
+    #[serde(default)]
+    pub physics: Option<WindchestPhysics>,
+}
+
+/// Combination piston / general cancel preset resolved from Hauptwerk
+/// `Combination` + `CombinationElement` + `SwitchLinkage` tables.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CombinationDefinition {
+    pub id: u32,
+    pub name: String,
+    pub is_general_cancel: bool,
+    pub stops: Vec<(StopId, bool)>,
+    pub couplers: Vec<(CouplerId, bool)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -303,6 +349,9 @@ pub struct OrganMetadata {
 pub struct OrganDefinition {
     pub metadata: OrganMetadata,
     pub voicing: VoicingParams,
+    /// Human-readable names of microphone perspectives (Layer 1..N).
+    #[serde(default)]
+    pub perspective_names: Vec<String>,
     pub manuals: Vec<ManualDefinition>,
     pub windchests: Vec<WindchestDefinition>,
     pub enclosures: Vec<EnclosureDefinition>,
@@ -310,6 +359,8 @@ pub struct OrganDefinition {
     pub ranks: Vec<RankDefinition>,
     pub stops: Vec<StopDefinition>,
     pub couplers: Vec<CouplerDefinition>,
+    #[serde(default)]
+    pub combinations: Vec<CombinationDefinition>,
 }
 
 impl OrganDefinition {
