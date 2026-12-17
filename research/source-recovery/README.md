@@ -11,8 +11,11 @@ it a valuable single-pipe baseline, not a validation of coupled chord behavior.
 
 ## Digital-only follow-up
 
-Carlsson: author request sent by the project owner (awaiting response); exhaustive five-route digital archive hunt found no public scan online — see [updated Carlsson notes](digital/carlsson.md) and [detailed hunt logs](digital/carlsson-hunt/).
-For the other three missing works see [free digital routes and related readings](digital/alternatives.md).
+**Pending author requests (submitted by project owner):**
+- **Carlsson (2002):** ResearchGate request sent; exhaustive five-route digital hunt found no public scan online — see [updated Carlsson notes](digital/carlsson.md) and [detailed hunt logs](digital/carlsson-hunt/). Fallback contact: GOArt's Joel Speerstra (`joel.speerstra@hsm.gu.se`) or Chalmers Library digitization inquiry.
+- **Nederveen & Dalmont (2004):** ResearchGate request sent; see [walls notes](digital/walls.md).
+
+**Remaining digital routes (not yet requested):** see [free digital routes and related readings](digital/alternatives.md) (email Prof. Stephan Pitsch for Pitsch 2005; $0 electronic-only article ILL via Blume for Nolle & Finch 1992).
 
 **Recovered:** [Braasch 2008, complete article from RPI](https://symphony.arch.rpi.edu/~braasj/.inside/.publications/Braasch2008JASA_PipeOrgan.pdf)
 · [verification](digital/braasch.md). In Figs. 1–4, separate opening a box
@@ -69,15 +72,28 @@ records a lower-priority Hammond paper timeout.
 
 ## Acquired files
 
-Twelve PDFs plus six supporting documents in `related/` are under `~/Downloads/Schwellwerk/primary-sources/` outside Git.
-Paths in the original search notes under `recovery/downloads/` refer to the
-same topic folders on Pikachu. From the local PDF directory run
-`sha256sum -c ~/dev/projects/schwellwerk/research/source-recovery/SHA256SUMS`.
+All **20 verified unique PDFs** are consolidated in `~/Downloads/Schwellwerk/sources/` outside Git (synced across machines).
+From that directory run `sha256sum -c ~/dev/projects/schwellwerk/research/source-recovery/SHA256SUMS`.
 
-- [Koenig wind study](koenig.md) and [IBP Mitteilung 444](pitsch.md).
-- [Five transient and jet studies](flue.md), including Verge's thesis and
-  two Castellengo papers. Recorder studies are comparative evidence.
-- [The DAGA 2004 enclosure paper](enclosure.md) and the [2008 article](digital/braasch.md).
-- [Miklós et al. on reed vibration](digital/reed.md).
-- [DAFx 2022 and SMC 2005](synthesis.md): reed modeling and independent
-  component analysis. Numerical simulations are not measurements of real pipes.
+| File | Work | Topic / Notes |
+|---|---|---|
+| `Angster-et-al-1999-DAGA-Winddruckaenderungen.pdf` | Angster, Pitsch, Zagyva & Miklós (DAGA 1999) | Wind-pressure changes on pipe sound (2 pp.) |
+| `Angster-Pitsch-Miklos-2007-ISMA-Wind-System-Design.pdf` | Angster, Pitsch & Miklós (ISMA 2007) | Open wind-system measurements & chest regulator ([notes](digital/alternatives.md)) |
+| `Angster-2020-Akustik-Journal-Fraunhofer-Orgelforschung.pdf` | Angster (Akustik Journal 03/2020) | Fraunhofer IBP organ research overview (76 pp.) |
+| `Braasch-Schmidt-2004-DAGA-Expression-Devices.pdf` | Braasch & Schmidt (CFA/DAGA 2004) | Expression devices short paper ([notes](enclosure.md)) |
+| `Braasch-2008-JASA-Expression-Devices.pdf` | Braasch (JASA 123, 2008) | Full 11-page swell-box & crescendo study ([notes](digital/braasch.md)) |
+| `Castellengo-1999-Acustica-Initial-Transients.pdf` | Castellengo (Acustica 85, 1999) | Initial transients in flute-like instruments ([notes](flue.md)) |
+| `Castellengo-2004-ISMA-Pressure-Rise.pdf` | Castellengo (ISMA 2004) | Pressure rise and attack regimes ([notes](flue.md)) |
+| `Chabassier-Auvray-2022-DAFx-Reed-Control-Parameters.pdf` | Chabassier & Auvray (DAFx 2022) | Reed physical-model control parameters ([notes](synthesis.md)) |
+| `De-Lauro-et-al-2005-SMC-Organ-Pipe-ICA.pdf` | De Lauro et al. (SMC 2005) | Independent component analysis of organ pipes ([notes](synthesis.md)) |
+| `Ernoult-et-al-2014-ISMA-Attack-Transients.pdf` | Ernoult, Fabre, Terrien & Vergez (ISMA 2014) | Attack transients in flute-like instruments ([notes](flue.md)) |
+| `Fidom-2020-Making-Musicians-Think.pdf` | Hans Fidom (2020) | Organ design, wind & historical reconstruction (19 pp., cites Carlsson) |
+| `Giordano-Saenger-2023-FA-Air-Jet-Dynamics.pdf` | Giordano & Saenger (Forum Acusticum 2023) | Air jet dynamics in a flue instrument ([notes](flue.md)) |
+| `Miklos-et-al-2003-JASA-Reed-Vibration-Without-Resonators.pdf` | Miklós, Angster, Pitsch & Rossing (JASA 113, 2003) | Bare reed vibration & pressure sweep ([notes](digital/reed.md)) |
+| `Pitsch-et-al-2004-IBP-444-Offene-Windsysteme.pdf` | Pitsch, Schaupp, Angster & Miklós (IBP 444, 2004) | Fraunhofer summary of open wind systems ([notes](pitsch.md)) |
+| `Rioux-2001-PhD-Sound-Quality-Flue-Organ-Pipes.pdf` | Vincent Rioux (PhD thesis, Chalmers 2001) | Flue voicing & sound quality (210 pp.) |
+| `Rucz-2015-PhD-Sound-Design-Organ-Pipes.pdf` | Péter Rucz (PhD thesis, BME 2015) | Organ pipe acoustics, wall vibration & reeds (176 pp.) |
+| `Rucz-et-al-2023-FA-Wooden-Flue-Scaling.pdf` | Rucz, Esteve Fontestad, Angster & Miklós (FA 2023) | Wooden flue pipe scaling (8 pp.) |
+| `Taylor-2016-EuroRegio-Blower-Reservoir-Flutter.pdf` | Alan J. Taylor (EuroRegio 2016) | Centrifugal blowers, reservoir resonance & flutter (8 pp., cites Carlsson) |
+| `Verge-1995-PhD-Aeroacoustics-Confined-Jets.pdf` | Marc-Pierre Verge (PhD thesis, TU Eindhoven 1995) | Aeroacoustics of confined jets (255 pp., [notes](flue.md)) |
+| `Villegas-Curulla-et-al-2026-ActaAcustica-From-Bellows-to-Pipe-Foot.pdf` | Villegas Curulla et al. (Acta Acustica 2026) | Full Koenig flue wind-system measurements & lumped model ([notes](koenig.md)) |
