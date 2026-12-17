@@ -9,7 +9,27 @@ probe placement and event timing, then Figures 9–13 for the model comparison.
 The 22 pipes were tested individually with 40 repetitions each. This makes
 it a valuable single-pipe baseline, not a validation of coupled chord behavior.
 
-## Still worth acquiring, in priority order
+## Digital-only follow-up
+
+**Recovered:** [Braasch 2008, complete article from RPI](https://symphony.arch.rpi.edu/~braasj/.inside/.publications/Braasch2008JASA_PipeOrgan.pdf)
+· [verification](digital/braasch.md). In Figs. 1–4, separate opening a box
+from adding stops with the crescendo wheel. The Klais example's roughly
+50 dB change near 2 kHz is for the latter, not the shutter attenuation.
+The open–closed difference depends on band and measurement position.
+
+**Sign-in lead:** [Miklós et al., Academia.edu](https://www.academia.edu/18418667/Reed_vibration_in_lingual_organ_pipes_without_the_resonators)
+lists 11 pages and 14 figures; only the listing was verified. OpenAlex
+and Semantic Scholar both point to the same [archived EPFL record](https://web.archive.org/web/20200626013118/https://infoscience.epfl.ch/record/80655).
+Its Files tab has no link and the archive index yielded HTML only.
+[Fraunhofer](https://publica.fraunhofer.de/handle/publica/204134) supplied
+the abstract but its public ORIGINAL file list was empty.
+
+**Exact full text still unverified:** [Carlsson](digital/carlsson.md),
+[Pitsch](digital/pitsch.md), [Nolle & Finch](digital/nolle.md) and
+[Nederveen & Dalmont](digital/walls.md). These logs describe searches, not
+proof of absence. Only electronic delivery is useful for this project.
+
+## Original priority list and catalog references
 
 The Blume links below are **individual WorldCat records**. All six showed
 “Request Item through Interlibrary Loan” in St. Mary's worldwide view.
@@ -44,7 +64,7 @@ records a lower-priority Hammond paper timeout.
 
 ## Acquired files
 
-Ten PDFs are under `~/Downloads/Schwellwerk/primary-sources/` outside Git.
+Eleven PDFs are under `~/Downloads/Schwellwerk/primary-sources/` outside Git.
 Paths in the original search notes under `recovery/downloads/` refer to the
 same topic folders on Pikachu. From the local PDF directory run
 `sha256sum -c ~/dev/projects/schwellwerk/research/source-recovery/SHA256SUMS`.
@@ -52,6 +72,6 @@ same topic folders on Pikachu. From the local PDF directory run
 - [Koenig wind study](koenig.md) and [IBP Mitteilung 444](pitsch.md).
 - [Five transient and jet studies](flue.md), including Verge's thesis and
   two Castellengo papers. Recorder studies are comparative evidence.
-- [The DAGA 2004 enclosure paper](enclosure.md), distinct from the 2008 article.
+- [The DAGA 2004 enclosure paper](enclosure.md) and the [2008 article](digital/braasch.md).
 - [DAFx 2022 and SMC 2005](synthesis.md): reed modeling and independent
   component analysis. Numerical simulations are not measurements of real pipes.
