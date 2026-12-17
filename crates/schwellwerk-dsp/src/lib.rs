@@ -6,6 +6,7 @@
 pub mod enclosure;
 pub mod release_align;
 pub mod resampler;
+pub mod spatial;
 pub mod wind;
 
 /// Convert cents offset to a linear frequency ratio (`2^(cents / 1200)`).

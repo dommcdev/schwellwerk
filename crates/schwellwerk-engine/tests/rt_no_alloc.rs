@@ -129,6 +129,7 @@ fn build_synthetic_organ(atk_path: &std::path::Path, rel_path: &std::path::Path)
             releases: vec![rel_ref],
             borrowed_from: None,
             is_dummy: false,
+            position_m: None,
         }],
     });
     organ

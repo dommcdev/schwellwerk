@@ -329,6 +329,7 @@ fn parse_rank_pipes(
             releases,
             borrowed_from,
             is_dummy,
+            position_m: None,
         });
     }
 

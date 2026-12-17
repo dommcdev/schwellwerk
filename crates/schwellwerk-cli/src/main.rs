@@ -6,13 +6,16 @@ use schwellwerk_dsp::release_align::{
     ReleaseAlignConfig, adaptive_crossfade_gains, align_release_go_baseline,
     align_release_multichannel,
 };
+use schwellwerk_dsp::resampler::ResamplerQuality;
+use schwellwerk_dsp::spatial::{RoomPreset, ST_JAKOBUS_BANDS, validate_room_against_st_jakobus};
 use schwellwerk_dsp::wind::validate_against_koenig_2026;
 use schwellwerk_engine::{
     EngineConfig, LoadPolicy, OrganEngine, SampleBank, list_audio_output_devices,
     list_midi_input_ports,
 };
-use schwellwerk_formats::odf::import_grandorgue_odf;
+use schwellwerk_formats::import_organ;
 use schwellwerk_formats::wav::{read_wav, write_wav_pcm24};
+use serde::Serialize;
 use std::env;
 use std::path::Path;
 use std::time::Instant;
@@ -20,19 +23,21 @@ use std::time::Instant;
 fn usage() {
     eprintln!(
         "Usage:
-  schwellwerk-cli inspect <organ.organ>
-  schwellwerk-cli bench-release <organ.organ> [max_pipes]
+  schwellwerk-cli inspect <organ.organ|organ.Organ_Hauptwerk_xml>
+  schwellwerk-cli bench-release <organ> [max_pipes]
   schwellwerk-cli bench-wind
   schwellwerk-cli bench-swell
-  schwellwerk-cli bench-stream <organ.organ> [block_frames]
-  schwellwerk-cli render-demo <organ.organ> <output.wav>
+  schwellwerk-cli bench-room
+  schwellwerk-cli bench-stream <organ> [block_frames]
+  schwellwerk-cli render-demo <organ> <output.wav>
+  schwellwerk-cli ab-kit <organ> <out_dir> [seed]
   schwellwerk-cli devices"
     );
 }
 
 fn cmd_inspect(odf_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
-    let (organ, report) = import_grandorgue_odf(odf_path)?;
+    let (organ, report) = import_organ(odf_path)?;
     let elapsed = t0.elapsed();
 
     println!("=== Schwellwerk ODF Inspection ===");
@@ -158,7 +163,7 @@ fn measure_seam(
 }
 
 fn cmd_bench_release(odf_path: &Path, max_pipes: usize) -> Result<(), Box<dyn std::error::Error>> {
-    let (organ, _) = import_grandorgue_odf(odf_path)?;
+    let (organ, _) = import_organ(odf_path)?;
     let cfg = ReleaseAlignConfig::default();
 
     let mut sw_nccs = Vec::new();
@@ -279,7 +284,7 @@ fn cmd_bench_release(odf_path: &Path, max_pipes: usize) -> Result<(), Box<dyn st
 
 fn cmd_render_demo(odf_path: &Path, out_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let t_load = Instant::now();
-    let (organ, _) = import_grandorgue_odf(odf_path)?;
+    let (organ, _) = import_organ(odf_path)?;
 
     // Choose representative stops on Hauptwerk (manual 1) and Pedal (manual 0) if available.
     let mut chosen_stops = Vec::new();
@@ -511,7 +516,7 @@ fn cmd_bench_swell() {
 
 fn cmd_bench_stream(odf_path: &Path, block_frames: usize) -> Result<(), Box<dyn std::error::Error>> {
     let t_parse = Instant::now();
-    let (organ, _) = import_grandorgue_odf(odf_path)?;
+    let (organ, _) = import_organ(odf_path)?;
     let parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
 
     let t_load = Instant::now();
@@ -624,6 +629,407 @@ fn cmd_bench_stream(odf_path: &Path, block_frames: usize) -> Result<(), Box<dyn 
     Ok(())
 }
 
+fn cmd_bench_room() {
+    let preset = RoomPreset::st_jakobus_ilmenau();
+    let rep = validate_room_against_st_jakobus(preset);
+    println!("=== Spatial Room Engine Validation vs MusicSphere St. Jakobus Church Ilmenau ===");
+    println!("Preset:    {}", preset.name);
+    println!("Reference: Zenodo 10.5281/zenodo.19496982 (108 omnidirectional SRIRs, 2.0 s @ 48 kHz)");
+    println!();
+    println!(
+        "Full-band 20-dB decay (D20): {:.3} s  (St. Jakobus median: 0.657 s, p10-p90: 0.541-0.682 s)",
+        rep.fullband_d20_s
+    );
+    println!(
+        "Early energy (first 10 ms):  {:.1}%   (St. Jakobus median: 24.3%,  p10-p90: 7.2-65.5%)",
+        rep.energy_10ms_pct
+    );
+    println!(
+        "Early energy (first 50 ms):  {:.1}%   (St. Jakobus median: 52.9%,  p10-p90: 31.3-88.6%)",
+        rep.energy_50ms_pct
+    );
+    println!("Clarity index C80:           {:+.2} dB", rep.c80_db);
+    println!();
+    println!(
+        "{:<14} | {:>10} | {:>12} | {:>10} | {:>16}",
+        "Octave Band", "Model D20", "Jakobus Med", "Error", "Jakobus p10-p90"
+    );
+    println!(
+        "{:-<14}-+-{:-<10}-+-{:-<12}-+-{:-<10}-+-{:-<16}",
+        "", "", "", "", ""
+    );
+    for (i, b) in ST_JAKOBUS_BANDS.iter().enumerate() {
+        println!(
+            "{:<14} | {:>8.3} s | {:>10.3} s | {:>+8.3} s | {:.3} - {:.3} s",
+            b.label, rep.band_d20_s[i], b.median_d20_s, rep.band_err_s[i], b.p10_d20_s, b.p90_d20_s
+        );
+    }
+    println!();
+    println!("6-Band D20 RMSE: {:.3} s", rep.band_rmse_s);
+}
+
+#[derive(Debug, Serialize)]
+struct AbClipMetrics {
+    file: String,
+    condition: String,
+    rms_dbfs: f32,
+    peak_dbfs: f32,
+    stereo_corr: f32,
+    hf_brightness_db: f32,
+    mean_release_ncc: f32,
+    peak_voices: usize,
+    render_x_rt: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct AbPairRecord {
+    pair_id: String,
+    experiment: String,
+    description: String,
+    clip_a: AbClipMetrics,
+    clip_b: AbClipMetrics,
+}
+
+#[derive(Debug, Serialize)]
+struct AbKitManifest {
+    organ_name: String,
+    seed: u64,
+    target_rms_dbfs: f32,
+    pairs: Vec<AbPairRecord>,
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn analyze_and_normalize_stereo(samples: &mut [f32], target_rms_dbfs: f32) -> (f32, f32, f32, f32) {
+    let frames = samples.len() / 2;
+    if frames == 0 {
+        return (-120.0, -120.0, 0.0, 0.0);
+    }
+    let mut sum_sq = 0.0_f64;
+    let mut peak = 0.0_f32;
+    for &s in samples.iter() {
+        sum_sq += (s as f64) * (s as f64);
+        peak = peak.max(s.abs());
+    }
+    let rms = (sum_sq / samples.len() as f64).sqrt() as f32;
+    let target_rms = 10.0_f32.powf(target_rms_dbfs / 20.0);
+    // Match integrated RMS while capping peak safely below -1.0 dBFS.
+    let mut gain = if rms > 1e-7 { target_rms / rms } else { 1.0 };
+    let max_peak_gain = if peak > 1e-7 { 0.89 / peak } else { 1.0 };
+    gain = gain.min(max_peak_gain);
+    for s in samples.iter_mut() {
+        *s *= gain;
+    }
+
+    // Compute post-normalization metrics: RMS dBFS, Peak dBFS, stereo correlation,
+    // and simple first-difference HF brightness ratio (dB).
+    let mut e_l = 0.0_f64;
+    let mut e_r = 0.0_f64;
+    let mut dot = 0.0_f64;
+    let mut e_diff = 0.0_f64;
+    let mut norm_peak = 0.0_f32;
+    for f in 0..frames {
+        let l = samples[f * 2];
+        let r = samples[f * 2 + 1];
+        norm_peak = norm_peak.max(l.abs()).max(r.abs());
+        e_l += (l as f64).powi(2);
+        e_r += (r as f64).powi(2);
+        dot += (l as f64) * (r as f64);
+        if f > 0 {
+            let dl = l - samples[(f - 1) * 2];
+            let dr = r - samples[(f - 1) * 2 + 1];
+            e_diff += (dl as f64).powi(2) + (dr as f64).powi(2);
+        }
+    }
+    let final_rms = ((e_l + e_r) / samples.len() as f64).sqrt().max(1e-12) as f32;
+    let rms_db = 20.0 * final_rms.log10();
+    let peak_db = 20.0 * norm_peak.max(1e-12).log10();
+    let corr = if e_l * e_r > 1e-18 {
+        (dot / (e_l * e_r).sqrt()) as f32
+    } else {
+        0.0
+    };
+    let hf_db = (10.0 * (e_diff / (e_l + e_r).max(1e-18)).max(1e-12).log10()) as f32;
+    (rms_db, peak_db, corr, hf_db)
+}
+
+fn cmd_ab_kit(
+    organ_path: &Path,
+    out_dir: &Path,
+    seed: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(out_dir)?;
+    let (organ, _) = import_organ(organ_path)?;
+
+    // Prefer an enclosed manual when available so Pair 1's Dal Moro swell sweep is active!
+    let is_stop_enclosed = |sid: u16| -> bool {
+        organ.stop(sid).is_some_and(|s| {
+            s.mappings.iter().any(|m| {
+                organ
+                    .rank(m.rank_id)
+                    .and_then(|r| organ.windchest(r.windchest_id))
+                    .is_some_and(|wc| !wc.enclosures.is_empty())
+            })
+        })
+    };
+    let target_manual = organ
+        .manuals
+        .iter()
+        .find(|m| m.id != 0 && m.stops.iter().any(|&sid| is_stop_enclosed(sid)))
+        .or_else(|| organ.manuals.iter().find(|m| m.id != 0 && !m.stops.is_empty()))
+        .or_else(|| organ.manuals.first())
+        .map(|m| m.id)
+        .unwrap_or(1);
+
+    let chosen_stops: Vec<u16> = organ
+        .manual(target_manual)
+        .map(|m| {
+            let mut picks: Vec<u16> = m
+                .stops
+                .iter()
+                .copied()
+                .filter(|&sid| {
+                    organ.stop(sid).is_some_and(|s| {
+                        let l = s.name.to_lowercase();
+                        !l.contains("noise")
+                            && !l.contains("action")
+                            && !s.mappings.is_empty()
+                            && is_stop_enclosed(sid)
+                    })
+                })
+                .take(2)
+                .collect();
+            if picks.is_empty() {
+                picks = m
+                    .stops
+                    .iter()
+                    .copied()
+                    .filter(|&sid| {
+                        organ.stop(sid).is_some_and(|s| {
+                            let l = s.name.to_lowercase();
+                            !l.contains("noise") && !l.contains("action") && !s.mappings.is_empty()
+                        })
+                    })
+                    .take(2)
+                    .collect();
+            }
+            picks
+        })
+        .unwrap_or_default();
+
+    let mut bank = SampleBank::with_policy(LoadPolicy::HybridStream {
+        attack_preload_ms: 400,
+        release_preload_ms: 300,
+    });
+    for &sid in &chosen_stops {
+        if let Some(s) = organ.stop(sid) {
+            for map in &s.mappings {
+                bank.load_rank(&organ, map.rank_id, Some((48, 72)))?;
+            }
+        }
+    }
+
+    let sr = 48_000u32;
+    let total_frames = (sr as usize) * 5; // 5.0 s musical cadence per clip
+    let block = 128usize;
+    let target_rms_dbfs = -18.0_f32;
+
+    let render_variant = |cfg: EngineConfig,
+                          sweep_swell: bool,
+                          detune_cents: f64|
+     -> (Vec<f32>, f32, usize, f64) {
+        let mut org_copy = organ.clone();
+        org_copy.voicing.pitch_tuning_cents += detune_cents;
+        // Build fresh bank view referencing already-loaded ranks (fast!).
+        let mut local_bank = SampleBank::with_policy(LoadPolicy::HybridStream {
+            attack_preload_ms: 400,
+            release_preload_ms: 300,
+        });
+        for &sid in &chosen_stops {
+            if let Some(s) = org_copy.stop(sid) {
+                for map in &s.mappings {
+                    let _ = local_bank.load_rank(&org_copy, map.rank_id, Some((48, 72)));
+                }
+            }
+        }
+        let mut eng = OrganEngine::new(org_copy, local_bank, cfg);
+        for &sid in &chosen_stops {
+            eng.set_stop(sid, true);
+        }
+        let enc_id = eng.organ.enclosures.first().map(|e| e.id);
+        let chord1 = [48u8, 55, 60, 64];
+        let chord2 = [53u8, 57, 60, 65];
+        let chord3 = [48u8, 52, 55, 60, 64, 72];
+
+        let mut out = Vec::with_capacity(total_frames * 2);
+        let mut bl = vec![0.0_f32; block];
+        let mut br = vec![0.0_f32; block];
+        let t0 = Instant::now();
+        let mut frame = 0usize;
+        let mut stage = 0u8;
+        while frame < total_frames {
+            let chunk = block.min(total_frames - frame);
+            let t = frame as f64 / sr as f64;
+            if stage == 0 && t >= 0.05 {
+                for &n in &chord1 {
+                    eng.key_down(1, target_manual, n, 100);
+                }
+                stage = 1;
+            } else if stage == 1 && t >= 1.40 {
+                for &n in &chord1 {
+                    eng.key_up(1, target_manual, n);
+                }
+                for &n in &chord2 {
+                    eng.key_down(1, target_manual, n, 100);
+                }
+                stage = 2;
+            } else if stage == 2 && t >= 2.20 {
+                for &n in &chord2 {
+                    eng.key_up(1, target_manual, n);
+                }
+                for &n in &chord3 {
+                    eng.key_down(1, target_manual, n, 100);
+                }
+                stage = 3;
+            } else if stage == 3 && t >= 3.20 {
+                for &n in &chord3 {
+                    eng.key_up(1, target_manual, n);
+                }
+                stage = 4;
+            }
+            if sweep_swell && let Some(eid) = enc_id {
+                // Smooth closed -> open -> closed swell sweep
+                let pos = (0.5 - 0.5 * (std::f64::consts::TAU * (t / 3.2).min(1.0)).cos()) as f32;
+                eng.set_enclosure(1, eid, pos);
+            }
+            eng.render_block(&mut bl[..chunk], &mut br[..chunk]);
+            for i in 0..chunk {
+                out.push(bl[i]);
+                out.push(br[i]);
+            }
+            frame += chunk;
+        }
+        let elapsed = t0.elapsed().as_secs_f64().max(1e-9);
+        let x_rt = (total_frames as f64 / sr as f64) / elapsed;
+        (
+            out,
+            eng.metrics.mean_release_ncc(),
+            eng.metrics.peak_voices,
+            x_rt,
+        )
+    };
+
+    let experiments: Vec<(&str, &str, &str, EngineConfig, bool, f64, &str, EngineConfig, bool, f64)> = vec![
+        (
+            "pair_01",
+            "Dal Moro Two-Path Swell Sweep vs Static Open",
+            "sw_two_path_swell",
+            EngineConfig { sample_rate: sr, sync_streaming: true, ..Default::default() },
+            true,
+            0.0,
+            "static_open_reference",
+            EngineConfig { sample_rate: sr, sync_streaming: true, ..Default::default() },
+            false,
+            0.0,
+        ),
+        (
+            "pair_02",
+            "Persistent St. Jakobus Spatial Room Engine ON vs OFF",
+            "st_jakobus_room_on",
+            EngineConfig { sample_rate: sr, sync_streaming: true, enable_room_engine: true, ..Default::default() },
+            false,
+            0.0,
+            "room_engine_off",
+            EngineConfig { sample_rate: sr, sync_streaming: true, enable_room_engine: false, ..Default::default() },
+            false,
+            0.0,
+        ),
+        (
+            "pair_03",
+            "32-Tap Adaptive Sinc vs 4-Tap Hermite (+35c Retuning Stress)",
+            "sinc_reference32",
+            EngineConfig { sample_rate: sr, sync_streaming: true, resampler_quality: ResamplerQuality::Reference32, ..Default::default() },
+            false,
+            35.0,
+            "fast_hermite4",
+            EngineConfig { sample_rate: sr, sync_streaming: true, resampler_quality: ResamplerQuality::FastHermite, ..Default::default() },
+            false,
+            35.0,
+        ),
+    ];
+
+    let mut pairs = Vec::new();
+    let mut sheet = String::from("# Schwellwerk Blind A/B Listening Evaluation Sheet\n\n");
+    sheet.push_str(&format!("Organ: **{}** (all pairs loudness-matched to {:.1} dBFS RMS)\n\n", organ.metadata.name, target_rms_dbfs));
+    sheet.push_str("Listen to each pair (`A` vs `B`) without opening `answer_key.json`. Note which clip sounds more natural/realistic and why.\n\n");
+    sheet.push_str("| Pair | Files | Preferred (A / B / Tie) | Notes |\n|---|---|---|---|\n");
+
+    for (idx, (pid, desc, name_x, cfg_x, sw_x, dt_x, name_y, cfg_y, sw_y, dt_y)) in
+        experiments.into_iter().enumerate()
+    {
+        let (mut pcm_x, ncc_x, pv_x, xrt_x) = render_variant(cfg_x, sw_x, dt_x);
+        let (mut pcm_y, ncc_y, pv_y, xrt_y) = render_variant(cfg_y, sw_y, dt_y);
+        let (rms_x, pk_x, corr_x, hf_x) = analyze_and_normalize_stereo(&mut pcm_x, target_rms_dbfs);
+        let (rms_y, pk_y, corr_y, hf_y) = analyze_and_normalize_stereo(&mut pcm_y, target_rms_dbfs);
+
+        let flip = (splitmix64(seed.wrapping_add(idx as u64 + 1)) & 1) == 1;
+        let file_a = format!("{pid}_A.wav");
+        let file_b = format!("{pid}_B.wav");
+
+        let (clip_a, clip_b) = if !flip {
+            write_wav_pcm24(out_dir.join(&file_a), sr, 2, &pcm_x)?;
+            write_wav_pcm24(out_dir.join(&file_b), sr, 2, &pcm_y)?;
+            (
+                AbClipMetrics { file: file_a.clone(), condition: name_x.into(), rms_dbfs: rms_x, peak_dbfs: pk_x, stereo_corr: corr_x, hf_brightness_db: hf_x, mean_release_ncc: ncc_x, peak_voices: pv_x, render_x_rt: xrt_x },
+                AbClipMetrics { file: file_b.clone(), condition: name_y.into(), rms_dbfs: rms_y, peak_dbfs: pk_y, stereo_corr: corr_y, hf_brightness_db: hf_y, mean_release_ncc: ncc_y, peak_voices: pv_y, render_x_rt: xrt_y },
+            )
+        } else {
+            write_wav_pcm24(out_dir.join(&file_a), sr, 2, &pcm_y)?;
+            write_wav_pcm24(out_dir.join(&file_b), sr, 2, &pcm_x)?;
+            (
+                AbClipMetrics { file: file_a.clone(), condition: name_y.into(), rms_dbfs: rms_y, peak_dbfs: pk_y, stereo_corr: corr_y, hf_brightness_db: hf_y, mean_release_ncc: ncc_y, peak_voices: pv_y, render_x_rt: xrt_y },
+                AbClipMetrics { file: file_b.clone(), condition: name_x.into(), rms_dbfs: rms_x, peak_dbfs: pk_x, stereo_corr: corr_x, hf_brightness_db: hf_x, mean_release_ncc: ncc_x, peak_voices: pv_x, render_x_rt: xrt_x },
+            )
+        };
+
+        sheet.push_str(&format!("| `{pid}` | `{file_a}` vs `{file_b}` | | |\n"));
+        pairs.push(AbPairRecord {
+            pair_id: pid.into(),
+            experiment: pid.into(),
+            description: desc.into(),
+            clip_a,
+            clip_b,
+        });
+    }
+
+    let manifest = AbKitManifest {
+        organ_name: organ.metadata.name.clone(),
+        seed,
+        target_rms_dbfs,
+        pairs,
+    };
+    std::fs::write(out_dir.join("README.md"), sheet)?;
+    std::fs::write(
+        out_dir.join("answer_key.json"),
+        serde_json::to_string_pretty(&manifest)?,
+    )?;
+
+    println!("=== Schwellwerk Blind A/B Evaluation Kit Generated ===");
+    println!("Directory:   {}", out_dir.display());
+    println!("Organ:       {} (seed={seed})", manifest.organ_name);
+    println!("Pairs:       {} (6 loudness-matched 24-bit stereo WAVs)", manifest.pairs.len());
+    println!("Sheet:       {}", out_dir.join("README.md").display());
+    println!("Sealed key:  {}", out_dir.join("answer_key.json").display());
+    let _ = bank;
+    Ok(())
+}
+
 fn cmd_devices() {
     println!("=== Audio Output Devices ===");
     for (i, d) in list_audio_output_devices().iter().enumerate() {
@@ -656,6 +1062,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cmd_bench_swell();
             Ok(())
         }
+        "bench-room" => {
+            cmd_bench_room();
+            Ok(())
+        }
         "devices" => {
             cmd_devices();
             Ok(())
@@ -671,6 +1081,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         "render-demo" if args.len() >= 4 => {
             cmd_render_demo(Path::new(&args[2]), Path::new(&args[3]))
+        }
+        "ab-kit" if args.len() >= 4 => {
+            let seed = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(42);
+            cmd_ab_kit(Path::new(&args[2]), Path::new(&args[3]), seed)
         }
         _ => {
             usage();

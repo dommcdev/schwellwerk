@@ -44,7 +44,9 @@ pub fn open_organ_dialog(tx: &mut Tx) {
         directory: dir,
         ..Default::default()
     }
-    .filter("GrandOrgue Organs", &["organ"]);
+    .filter("Organs (GO & Hauptwerk)", &["organ", "Organ_Hauptwerk_xml", "CustomOrgan_Hauptwerk_xml", "xml"])
+    .filter("GrandOrgue Organs", &["organ"])
+    .filter("Hauptwerk XML", &["Organ_Hauptwerk_xml", "CustomOrgan_Hauptwerk_xml", "xml"]);
     tx.open_file(options, |s: &mut AppState, result, _tx| {
         if let Ok(Some(path)) = result {
             s.start_load_organ(path);
@@ -65,7 +67,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             if let Some(p) = paths.iter().find(|p| {
                 p.extension()
                     .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("organ"))
+                    .is_some_and(|e| {
+                        let l = e.to_ascii_lowercase();
+                        l == "organ" || l == "xml" || l.contains("hauptwerk")
+                    })
             }) {
                 s.start_load_organ(p.clone());
             }
@@ -124,6 +129,17 @@ fn toolbar(s: &AppState, k: &Kit) -> El {
         .build(k)
         .key("toggle-wind");
 
+    let room_btn = Button::new(if s.room_enabled { "Room: St. Jakobus" } else { "Room: Off" })
+        .control_size(ControlSize::Small)
+        .variant(if s.room_enabled {
+            ButtonVariant::Neutral
+        } else {
+            ButtonVariant::Ghost
+        })
+        .on_press(|s: &mut AppState| s.toggle_room())
+        .build(k)
+        .key("toggle-room");
+
     let panic_btn = Button::new("All Notes Off")
         .control_size(ControlSize::Small)
         .variant(ButtonVariant::Ghost)
@@ -162,6 +178,7 @@ fn toolbar(s: &AppState, k: &Kit) -> El {
                     ),
             )
             .child(wind_btn)
+            .child(room_btn)
             .child(panic_btn),
     )
     .child(el().w_full().h(1.0).fill(k.c.border_weak))

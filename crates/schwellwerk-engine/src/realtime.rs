@@ -43,6 +43,7 @@ pub enum AudioCommand {
     EnclosureChanged { enclosure: EnclosureId, value: f32 },
     SetMasterGainDb(f32),
     SetWindEnabled(bool),
+    SetRoomEnabled(bool),
     AllNotesOff,
 }
 
@@ -285,6 +286,12 @@ impl OrganController {
         }
     }
 
+    pub fn set_room_enabled(&self, enabled: bool) {
+        if let Ok(mut g) = self.router.lock() {
+            let _ = g.cmd_tx.push(AudioCommand::SetRoomEnabled(enabled));
+        }
+    }
+
     pub fn all_notes_off(&self) {
         if let Ok(mut g) = self.router.lock() {
             let r = &mut *g;
@@ -494,6 +501,9 @@ impl LiveAudioSession {
                             }
                             AudioCommand::SetWindEnabled(on) => {
                                 engine.config.enable_wind_model = on;
+                            }
+                            AudioCommand::SetRoomEnabled(on) => {
+                                engine.config.enable_room_engine = on;
                             }
                             AudioCommand::AllNotesOff => {
                                 engine.all_notes_off();

@@ -19,6 +19,7 @@ use schwellwerk_dsp::cents_to_ratio;
 use schwellwerk_dsp::enclosure::SwellBoxProcessor;
 use schwellwerk_dsp::release_align::{ReleaseAlignConfig, align_release_multichannel};
 use schwellwerk_dsp::resampler::{ResamplerQuality, SincResamplerBank};
+use schwellwerk_dsp::spatial::{RoomPreset, SpatialRoomEngine};
 use schwellwerk_dsp::wind::{WindBranchParams, WindDeltaTracker};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -40,6 +41,10 @@ pub struct EngineConfig {
     /// `allow_wet_wind_pitch_mod` is explicitly set.
     pub enable_wind_model: bool,
     pub allow_wet_wind_pitch_mod: bool,
+    /// Enable persistent spatial room engine (early reflections + FDN late field).
+    /// Defaults to `false` for `AcousticsKind::Wet` sets (no double ambience) and
+    /// `true` for `Dry` / `SemiDry` sets; can be toggled live.
+    pub enable_room_engine: bool,
     /// Master output trim in dB (0.0 = unity).
     pub master_gain_db: f32,
 }
@@ -55,6 +60,7 @@ impl Default for EngineConfig {
             default_release_crossfade_ms: 15.0,
             enable_wind_model: true,
             allow_wet_wind_pitch_mod: false,
+            enable_room_engine: false,
             master_gain_db: 0.0,
         }
     }
@@ -100,9 +106,18 @@ pub struct OrganEngine {
     voices: Vec<Voice>,
     wind_branches: BTreeMap<WindchestId, WindDeltaTracker>,
     enclosures: BTreeMap<EnclosureId, SwellBoxProcessor>,
+    room: SpatialRoomEngine,
     /// Reusable per-windchest scratch buffers (zero allocation in `render_block`).
     scratch_l: Vec<f32>,
     scratch_r: Vec<f32>,
+    dir_l: Vec<f32>,
+    dir_r: Vec<f32>,
+    dif_l: Vec<f32>,
+    dif_r: Vec<f32>,
+    room_dir_l: Vec<f32>,
+    room_dir_r: Vec<f32>,
+    room_dif_l: Vec<f32>,
+    room_dif_r: Vec<f32>,
 }
 
 impl OrganEngine {
@@ -143,6 +158,8 @@ impl OrganEngine {
             );
         }
 
+        let room = SpatialRoomEngine::new(config.sample_rate as f32, RoomPreset::st_jakobus_ilmenau());
+
         Self {
             organ,
             console,
@@ -158,8 +175,17 @@ impl OrganEngine {
             voices,
             wind_branches,
             enclosures,
+            room,
             scratch_l: vec![0.0; 2048],
             scratch_r: vec![0.0; 2048],
+            dir_l: vec![0.0; 2048],
+            dir_r: vec![0.0; 2048],
+            dif_l: vec![0.0; 2048],
+            dif_r: vec![0.0; 2048],
+            room_dir_l: vec![0.0; 2048],
+            room_dir_r: vec![0.0; 2048],
+            room_dif_l: vec![0.0; 2048],
+            room_dif_r: vec![0.0; 2048],
         }
     }
 
@@ -411,6 +437,22 @@ impl OrganEngine {
         if self.scratch_l.len() < n {
             self.scratch_l.resize(n, 0.0);
             self.scratch_r.resize(n, 0.0);
+            self.dir_l.resize(n, 0.0);
+            self.dir_r.resize(n, 0.0);
+            self.dif_l.resize(n, 0.0);
+            self.dif_r.resize(n, 0.0);
+            self.room_dir_l.resize(n, 0.0);
+            self.room_dir_r.resize(n, 0.0);
+            self.room_dif_l.resize(n, 0.0);
+            self.room_dif_r.resize(n, 0.0);
+        }
+
+        let use_room = self.config.enable_room_engine;
+        if use_room {
+            self.room_dir_l[..n].fill(0.0);
+            self.room_dir_r[..n].fill(0.0);
+            self.room_dif_l[..n].fill(0.0);
+            self.room_dif_r[..n].fill(0.0);
         }
 
         let dt = 1.0 / self.config.sample_rate as f64;
@@ -494,18 +536,56 @@ impl OrganEngine {
             }
 
             // Apply Dal Moro two-path enclosures assigned to this windchest.
-            if let Some(wc) = self.organ.windchest(wc_id) {
-                for &enc_id in &wc.enclosures {
-                    if let Some(enc) = self.enclosures.get_mut(&enc_id) {
-                        enc.process_stereo(&mut self.scratch_l[..n], &mut self.scratch_r[..n]);
+            if use_room {
+                self.dir_l[..n].copy_from_slice(&self.scratch_l[..n]);
+                self.dir_r[..n].copy_from_slice(&self.scratch_r[..n]);
+                self.dif_l[..n].copy_from_slice(&self.scratch_l[..n]);
+                self.dif_r[..n].copy_from_slice(&self.scratch_r[..n]);
+                if let Some(wc) = self.organ.windchest(wc_id) {
+                    for &enc_id in &wc.enclosures {
+                        if let Some(enc) = self.enclosures.get_mut(&enc_id) {
+                            // Split direct vs diffuse sends so closing shutters lowers DRR / C80!
+                            enc.process_stereo_split(
+                                &self.scratch_l[..n],
+                                &self.scratch_r[..n],
+                                &mut self.dir_l[..n],
+                                &mut self.dir_r[..n],
+                                &mut self.dif_l[..n],
+                                &mut self.dif_r[..n],
+                            );
+                        }
                     }
                 }
+                for i in 0..n {
+                    self.room_dir_l[i] += self.dir_l[i];
+                    self.room_dir_r[i] += self.dir_r[i];
+                    self.room_dif_l[i] += self.dif_l[i];
+                    self.room_dif_r[i] += self.dif_r[i];
+                }
+            } else {
+                if let Some(wc) = self.organ.windchest(wc_id) {
+                    for &enc_id in &wc.enclosures {
+                        if let Some(enc) = self.enclosures.get_mut(&enc_id) {
+                            enc.process_stereo(&mut self.scratch_l[..n], &mut self.scratch_r[..n]);
+                        }
+                    }
+                }
+                for i in 0..n {
+                    left[i] += self.scratch_l[i];
+                    right[i] += self.scratch_r[i];
+                }
             }
+        }
 
-            for i in 0..n {
-                left[i] += self.scratch_l[i];
-                right[i] += self.scratch_r[i];
-            }
+        if use_room {
+            self.room.process_direct_diffuse(
+                &self.room_dir_l[..n],
+                &self.room_dir_r[..n],
+                &self.room_dif_l[..n],
+                &self.room_dif_r[..n],
+                &mut left[..n],
+                &mut right[..n],
+            );
         }
 
         let master = 10.0_f32.powf(self.config.master_gain_db / 20.0);

@@ -460,6 +460,7 @@ mod tests {
                 releases: Vec::new(),
                 borrowed_from: None,
                 is_dummy: false,
+                position_m: None,
             });
         }
         let rank1 = RankDefinition {

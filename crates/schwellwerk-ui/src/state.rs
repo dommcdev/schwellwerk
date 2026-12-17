@@ -10,7 +10,7 @@ use schwellwerk_engine::{
     EngineConfig, EngineTelemetry, LiveAudioSession, LoadPolicy, OrganEngine, SampleBank,
     list_audio_output_devices, list_midi_input_ports,
 };
-use schwellwerk_formats::odf::import_grandorgue_odf;
+use schwellwerk_formats::import_organ;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
@@ -67,6 +67,7 @@ pub struct AppState {
     pub held_ui_notes: HashSet<u8>,
     pub master_gain_db: f32,
     pub wind_enabled: bool,
+    pub room_enabled: bool,
     pub telemetry: EngineTelemetry,
     pub last_telemetry_poll: f64,
 
@@ -101,6 +102,7 @@ impl AppState {
             held_ui_notes: HashSet::new(),
             master_gain_db: -3.0,
             wind_enabled: true,
+            room_enabled: false,
             telemetry: EngineTelemetry::default(),
             last_telemetry_poll: 0.0,
             discovered_organs: discover_local_organs(),
@@ -136,6 +138,7 @@ impl AppState {
 
         let master_gain_db = self.master_gain_db;
         let wind_enabled = self.wind_enabled;
+        let room_enabled = self.room_enabled;
         let waker = self.waker.clone();
 
         let (tx, rx) = mpsc::channel();
@@ -144,7 +147,7 @@ impl AppState {
         std::thread::Builder::new()
             .name("schwellwerk-loader".into())
             .spawn(move || {
-                let res = load_organ_worker(&path, master_gain_db, wind_enabled);
+                let res = load_organ_worker(&path, master_gain_db, wind_enabled, room_enabled);
                 let _ = tx.send(res);
                 if let Some(w) = waker {
                     w();
@@ -278,6 +281,13 @@ impl AppState {
         }
     }
 
+    pub fn toggle_room(&mut self) {
+        self.room_enabled = !self.room_enabled;
+        if let Some(sess) = &self.session {
+            sess.controller.set_room_enabled(self.room_enabled);
+        }
+    }
+
     pub fn panic_all_notes_off(&mut self) {
         self.held_ui_notes.clear();
         if let Some(sess) = &self.session {
@@ -327,9 +337,10 @@ fn load_organ_worker(
     path: &Path,
     master_gain_db: f32,
     wind_enabled: bool,
+    room_enabled: bool,
 ) -> Result<LoadedOrganResult, String> {
     let t0 = Instant::now();
-    let (organ, report) = import_grandorgue_odf(path).map_err(|e| format!("ODF parse error: {e}"))?;
+    let (organ, report) = import_organ(path).map_err(|e| format!("Organ import error: {e}"))?;
 
     let mut bank = SampleBank::with_policy(LoadPolicy::HybridStream {
         attack_preload_ms: 400,
@@ -349,6 +360,7 @@ fn load_organ_worker(
             stream_slots: 256,
             sync_streaming: false,
             enable_wind_model: wind_enabled,
+            enable_room_engine: room_enabled,
             master_gain_db,
             ..Default::default()
         },

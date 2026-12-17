@@ -170,6 +170,10 @@ pub struct PipeDefinition {
     pub borrowed_from: Option<PipeId>,
     /// Silent placeholder pipe (`DUMMY`).
     pub is_dummy: bool,
+    /// Optional 3-D spatial position in metres `(x_right, y_forward, z_up)` relative
+    /// to console/case center (populated from Hauptwerk `VirtualOutputPos_*` or layout).
+    #[serde(default)]
+    pub position_m: Option<[f32; 3]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
