@@ -11,7 +11,7 @@ it a valuable single-pipe baseline, not a validation of coupled chord behavior.
 
 ## Digital-only follow-up
 
-Carlsson: author request sent by the project owner. Awaiting a response.
+Carlsson: author request sent by the project owner (awaiting response); exhaustive five-route digital archive hunt found no public scan online — see [updated Carlsson notes](digital/carlsson.md) and [detailed hunt logs](digital/carlsson-hunt/).
 For the other three missing works see [free digital routes and related readings](digital/alternatives.md).
 
 **Recovered:** [Braasch 2008, complete article from RPI](https://symphony.arch.rpi.edu/~braasj/.inside/.publications/Braasch2008JASA_PipeOrgan.pdf)
@@ -69,7 +69,7 @@ records a lower-priority Hammond paper timeout.
 
 ## Acquired files
 
-Twelve PDFs plus five supporting documents in `related/` are under `~/Downloads/Schwellwerk/primary-sources/` outside Git.
+Twelve PDFs plus six supporting documents in `related/` are under `~/Downloads/Schwellwerk/primary-sources/` outside Git.
 Paths in the original search notes under `recovery/downloads/` refer to the
 same topic folders on Pikachu. From the local PDF directory run
 `sha256sum -c ~/dev/projects/schwellwerk/research/source-recovery/SHA256SUMS`.
