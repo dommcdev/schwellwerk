@@ -13,7 +13,6 @@ it a valuable single-pipe baseline, not a validation of coupled chord behavior.
 
 **Pending author requests (submitted by project owner):**
 - **Carlsson (2002):** ResearchGate request sent; exhaustive five-route digital hunt found no public scan online — see [updated Carlsson notes](digital/carlsson.md) and [detailed hunt logs](digital/carlsson-hunt/). Fallback contact: GOArt's Joel Speerstra (`joel.speerstra@hsm.gu.se`) or Chalmers Library digitization inquiry.
-- **Nederveen & Dalmont (2004):** ResearchGate request sent; see [walls notes](digital/walls.md).
 
 **Remaining digital routes (not yet requested):** see [free digital routes and related readings](digital/alternatives.md) (email Prof. Stephan Pitsch for Pitsch 2005; $0 electronic-only article ILL via Blume for Nolle & Finch 1992).
 
@@ -32,9 +31,10 @@ Its Files tab has no link and the archive index yielded HTML only.
 [Fraunhofer](https://publica.fraunhofer.de/handle/publica/204134) supplied
 the abstract but its public ORIGINAL file list was empty.
 
+**Recovered:** [Nederveen & Dalmont (2004)](digital/walls.md) (author ResearchGate fulfillment, complete 13-page JSV 271 article, DOI `10.1016/S0022-460X(03)00643-6`). Verifies the `6 dB` level change, `20 cents` pitch shift, and wolf-note mode splitting on one thin-walled slightly elliptical metal flue pipe (`L = 600 mm, r = 23 mm, h = 0.5 mm, a = 24 mm, b = 22 mm`) only when the `n = 2` shell mode (`259.5 Hz, Q ≈ 60`) nearly coincides with the air mode (`259.7 Hz`).
+
 **Exact full text still unverified:** [Carlsson](digital/carlsson.md),
-[Pitsch](digital/pitsch.md), [Nolle & Finch](digital/nolle.md) and
-[Nederveen & Dalmont](digital/walls.md). These logs describe searches, not
+[Pitsch](digital/pitsch.md), and [Nolle & Finch](digital/nolle.md). These logs describe searches, not
 proof of absence. Only electronic delivery is useful for this project.
 
 ## Original priority list and catalog references
@@ -72,7 +72,7 @@ records a lower-priority Hammond paper timeout.
 
 ## Acquired files
 
-All **20 verified unique PDFs** are consolidated in `~/Downloads/Schwellwerk/sources/` outside Git (synced across machines).
+All **21 verified unique PDFs** are consolidated in `~/Downloads/Schwellwerk/sources/` outside Git (synced across machines).
 From that directory run `sha256sum -c ~/dev/projects/schwellwerk/research/source-recovery/SHA256SUMS`.
 
 | File | Work | Topic / Notes |
@@ -90,6 +90,7 @@ From that directory run `sha256sum -c ~/dev/projects/schwellwerk/research/source
 | `Fidom-2020-Making-Musicians-Think.pdf` | Hans Fidom (2020) | Organ design, wind & historical reconstruction (19 pp., cites Carlsson) |
 | `Giordano-Saenger-2023-FA-Air-Jet-Dynamics.pdf` | Giordano & Saenger (Forum Acusticum 2023) | Air jet dynamics in a flue instrument ([notes](flue.md)) |
 | `Miklos-et-al-2003-JASA-Reed-Vibration-Without-Resonators.pdf` | Miklós, Angster, Pitsch & Rossing (JASA 113, 2003) | Bare reed vibration & pressure sweep ([notes](digital/reed.md)) |
+| `Nederveen-Dalmont-2004-JSV-Wall-Resonances.pdf` | Nederveen & Dalmont (JSV 271, 2004) | Thin-walled elliptical pipe wall resonance & wolf-note splitting ([notes](digital/walls.md)) |
 | `Pitsch-et-al-2004-IBP-444-Offene-Windsysteme.pdf` | Pitsch, Schaupp, Angster & Miklós (IBP 444, 2004) | Fraunhofer summary of open wind systems ([notes](pitsch.md)) |
 | `Rioux-2001-PhD-Sound-Quality-Flue-Organ-Pipes.pdf` | Vincent Rioux (PhD thesis, Chalmers 2001) | Flue voicing & sound quality (210 pp.) |
 | `Rucz-2015-PhD-Sound-Design-Organ-Pipes.pdf` | Péter Rucz (PhD thesis, BME 2015) | Organ pipe acoustics, wall vibration & reeds (176 pp.) |
