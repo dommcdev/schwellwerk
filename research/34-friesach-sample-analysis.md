@@ -4,11 +4,11 @@
 
 Read-only inspection of `~/programs/GrandOrgue/Organs/Friesach.organ` and `Data - Friesach`. The installation directory reports 17 GB (`du -sh`, rounded; the parent installation is reported as 18 GB). The set contains 12,148 `.wav` files. A deliberately narrow representative sample was used: MIDI 60 (`060-c.wav`) from HW Principal 8, HW Rohrflote 8, and HW Trompete 8, plus matching release files R0–R3. Python analysis used NumPy/SciPy/soundfile; WAV chunk metadata was parsed directly. No full-set audio pass was made.
 
-Reproduce with Python containing numpy, scipy and soundfile:
+Reproduce with Python containing NumPy and soundfile:
 
 ```sh
 python3 -m venv /tmp/schwellwerk-analysis/v
-/tmp/schwellwerk-analysis/v/bin/pip install numpy scipy soundfile
+/tmp/schwellwerk-analysis/v/bin/pip install numpy soundfile
 /tmp/schwellwerk-analysis/v/bin/python -I ~/dev/projects/schwellwerk/research/scripts/analyze.py
 /tmp/schwellwerk-analysis/v/bin/python -I ~/dev/projects/schwellwerk/research/scripts/chunks.py
 ```
@@ -37,7 +37,15 @@ Each attack file has one `smpl` loop. Stored loop start/end indices (inclusive, 
 | Rohrflote / MIDI 60 | 4 | 5.406, 4.949, 4.793, 4.967 s |
 | Trompete / MIDI 60 | 4 | 5.834, 5.334, 4.737, 5.110 s |
 
-The ODF's `Pipe025ReleaseCount=4` is confirmed for each matching rank/key. The different variants have `MaxKeyPressTime` boundaries (visible in the ODF, and not duplicated here); they are not four attacks. The ODF has no attack-count declaration on these sustained pipes. “Number of attacks per pipe” beyond the sampled main attack plus any rank-specific ODF attack entries was not exhaustively counted. ODF global system noise entries do have separate attack/release samples; those are not pipe sample counts.
+`chunks.py` confirms `Pipe025ReleaseCount=4` for each matching rank/key. In ODF entry order (001–004), the `MaxKeyPressTime` values in milliseconds are:
+
+| Stop | 001 (unbounded) | 002 | 003 | 004 |
+|---|---:|---:|---:|---:|
+| Principal | −1 | 142 | 225 | 271 |
+| Rohrflote | −1 | 134 | 149 | 298 |
+| Trompete | −1 | 129 | 188 | 258 |
+
+This gives a useful importer test. At 160 ms the smallest applicable finite maximum is **225 ms for Principal, 298 ms for Rohrflote and 188 ms for Trompete**. A single keyboard-wide split would lose the author's choices. Test right on either side of each boundary, and check that the unbounded first entry does not mask the others. These are release variants, not alternate attacks. Global system noises have separate samples.
 
 ### Spectra and tuning
 
