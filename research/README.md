@@ -1,5 +1,8 @@
 # Schwellwerk research
 
+**[Primary source recovery and library queue](source-recovery/README.md)** —
+recovered full texts, measurements, and remaining priorities.
+
 **[Second-pass evidence and corrections](deep-dives/README.md)** — start
 here before relying on numerical claims or implementing the proposals below.
 
