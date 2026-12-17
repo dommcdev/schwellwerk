@@ -1,3 +1,9 @@
+/target
+Cargo.lock
+*.wav
+*.flac
+*.raw
+.DS_Store
 __pycache__/
-.venv/
-research/deep-dives/acoustics-work/*.sofa
+*.pyc
+crates/schwellwerk-ui/target/

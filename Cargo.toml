@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/schwellwerk-core",
+    "crates/schwellwerk-dsp",
+    "crates/schwellwerk-formats",
+    "crates/schwellwerk-engine",
+    "crates/schwellwerk-cli",
+]
+exclude = [
+    # Native Rune UI crate lives under crates/schwellwerk-ui with its own pinned
+    # anomalyco/rune dependency and [patch.crates-io] block so core/DSP/CLI builds
+    # and tests stay fast and dependency-light.
+    "crates/schwellwerk-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+rtrb = "0.3"
+cpal = "0.15"
+midir = "0.10"
+
+schwellwerk-core = { path = "crates/schwellwerk-core" }
+schwellwerk-dsp = { path = "crates/schwellwerk-dsp" }
+schwellwerk-formats = { path = "crates/schwellwerk-formats" }
+schwellwerk-engine = { path = "crates/schwellwerk-engine" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

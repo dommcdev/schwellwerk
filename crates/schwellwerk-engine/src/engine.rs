@@ -1,0 +1,602 @@
+//! Top-level polyphonic organ rendering engine.
+//!
+//! Combines:
+//! - Physical pipe identity (`ConsoleState`),
+//! - Hybrid attack-resident + lock-free async disk streaming (`SampleBank` + `StreamPool`),
+//! - 32-tap adaptive Kaiser-sinc resampling (`SincResamplerBank`),
+//! - Multichannel NCC release alignment (`align_release_multichannel`),
+//! - Coupled pneumatic wind network with recording-condition delta (`WindDeltaTracker`),
+//! - Dal Moro (2023) / Braasch (2008) two-path swell box (`SwellBoxProcessor`).
+
+use crate::sample_bank::{SampleBank, SampleId};
+use crate::streaming::StreamPool;
+use crate::voice::{TAIL_HISTORY_FRAMES, Voice, VoiceKind};
+use schwellwerk_core::{
+    AcousticsKind, ConsoleAction, ConsoleState, CouplerId, DeviceId, EnclosureId, ManualId,
+    OrganDefinition, PipeId, StopId, WindchestId,
+};
+use schwellwerk_dsp::cents_to_ratio;
+use schwellwerk_dsp::enclosure::SwellBoxProcessor;
+use schwellwerk_dsp::release_align::{ReleaseAlignConfig, align_release_multichannel};
+use schwellwerk_dsp::resampler::{ResamplerQuality, SincResamplerBank};
+use schwellwerk_dsp::wind::{WindBranchParams, WindDeltaTracker};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    pub sample_rate: u32,
+    pub max_voices: usize,
+    /// Number of pre-allocated concurrent disk-streaming slots (for long releases).
+    pub stream_slots: usize,
+    /// When true, uses a deterministic synchronous streamer (for offline renders & tests);
+    /// when false, spawns the real-time background disk I/O worker thread.
+    pub sync_streaming: bool,
+    pub resampler_quality: ResamplerQuality,
+    /// Default release crossfade length (ms) if ODF omits one.
+    pub default_release_crossfade_ms: f32,
+    /// Enable coupled pneumatic wind network modeling.
+    /// Note: pitch modulation is still gated off for `AcousticsKind::Wet` unless
+    /// `allow_wet_wind_pitch_mod` is explicitly set.
+    pub enable_wind_model: bool,
+    pub allow_wet_wind_pitch_mod: bool,
+    /// Master output trim in dB (0.0 = unity).
+    pub master_gain_db: f32,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            sample_rate: 48_000,
+            max_voices: 2048,
+            stream_slots: 256,
+            sync_streaming: false,
+            resampler_quality: ResamplerQuality::Reference32,
+            default_release_crossfade_ms: 15.0,
+            enable_wind_model: true,
+            allow_wet_wind_pitch_mod: false,
+            master_gain_db: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EngineMetrics {
+    pub active_sustain_voices: usize,
+    pub active_release_voices: usize,
+    pub active_stream_slots: usize,
+    pub peak_voices: usize,
+    pub voice_steals: u64,
+    pub stream_opens: u64,
+    pub stream_underruns: u64,
+    pub total_releases_aligned: u64,
+    pub sum_release_ncc: f64,
+    pub min_release_ncc: f32,
+    pub peak_output_abs: f32,
+    pub last_block_peak_l: f32,
+    pub last_block_peak_r: f32,
+    pub primary_chest_pressure_pa: f32,
+}
+
+impl EngineMetrics {
+    pub fn mean_release_ncc(&self) -> f32 {
+        if self.total_releases_aligned == 0 {
+            0.0
+        } else {
+            (self.sum_release_ncc / self.total_releases_aligned as f64) as f32
+        }
+    }
+}
+
+/// Complete real-time-safe organ engine (also usable deterministically offline).
+pub struct OrganEngine {
+    pub organ: OrganDefinition,
+    pub console: ConsoleState,
+    pub samples: SampleBank,
+    pub config: EngineConfig,
+    pub metrics: EngineMetrics,
+    streams: StreamPool,
+    resampler: Arc<SincResamplerBank>,
+    voices: Vec<Voice>,
+    wind_branches: BTreeMap<WindchestId, WindDeltaTracker>,
+    enclosures: BTreeMap<EnclosureId, SwellBoxProcessor>,
+    /// Reusable per-windchest scratch buffers (zero allocation in `render_block`).
+    scratch_l: Vec<f32>,
+    scratch_r: Vec<f32>,
+}
+
+impl OrganEngine {
+    pub fn new(organ: OrganDefinition, samples: SampleBank, config: EngineConfig) -> Self {
+        let console = ConsoleState::from_organ(&organ);
+        let mut voices = Vec::with_capacity(config.max_voices);
+        voices.resize_with(config.max_voices, Voice::default);
+
+        let shared_samples: Arc<[Arc<crate::sample_bank::LoadedSample>]> =
+            samples.all_samples().to_vec().into();
+        let streams = if config.sync_streaming {
+            StreamPool::new_sync(config.stream_slots, shared_samples)
+        } else {
+            StreamPool::new_async(config.stream_slots, shared_samples)
+        };
+
+        let mut wind_branches = BTreeMap::new();
+        for wc in &organ.windchests {
+            wind_branches.insert(wc.id, WindDeltaTracker::new(WindBranchParams::default()));
+        }
+        if wind_branches.is_empty() {
+            wind_branches.insert(1, WindDeltaTracker::new(WindBranchParams::default()));
+        }
+
+        let mut enclosures = BTreeMap::new();
+        for enc in &organ.enclosures {
+            let hf_db = enc.high_shelf_attenuation_db.unwrap_or(-20.0);
+            let hf_hz = enc.high_shelf_hz.unwrap_or(840.0);
+            enclosures.insert(
+                enc.id,
+                SwellBoxProcessor::new(
+                    config.sample_rate as f32,
+                    enc.min_amplitude.max(0.05),
+                    hf_db,
+                    hf_hz,
+                    enc.default_position,
+                ),
+            );
+        }
+
+        Self {
+            organ,
+            console,
+            samples,
+            config,
+            metrics: EngineMetrics {
+                min_release_ncc: 1.0,
+                primary_chest_pressure_pa: 850.0,
+                ..Default::default()
+            },
+            streams,
+            resampler: Arc::new(SincResamplerBank::new()),
+            voices,
+            wind_branches,
+            enclosures,
+            scratch_l: vec![0.0; 2048],
+            scratch_r: vec![0.0; 2048],
+        }
+    }
+
+    pub fn set_stop(&mut self, stop: StopId, engaged: bool) {
+        let actions = self.console.set_stop(&self.organ, stop, engaged);
+        self.apply_actions(&actions);
+    }
+
+    pub fn set_coupler(&mut self, coupler: CouplerId, engaged: bool) {
+        let actions = self.console.set_coupler(&self.organ, coupler, engaged);
+        self.apply_actions(&actions);
+    }
+
+    pub fn key_down(&mut self, device: DeviceId, manual: ManualId, midi_note: u8, velocity: u8) {
+        let actions = self
+            .console
+            .key_down(&self.organ, device, manual, midi_note, velocity);
+        self.apply_actions(&actions);
+    }
+
+    pub fn key_up(&mut self, device: DeviceId, manual: ManualId, midi_note: u8) {
+        let actions = self.console.key_up(&self.organ, device, manual, midi_note);
+        self.apply_actions(&actions);
+    }
+
+    pub fn set_enclosure(&mut self, device: DeviceId, enclosure: EnclosureId, value: f32) {
+        let actions = self.console.set_enclosure(device, enclosure, value);
+        self.apply_actions(&actions);
+    }
+
+    pub fn device_disconnected(&mut self, device: DeviceId) {
+        let actions = self.console.disconnect_device(&self.organ, device);
+        self.apply_actions(&actions);
+    }
+
+    pub fn all_notes_off(&mut self) {
+        let fade = ((0.020 * self.config.sample_rate as f32) as usize).max(64);
+        for v in &mut self.voices {
+            if v.active && (v.fade_len == 0 || v.fade_in) {
+                v.begin_fade_out(fade, 0.5);
+            }
+        }
+        self.console = ConsoleState::from_organ(&self.organ);
+    }
+
+    pub fn enclosure_position(&self, enclosure: EnclosureId) -> f32 {
+        self.enclosures
+            .get(&enclosure)
+            .map(|e| e.current_position())
+            .unwrap_or(1.0)
+    }
+
+    /// Apply a single resolved `ConsoleAction`. Strictly allocation-free on the RT thread.
+    pub fn apply_action(&mut self, action: &ConsoleAction) {
+        match *action {
+            ConsoleAction::PipeOn { pipe, velocity } => self.trigger_pipe_on(pipe, velocity),
+            ConsoleAction::PipeOff { pipe } => self.trigger_pipe_off(pipe),
+            ConsoleAction::EnclosureChanged { enclosure, value } => {
+                if let Some(proc) = self.enclosures.get_mut(&enclosure) {
+                    proc.set_target(value);
+                }
+            }
+            ConsoleAction::TremulantChanged { .. } => {}
+        }
+    }
+
+    pub fn apply_actions(&mut self, actions: &[ConsoleAction]) {
+        for action in actions {
+            self.apply_action(action);
+        }
+    }
+
+    fn allocate_voice_slot(&mut self) -> usize {
+        if let Some(idx) = self.voices.iter().position(|v| !v.active) {
+            return idx;
+        }
+        // Energy-aware stealing: steal the oldest release voice first, never a held note if avoidable.
+        self.metrics.voice_steals += 1;
+        let victim = self
+            .voices
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.kind == VoiceKind::Release)
+            .max_by_key(|(_, v)| v.age_frames)
+            .or_else(|| {
+                self.voices
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, v)| v.age_frames)
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        self.voices[victim].stop(&self.streams);
+        victim
+    }
+
+    fn trigger_pipe_on(&mut self, pipe_id: PipeId, velocity: u8) {
+        let Some(loaded) = self.samples.get(pipe_id) else {
+            return;
+        };
+        let Some(attack_id) = select_attack(&self.samples, &loaded.attacks, velocity, false) else {
+            return;
+        };
+        let Some(attack) = self.samples.sample(attack_id) else {
+            return;
+        };
+        let Some(voicing) = self.organ.effective_pipe_voicing(pipe_id) else {
+            return;
+        };
+        let windchest_id = self
+            .organ
+            .rank(pipe_id.rank)
+            .map(|r| r.windchest_id)
+            .unwrap_or(1);
+
+        let sr_ratio = attack.sample_rate as f64 / self.config.sample_rate as f64;
+        let pitch_ratio = cents_to_ratio(voicing.total_pitch_cents());
+        let base_ratio = sr_ratio * pitch_ratio;
+        let gain = voicing.linear_gain();
+
+        let stream = if attack.needs_streaming(attack.total_frames) {
+            let h = self.streams.open_stream(
+                attack_id,
+                attack.resident_end_frame(),
+                attack.total_frames,
+            );
+            if h.is_some() {
+                self.metrics.stream_opens += 1;
+            }
+            h
+        } else {
+            None
+        };
+
+        let slot = self.allocate_voice_slot();
+        self.voices[slot].start_sustain(pipe_id, windchest_id, attack_id, stream, base_ratio, gain);
+    }
+
+    fn trigger_pipe_off(&mut self, pipe_id: PipeId) {
+        // Find active non-fading sustain voice for this pipe.
+        let Some(sus_idx) = self.voices.iter().position(|v| {
+            v.active && v.kind == VoiceKind::Sustain && v.pipe_id == pipe_id && v.fade_len == 0
+        }) else {
+            return;
+        };
+
+        let held_ms =
+            (self.voices[sus_idx].age_frames * 1000 / self.config.sample_rate as u64) as u32;
+        let base_ratio = self.voices[sus_idx].base_ratio;
+        let gain = self.voices[sus_idx].gain;
+        let windchest_id = self.voices[sus_idx].windchest_id;
+
+        let mut tail_buf = [0.0_f32; TAIL_HISTORY_FRAMES * 2];
+        let valid_tail = self.voices[sus_idx].copy_tail_history(&mut tail_buf);
+
+        let release_id_opt = self
+            .samples
+            .get(pipe_id)
+            .and_then(|lp| select_release(&self.samples, &lp.releases, held_ms, false));
+
+        let Some(release_id) = release_id_opt else {
+            let fade_frames = ((0.030 * self.config.sample_rate as f32) as usize).max(64);
+            self.voices[sus_idx].begin_fade_out(fade_frames, 0.5);
+            return;
+        };
+        let Some(release) = self.samples.sample(release_id) else {
+            return;
+        };
+
+        // Run multichannel NCC seam alignment on the resident release prefix.
+        let cue = release.cue_point_frame;
+        let ch = release.channels.max(1) as usize;
+        let rel_slice = release.resident_slice_from(cue);
+
+        let alignment = if valid_tail >= 16 && ch >= 2 {
+            align_release_multichannel(
+                &tail_buf[..valid_tail * 2],
+                rel_slice,
+                2,
+                ReleaseAlignConfig::default(),
+            )
+        } else {
+            schwellwerk_dsp::release_align::ReleaseAlignment {
+                offset_frames: 0,
+                correlation: 0.0,
+                score: 0.0,
+                linear_fade_blend: 0.0,
+            }
+        };
+
+        self.metrics.total_releases_aligned += 1;
+        self.metrics.sum_release_ncc += alignment.correlation as f64;
+        self.metrics.min_release_ncc = self.metrics.min_release_ncc.min(alignment.correlation);
+
+        let xfade_ms = release
+            .release_crossfade_ms
+            .unwrap_or(self.config.default_release_crossfade_ms)
+            .clamp(3.0, 200.0);
+        let xfade_frames =
+            ((xfade_ms * 0.001) * self.config.sample_rate as f32).round() as usize;
+        let xfade_frames = xfade_frames.max(32);
+
+        // Schedule asynchronous disk streaming for any release tail past the resident prefix.
+        let stream = if release.needs_streaming(release.release_end_frame) {
+            let h = self.streams.open_stream(
+                release_id,
+                release.resident_end_frame(),
+                release.release_end_frame,
+            );
+            if h.is_some() {
+                self.metrics.stream_opens += 1;
+            }
+            h
+        } else {
+            None
+        };
+
+        // Start fading sustain voice and launch aligned release voice inheriting `base_ratio`.
+        self.voices[sus_idx].begin_fade_out(xfade_frames, alignment.linear_fade_blend);
+
+        let rel_slot = self.allocate_voice_slot();
+        let start_phase = (cue + alignment.offset_frames) as f64;
+        self.voices[rel_slot].start_release(
+            pipe_id,
+            windchest_id,
+            release_id,
+            stream,
+            start_phase,
+            base_ratio,
+            gain,
+            xfade_frames,
+            alignment.linear_fade_blend,
+        );
+    }
+
+    /// Render `left.len()` frames into `(left, right)` (overwriting buffers).
+    /// Strictly allocation-free and lock-free for block sizes `<= 2048`.
+    pub fn render_block(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let n = left.len().min(right.len());
+        if n == 0 {
+            return;
+        }
+        // In deterministic offline/sync mode, top up disk streams before rendering.
+        self.streams.pump_sync();
+
+        left[..n].fill(0.0);
+        right[..n].fill(0.0);
+
+        if self.scratch_l.len() < n {
+            self.scratch_l.resize(n, 0.0);
+            self.scratch_r.resize(n, 0.0);
+        }
+
+        let dt = 1.0 / self.config.sample_rate as f64;
+        let allow_pitch_mod = self.config.enable_wind_model
+            && (self.organ.metadata.acoustics != AcousticsKind::Wet
+                || self.config.allow_wet_wind_pitch_mod);
+
+        let mut sustain_count = 0usize;
+        let mut release_count = 0usize;
+        let mut primary_p_pa = 850.0_f32;
+
+        for wc_idx in 0..self.organ.windchests.len().max(1) {
+            let wc_id = self
+                .organ
+                .windchests
+                .get(wc_idx)
+                .map(|w| w.id)
+                .unwrap_or(1);
+
+            // Count air-consuming pipes on this windchest (release tails never consume air!).
+            let mut active_sustain_wc = 0usize;
+            for v in &self.voices {
+                if v.active && v.windchest_id == wc_id && v.kind == VoiceKind::Sustain {
+                    active_sustain_wc += 1;
+                }
+            }
+
+            let mut pitch_mod = 1.0_f64;
+            let mut amp_mod = 1.0_f32;
+            if self.config.enable_wind_model
+                && let Some(tracker) = self.wind_branches.get_mut(&wc_id)
+            {
+                let per_pipe_g = 2.1e-5;
+                let g_pipes = active_sustain_wc as f64 * per_pipe_g;
+                for _ in 0..n {
+                    tracker.step(dt, g_pipes, per_pipe_g);
+                }
+                if wc_idx == 0 {
+                    primary_p_pa = tracker.ensemble.chest_pressure_pa as f32;
+                }
+                // Recording-condition delta: isolated solo notes get delta == 0;
+                // coupled chords receive exact physical wind sag & recovery!
+                let rel_dp = tracker.relative_coupled_deviation();
+                if allow_pitch_mod {
+                    let cents = rel_dp * 15.0;
+                    pitch_mod = cents_to_ratio(cents);
+                }
+                if self.organ.metadata.acoustics != AcousticsKind::Wet
+                    || self.config.allow_wet_wind_pitch_mod
+                {
+                    amp_mod = (1.0 + 0.5 * rel_dp as f32).clamp(0.7, 1.3);
+                }
+            }
+
+            self.scratch_l[..n].fill(0.0);
+            self.scratch_r[..n].fill(0.0);
+
+            for v in &mut self.voices {
+                if !v.active || v.windchest_id != wc_id {
+                    continue;
+                }
+                let underrun = v.render_add(
+                    &self.samples,
+                    &self.streams,
+                    &self.resampler,
+                    self.config.resampler_quality,
+                    pitch_mod,
+                    amp_mod,
+                    &mut self.scratch_l[..n],
+                    &mut self.scratch_r[..n],
+                );
+                if underrun {
+                    self.metrics.stream_underruns += 1;
+                }
+                if v.active {
+                    match v.kind {
+                        VoiceKind::Sustain => sustain_count += 1,
+                        VoiceKind::Release => release_count += 1,
+                    }
+                }
+            }
+
+            // Apply Dal Moro two-path enclosures assigned to this windchest.
+            if let Some(wc) = self.organ.windchest(wc_id) {
+                for &enc_id in &wc.enclosures {
+                    if let Some(enc) = self.enclosures.get_mut(&enc_id) {
+                        enc.process_stereo(&mut self.scratch_l[..n], &mut self.scratch_r[..n]);
+                    }
+                }
+            }
+
+            for i in 0..n {
+                left[i] += self.scratch_l[i];
+                right[i] += self.scratch_r[i];
+            }
+        }
+
+        let master = 10.0_f32.powf(self.config.master_gain_db / 20.0);
+        let mut peak = self.metrics.peak_output_abs;
+        let mut blk_l = 0.0_f32;
+        let mut blk_r = 0.0_f32;
+        for i in 0..n {
+            left[i] *= master;
+            right[i] *= master;
+            let al = left[i].abs();
+            let ar = right[i].abs();
+            blk_l = blk_l.max(al);
+            blk_r = blk_r.max(ar);
+            peak = peak.max(al).max(ar);
+        }
+
+        self.metrics.active_sustain_voices = sustain_count;
+        self.metrics.active_release_voices = release_count;
+        self.metrics.active_stream_slots = self.streams.active_slots();
+        self.metrics.peak_voices = self.metrics.peak_voices.max(sustain_count + release_count);
+        self.metrics.peak_output_abs = peak;
+        self.metrics.last_block_peak_l = blk_l;
+        self.metrics.last_block_peak_r = blk_r;
+        self.metrics.primary_chest_pressure_pa = primary_p_pa;
+    }
+}
+
+fn select_attack(
+    bank: &SampleBank,
+    attacks: &[SampleId],
+    velocity: u8,
+    wave_trem_on: bool,
+) -> Option<SampleId> {
+    let mut best: Option<(u8, SampleId)> = None;
+    for &id in attacks {
+        let Some(a) = bank.sample(id) else {
+            continue;
+        };
+        if let Some(req_trem) = a.is_tremulant
+            && req_trem != wave_trem_on
+        {
+            continue;
+        }
+        if a.min_velocity > velocity {
+            continue;
+        }
+        if best.is_none_or(|(prev_v, _)| a.min_velocity > prev_v) {
+            best = Some((a.min_velocity, id));
+        }
+    }
+    best.map(|(_, id)| id).or_else(|| attacks.first().copied())
+}
+
+/// Duration-aware release selection (matches GrandOrgue / Hauptwerk semantics):
+/// pick the release matching tremulant state with the tightest
+/// `max_key_press_time_ms >= held_ms`, falling back to infinite (`None`).
+fn select_release(
+    bank: &SampleBank,
+    releases: &[SampleId],
+    held_ms: u32,
+    wave_trem_on: bool,
+) -> Option<SampleId> {
+    let mut best_bounded: Option<(u32, SampleId)> = None;
+    let mut fallback_infinite: Option<SampleId> = None;
+
+    for &id in releases {
+        let Some(r) = bank.sample(id) else {
+            continue;
+        };
+        if let Some(req_trem) = r.is_tremulant
+            && req_trem != wave_trem_on
+        {
+            continue;
+        }
+        match r.max_key_press_time_ms {
+            Some(limit) if limit >= held_ms => {
+                if best_bounded.is_none_or(|(prev, _)| limit < prev) {
+                    best_bounded = Some((limit, id));
+                }
+            }
+            None => {
+                if fallback_infinite.is_none() {
+                    fallback_infinite = Some(id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    best_bounded
+        .map(|(_, id)| id)
+        .or(fallback_infinite)
+        .or_else(|| releases.first().copied())
+}

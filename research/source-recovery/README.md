@@ -72,7 +72,7 @@ records a lower-priority Hammond paper timeout.
 
 ## Acquired files
 
-All **21 verified unique PDFs** are consolidated in `~/Downloads/Schwellwerk/sources/` outside Git (synced across machines).
+All **30 verified unique PDFs** are consolidated in `~/Downloads/Schwellwerk/sources/` outside Git (synced across machines).
 From that directory run `sha256sum -c ~/dev/projects/schwellwerk/research/source-recovery/SHA256SUMS`.
 
 | File | Work | Topic / Notes |
@@ -80,14 +80,19 @@ From that directory run `sha256sum -c ~/dev/projects/schwellwerk/research/source
 | `Angster-et-al-1999-DAGA-Winddruckaenderungen.pdf` | Angster, Pitsch, Zagyva & Miklós (DAGA 1999) | Wind-pressure changes on pipe sound (2 pp.) |
 | `Angster-Pitsch-Miklos-2007-ISMA-Wind-System-Design.pdf` | Angster, Pitsch & Miklós (ISMA 2007) | Open wind-system measurements & chest regulator ([notes](digital/alternatives.md)) |
 | `Angster-2020-Akustik-Journal-Fraunhofer-Orgelforschung.pdf` | Angster (Akustik Journal 03/2020) | Fraunhofer IBP organ research overview (76 pp.) |
+| `Braasch-Ahrens-2000-Acustica-Free-Reed-Attack-Transients.pdf` | Braasch & Ahrens (Acustica 86, 2000) | Attack transients of free reeds vs. striking reed & diapason (9 pp.) |
 | `Braasch-Schmidt-2004-DAGA-Expression-Devices.pdf` | Braasch & Schmidt (CFA/DAGA 2004) | Expression devices short paper ([notes](enclosure.md)) |
 | `Braasch-2008-JASA-Expression-Devices.pdf` | Braasch (JASA 123, 2008) | Full 11-page swell-box & crescendo study ([notes](digital/braasch.md)) |
+| `Canfield-Dafilou-Katz-2023-AES-Pipe-Organ-Auralization.pdf` | Canfield-Dafilou & Katz (AES 155, 2023) | Virtual source configurations for pipe organ auralization (10 pp.) |
 | `Castellengo-1999-Acustica-Initial-Transients.pdf` | Castellengo (Acustica 85, 1999) | Initial transients in flute-like instruments ([notes](flue.md)) |
 | `Castellengo-2004-ISMA-Pressure-Rise.pdf` | Castellengo (ISMA 2004) | Pressure rise and attack regimes ([notes](flue.md)) |
 | `Chabassier-Auvray-2022-DAFx-Reed-Control-Parameters.pdf` | Chabassier & Auvray (DAFx 2022) | Reed physical-model control parameters ([notes](synthesis.md)) |
+| `Dal-Moro-et-al-2022-CFA-Boite-Expressive.pdf` | Dal Moro, Villegas Curulla, Fabre et al. (CFA 2022) | Swell box pipe density & variable facade aperture (8 pp.) |
+| `Dal-Moro-2023-PhD-Buffet-and-Swell-Box.pdf` | Priscila M. M. Dal Moro (PhD thesis, Sorbonne 2023) | Acoustic radiation of great organs: buffet & swell box (142 pp.) |
 | `De-Lauro-et-al-2005-SMC-Organ-Pipe-ICA.pdf` | De Lauro et al. (SMC 2005) | Independent component analysis of organ pipes ([notes](synthesis.md)) |
 | `Ernoult-et-al-2014-ISMA-Attack-Transients.pdf` | Ernoult, Fabre, Terrien & Vergez (ISMA 2014) | Attack transients in flute-like instruments ([notes](flue.md)) |
 | `Fidom-2020-Making-Musicians-Think.pdf` | Hans Fidom (2020) | Organ design, wind & historical reconstruction (19 pp., cites Carlsson) |
+| `Fischer-2014-PhD-Synchronisation-Orgelpfeifen.pdf` | J. L. Fischer (PhD thesis, Potsdam 2014) | Nonlinear coupling & synchronization of organ pipes (261 pp.) |
 | `Giordano-Saenger-2023-FA-Air-Jet-Dynamics.pdf` | Giordano & Saenger (Forum Acusticum 2023) | Air jet dynamics in a flue instrument ([notes](flue.md)) |
 | `Miklos-et-al-2003-JASA-Reed-Vibration-Without-Resonators.pdf` | Miklós, Angster, Pitsch & Rossing (JASA 113, 2003) | Bare reed vibration & pressure sweep ([notes](digital/reed.md)) |
 | `Nederveen-Dalmont-2004-JSV-Wall-Resonances.pdf` | Nederveen & Dalmont (JSV 271, 2004) | Thin-walled elliptical pipe wall resonance & wolf-note splitting ([notes](digital/walls.md)) |
@@ -96,5 +101,9 @@ From that directory run `sha256sum -c ~/dev/projects/schwellwerk/research/source
 | `Rucz-2015-PhD-Sound-Design-Organ-Pipes.pdf` | Péter Rucz (PhD thesis, BME 2015) | Organ pipe acoustics, wall vibration & reeds (176 pp.) |
 | `Rucz-et-al-2023-FA-Wooden-Flue-Scaling.pdf` | Rucz, Esteve Fontestad, Angster & Miklós (FA 2023) | Wooden flue pipe scaling (8 pp.) |
 | `Taylor-2016-EuroRegio-Blower-Reservoir-Flutter.pdf` | Alan J. Taylor (EuroRegio 2016) | Centrifugal blowers, reservoir resonance & flutter (8 pp., cites Carlsson) |
+| `Thibault-2021-Inria-Wind-Instrument-Physical-Modeling.pdf` | Alexis Thibault (Inria report, 2021) | Passive time-domain wind-instrument physical modeling (62 pp.) |
 | `Verge-1995-PhD-Aeroacoustics-Confined-Jets.pdf` | Marc-Pierre Verge (PhD thesis, TU Eindhoven 1995) | Aeroacoustics of confined jets (255 pp., [notes](flue.md)) |
+| `Villegas-Curulla-et-al-2022-CFA-Multiple-Slit-Buffet.pdf` | Villegas Curulla, Dal Moro, Fabre & Katz (CFA 2022) | Radiation patterns of a multiple-slit organ buffet (8 pp.) |
+| `Villegas-Curulla-Fabre-2022-CFA-Reservoir-Foot-Model.pdf` | Villegas Curulla & Fabre (CFA 2022) | Reservoir & pipe-foot time-domain simulation (8 pp.) |
 | `Villegas-Curulla-et-al-2026-ActaAcustica-From-Bellows-to-Pipe-Foot.pdf` | Villegas Curulla et al. (Acta Acustica 2026) | Full Koenig flue wind-system measurements & lumped model ([notes](koenig.md)) |
+| `Woolley-2006-PhD-Mechanical-Pipe-Organ-Actions.pdf` | Alan G. Woolley (PhD thesis, Edinburgh 2006) | Mechanical pipe organ actions, pallets & musical performance (372 pp.) |

@@ -1,0 +1,610 @@
+//! Real-time audio (`cpal`: PipeWire/ALSA/JACK/CoreAudio/WASAPI) and MIDI (`midir`)
+//! host with strict RT / non-RT separation.
+//!
+//! Architecture:
+//! - Non-RT side (`OrganController`, shared across UI + MIDI callbacks) owns
+//!   `ConsoleState` and resolves physical keys, stops, couplers, and enclosures
+//!   into compact `Copy` `AudioCommand` tokens pushed into a lock-free `rtrb` ring.
+//! - RT audio callback owns `OrganEngine`, drains `rtrb::Consumer<AudioCommand>`,
+//!   calls `engine.render_block()`, and publishes `EngineTelemetry` via lock-free
+//!   atomics. It NEVER locks a mutex, NEVER allocates, and NEVER touches disk.
+
+use crate::engine::OrganEngine;
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use midir::{Ignore, MidiInput, MidiInputConnection};
+use schwellwerk_core::{
+    ConsoleAction, ConsoleState, CouplerId, DeviceId, EnclosureId, ManualId, OrganDefinition,
+    PipeId, StopId,
+};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum RealtimeError {
+    #[error("no audio output device available")]
+    NoOutputDevice,
+    #[error("audio device '{0}' not found")]
+    DeviceNotFound(String),
+    #[error("audio config error: {0}")]
+    AudioConfig(String),
+    #[error("audio stream error: {0}")]
+    AudioStream(String),
+    #[error("MIDI error: {0}")]
+    Midi(String),
+}
+
+/// Compact `Copy` command sent from non-RT control/MIDI threads to the audio thread.
+#[derive(Debug, Clone, Copy)]
+pub enum AudioCommand {
+    PipeOn { pipe: PipeId, velocity: u8 },
+    PipeOff { pipe: PipeId },
+    EnclosureChanged { enclosure: EnclosureId, value: f32 },
+    SetMasterGainDb(f32),
+    SetWindEnabled(bool),
+    AllNotesOff,
+}
+
+/// Snapshot of live audio-engine telemetry safe to poll from UI at 60 Hz.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EngineTelemetry {
+    pub sample_rate: u32,
+    pub buffer_frames: u32,
+    pub active_sustain_voices: u32,
+    pub active_release_voices: u32,
+    pub active_stream_slots: u32,
+    pub peak_voices: u32,
+    pub voice_steals: u64,
+    pub stream_underruns: u64,
+    pub callback_last_us: u32,
+    pub callback_max_us: u32,
+    pub peak_l: f32,
+    pub peak_r: f32,
+    pub primary_chest_pressure_pa: f32,
+    pub total_callbacks: u64,
+    pub deadline_misses: u64,
+}
+
+/// Lock-free atomic backing store for `EngineTelemetry`.
+pub struct AtomicTelemetry {
+    sample_rate: AtomicU32,
+    buffer_frames: AtomicU32,
+    active_sustain_voices: AtomicU32,
+    active_release_voices: AtomicU32,
+    active_stream_slots: AtomicU32,
+    peak_voices: AtomicU32,
+    voice_steals: AtomicU64,
+    stream_underruns: AtomicU64,
+    callback_last_us: AtomicU32,
+    callback_max_us: AtomicU32,
+    peak_l_bits: AtomicU32,
+    peak_r_bits: AtomicU32,
+    chest_pressure_bits: AtomicU32,
+    total_callbacks: AtomicU64,
+    deadline_misses: AtomicU64,
+}
+
+impl AtomicTelemetry {
+    pub fn new(sample_rate: u32, buffer_frames: u32) -> Self {
+        Self {
+            sample_rate: AtomicU32::new(sample_rate),
+            buffer_frames: AtomicU32::new(buffer_frames),
+            active_sustain_voices: AtomicU32::new(0),
+            active_release_voices: AtomicU32::new(0),
+            active_stream_slots: AtomicU32::new(0),
+            peak_voices: AtomicU32::new(0),
+            voice_steals: AtomicU64::new(0),
+            stream_underruns: AtomicU64::new(0),
+            callback_last_us: AtomicU32::new(0),
+            callback_max_us: AtomicU32::new(0),
+            peak_l_bits: AtomicU32::new(0),
+            peak_r_bits: AtomicU32::new(0),
+            chest_pressure_bits: AtomicU32::new(850.0_f32.to_bits()),
+            total_callbacks: AtomicU64::new(0),
+            deadline_misses: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn publish(&self, engine: &OrganEngine, frames: usize, elapsed_us: u32) {
+        let m = &engine.metrics;
+        self.buffer_frames.store(frames as u32, Ordering::Relaxed);
+        self.active_sustain_voices
+            .store(m.active_sustain_voices as u32, Ordering::Relaxed);
+        self.active_release_voices
+            .store(m.active_release_voices as u32, Ordering::Relaxed);
+        self.active_stream_slots
+            .store(m.active_stream_slots as u32, Ordering::Relaxed);
+        self.peak_voices
+            .store(m.peak_voices as u32, Ordering::Relaxed);
+        self.voice_steals.store(m.voice_steals, Ordering::Relaxed);
+        self.stream_underruns
+            .store(m.stream_underruns, Ordering::Relaxed);
+        self.callback_last_us.store(elapsed_us, Ordering::Relaxed);
+        self.callback_max_us
+            .fetch_max(elapsed_us, Ordering::Relaxed);
+        self.peak_l_bits
+            .store(m.last_block_peak_l.to_bits(), Ordering::Relaxed);
+        self.peak_r_bits
+            .store(m.last_block_peak_r.to_bits(), Ordering::Relaxed);
+        self.chest_pressure_bits
+            .store(m.primary_chest_pressure_pa.to_bits(), Ordering::Relaxed);
+        self.total_callbacks.fetch_add(1, Ordering::Relaxed);
+
+        let sr = self.sample_rate.load(Ordering::Relaxed).max(1) as u64;
+        let budget_us = (frames as u64 * 1_000_000) / sr;
+        if elapsed_us as u64 > budget_us {
+            self.deadline_misses.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn snapshot(&self) -> EngineTelemetry {
+        EngineTelemetry {
+            sample_rate: self.sample_rate.load(Ordering::Relaxed),
+            buffer_frames: self.buffer_frames.load(Ordering::Relaxed),
+            active_sustain_voices: self.active_sustain_voices.load(Ordering::Relaxed),
+            active_release_voices: self.active_release_voices.load(Ordering::Relaxed),
+            active_stream_slots: self.active_stream_slots.load(Ordering::Relaxed),
+            peak_voices: self.peak_voices.load(Ordering::Relaxed),
+            voice_steals: self.voice_steals.load(Ordering::Relaxed),
+            stream_underruns: self.stream_underruns.load(Ordering::Relaxed),
+            callback_last_us: self.callback_last_us.load(Ordering::Relaxed),
+            callback_max_us: self.callback_max_us.load(Ordering::Relaxed),
+            peak_l: f32::from_bits(self.peak_l_bits.load(Ordering::Relaxed)),
+            peak_r: f32::from_bits(self.peak_r_bits.load(Ordering::Relaxed)),
+            primary_chest_pressure_pa: f32::from_bits(
+                self.chest_pressure_bits.load(Ordering::Relaxed),
+            ),
+            total_callbacks: self.total_callbacks.load(Ordering::Relaxed),
+            deadline_misses: self.deadline_misses.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn reset_max_latency(&self) {
+        self.callback_max_us.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Non-RT console router shared by UI and MIDI threads.
+/// Never touched by the audio callback!
+struct ConsoleRouter {
+    organ: OrganDefinition,
+    console: ConsoleState,
+    cmd_tx: rtrb::Producer<AudioCommand>,
+    /// Optional MIDI channel (0..15) -> ManualId mapping.
+    channel_to_manual: [ManualId; 16],
+}
+
+impl ConsoleRouter {
+    fn push_actions(&mut self, actions: &[ConsoleAction]) {
+        for a in actions {
+            let cmd = match *a {
+                ConsoleAction::PipeOn { pipe, velocity } => {
+                    AudioCommand::PipeOn { pipe, velocity }
+                }
+                ConsoleAction::PipeOff { pipe } => AudioCommand::PipeOff { pipe },
+                ConsoleAction::EnclosureChanged { enclosure, value } => {
+                    AudioCommand::EnclosureChanged { enclosure, value }
+                }
+                ConsoleAction::TremulantChanged { .. } => continue,
+            };
+            let _ = self.cmd_tx.push(cmd);
+        }
+    }
+}
+
+/// Thread-safe handle for UI and MIDI callbacks to drive a live real-time `OrganEngine`.
+#[derive(Clone)]
+pub struct OrganController {
+    router: Arc<Mutex<ConsoleRouter>>,
+    telemetry: Arc<AtomicTelemetry>,
+}
+
+impl OrganController {
+    pub fn telemetry(&self) -> EngineTelemetry {
+        self.telemetry.snapshot()
+    }
+
+    pub fn reset_max_latency(&self) {
+        self.telemetry.reset_max_latency();
+    }
+
+    pub fn set_stop(&self, stop: StopId, engaged: bool) {
+        if let Ok(mut g) = self.router.lock() {
+            let r = &mut *g;
+            let actions = r.console.set_stop(&r.organ, stop, engaged);
+            r.push_actions(&actions);
+        }
+    }
+
+    pub fn is_stop_engaged(&self, stop: StopId) -> bool {
+        self.router
+            .lock()
+            .map(|r| r.console.is_stop_engaged(stop))
+            .unwrap_or(false)
+    }
+
+    pub fn set_coupler(&self, coupler: CouplerId, engaged: bool) {
+        if let Ok(mut g) = self.router.lock() {
+            let r = &mut *g;
+            let actions = r.console.set_coupler(&r.organ, coupler, engaged);
+            r.push_actions(&actions);
+        }
+    }
+
+    pub fn is_coupler_engaged(&self, coupler: CouplerId) -> bool {
+        self.router
+            .lock()
+            .map(|r| r.console.is_coupler_engaged(coupler))
+            .unwrap_or(false)
+    }
+
+    pub fn key_down(&self, device: DeviceId, manual: ManualId, midi_note: u8, velocity: u8) {
+        if let Ok(mut g) = self.router.lock() {
+            let r = &mut *g;
+            let actions = r
+                .console
+                .key_down(&r.organ, device, manual, midi_note, velocity);
+            r.push_actions(&actions);
+        }
+    }
+
+    pub fn key_up(&self, device: DeviceId, manual: ManualId, midi_note: u8) {
+        if let Ok(mut g) = self.router.lock() {
+            let r = &mut *g;
+            let actions = r.console.key_up(&r.organ, device, manual, midi_note);
+            r.push_actions(&actions);
+        }
+    }
+
+    pub fn set_enclosure(&self, device: DeviceId, enclosure: EnclosureId, value: f32) {
+        if let Ok(mut g) = self.router.lock() {
+            let r = &mut *g;
+            let actions = r.console.set_enclosure(device, enclosure, value);
+            r.push_actions(&actions);
+        }
+    }
+
+    pub fn enclosure_value(&self, enclosure: EnclosureId) -> f32 {
+        self.router
+            .lock()
+            .map(|r| r.console.enclosure_value(enclosure))
+            .unwrap_or(1.0)
+    }
+
+    pub fn set_master_gain_db(&self, db: f32) {
+        if let Ok(mut g) = self.router.lock() {
+            let _ = g.cmd_tx.push(AudioCommand::SetMasterGainDb(db));
+        }
+    }
+
+    pub fn set_wind_enabled(&self, enabled: bool) {
+        if let Ok(mut g) = self.router.lock() {
+            let _ = g.cmd_tx.push(AudioCommand::SetWindEnabled(enabled));
+        }
+    }
+
+    pub fn all_notes_off(&self) {
+        if let Ok(mut g) = self.router.lock() {
+            let r = &mut *g;
+            r.console = ConsoleState::from_organ(&r.organ);
+            let _ = r.cmd_tx.push(AudioCommand::AllNotesOff);
+        }
+    }
+
+    pub fn device_disconnected(&self, device: DeviceId) {
+        if let Ok(mut g) = self.router.lock() {
+            let r = &mut *g;
+            let actions = r.console.disconnect_device(&r.organ, device);
+            r.push_actions(&actions);
+        }
+    }
+
+    /// Decode a raw MIDI 1.0 message from input `device` and route it to manuals/enclosures.
+    pub fn handle_midi_message(&self, device: DeviceId, msg: &[u8]) {
+        if msg.is_empty() {
+            return;
+        }
+        let status = msg[0] & 0xF0;
+        let ch = (msg[0] & 0x0F) as usize;
+
+        if let Ok(mut g) = self.router.lock() {
+            let r = &mut *g;
+            let manual = r.channel_to_manual[ch];
+            match status {
+                0x90 if msg.len() >= 3 => {
+                    let note = msg[1] & 0x7F;
+                    let vel = msg[2] & 0x7F;
+                    let actions = r.console.key_down(&r.organ, device, manual, note, vel);
+                    r.push_actions(&actions);
+                }
+                0x80 if msg.len() >= 3 => {
+                    let note = msg[1] & 0x7F;
+                    let actions = r.console.key_up(&r.organ, device, manual, note);
+                    r.push_actions(&actions);
+                }
+                0xB0 if msg.len() >= 3 => {
+                    let cc = msg[1] & 0x7F;
+                    let val = msg[2] & 0x7F;
+                    match cc {
+                        7 | 11 => {
+                            // Map CC7/CC11 to the first enclosure (if present).
+                            if let Some(enc) = r.organ.enclosures.first() {
+                                let enc_id = enc.id;
+                                let actions =
+                                    r.console.set_enclosure(device, enc_id, val as f32 / 127.0);
+                                r.push_actions(&actions);
+                            }
+                        }
+                        120 | 123 => {
+                            let actions = r.console.disconnect_device(&r.organ, device);
+                            r.push_actions(&actions);
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Enumerate available system audio output devices (PipeWire/ALSA/JACK/CoreAudio/WASAPI).
+pub fn list_audio_output_devices() -> Vec<String> {
+    let host = cpal::default_host();
+    let Ok(devices) = host.output_devices() else {
+        return Vec::new();
+    };
+    devices
+        .filter_map(|d| d.name().ok())
+        .collect()
+}
+
+/// Enumerate available system MIDI input ports.
+pub fn list_midi_input_ports() -> Vec<String> {
+    let Ok(midi_in) = MidiInput::new("schwellwerk-probe") else {
+        return Vec::new();
+    };
+    midi_in
+        .ports()
+        .iter()
+        .filter_map(|p| midi_in.port_name(p).ok())
+        .collect()
+}
+
+/// Live audio stream + connected MIDI input ports. Dropping stops audio and MIDI cleanly.
+pub struct LiveAudioSession {
+    _audio_stream: cpal::Stream,
+    midi_connections: Vec<(DeviceId, String, MidiInputConnection<()>)>,
+    pub controller: OrganController,
+    pub device_name: String,
+    pub sample_rate: u32,
+    pub buffer_frames: u32,
+    next_midi_device_id: DeviceId,
+}
+
+impl LiveAudioSession {
+    /// Start a real-time stereo audio stream driving `engine` on `device_name`
+    /// (or the system default PipeWire/ALSA output when `None`).
+    pub fn start(
+        mut engine: OrganEngine,
+        device_name: Option<&str>,
+        requested_buffer_frames: Option<u32>,
+    ) -> Result<Self, RealtimeError> {
+        let host = cpal::default_host();
+        let device = if let Some(wanted) = device_name {
+            host.output_devices()
+                .map_err(|e| RealtimeError::AudioConfig(e.to_string()))?
+                .find(|d| d.name().ok().as_deref() == Some(wanted))
+                .ok_or_else(|| RealtimeError::DeviceNotFound(wanted.to_string()))?
+        } else {
+            host.default_output_device()
+                .ok_or(RealtimeError::NoOutputDevice)?
+        };
+        let actual_name = device.name().unwrap_or_else(|_| "Default Output".into());
+
+        let default_cfg = device
+            .default_output_config()
+            .map_err(|e| RealtimeError::AudioConfig(e.to_string()))?;
+        let channels = default_cfg.channels().max(2);
+        let sample_rate = default_cfg.sample_rate().0;
+        let buffer_size = match requested_buffer_frames {
+            Some(f) if f >= 32 => cpal::BufferSize::Fixed(f),
+            _ => cpal::BufferSize::Default,
+        };
+        let config = cpal::StreamConfig {
+            channels,
+            sample_rate: cpal::SampleRate(sample_rate),
+            buffer_size,
+        };
+
+        engine.config.sample_rate = sample_rate;
+        let organ_clone = engine.organ.clone();
+        let console_clone = engine.console.clone();
+
+        // Map MIDI channels sequentially to organ manuals (ch 0 -> Manual 1 if present, etc.).
+        let mut channel_to_manual = [1u16; 16];
+        let manual_ids: Vec<ManualId> = organ_clone.manuals.iter().map(|m| m.id).collect();
+        if !manual_ids.is_empty() {
+            // Prefer non-pedal manuals first on ch 0,1,2..., pedal on ch 2/3 or last.
+            let mut ordered: Vec<ManualId> = manual_ids
+                .iter()
+                .copied()
+                .filter(|&id| id != 0)
+                .collect();
+            if manual_ids.contains(&0) {
+                ordered.push(0);
+            }
+            for (ch, slot) in channel_to_manual.iter_mut().enumerate() {
+                *slot = ordered.get(ch).copied().unwrap_or(ordered[0]);
+            }
+        }
+
+        let (cmd_tx, mut cmd_rx) = rtrb::RingBuffer::<AudioCommand>::new(4096);
+        let telemetry = Arc::new(AtomicTelemetry::new(
+            sample_rate,
+            requested_buffer_frames.unwrap_or(128),
+        ));
+        let cb_telemetry = Arc::clone(&telemetry);
+
+        let router = Arc::new(Mutex::new(ConsoleRouter {
+            organ: organ_clone,
+            console: console_clone,
+            cmd_tx,
+            channel_to_manual,
+        }));
+        let controller = OrganController {
+            router,
+            telemetry,
+        };
+
+        // Pre-allocate callback stereo scratch buffers ONCE before starting the RT thread.
+        let mut buf_l = vec![0.0_f32; 4096];
+        let mut buf_r = vec![0.0_f32; 4096];
+        let ch_count = channels as usize;
+
+        let err_fn = |err| {
+            eprintln!("[schwellwerk audio stream error]: {err}");
+        };
+
+        let stream = device
+            .build_output_stream(
+                &config,
+                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                    let t0 = Instant::now();
+
+                    // 1. Drain lock-free command queue (zero alloc, wait-free).
+                    while let Ok(cmd) = cmd_rx.pop() {
+                        match cmd {
+                            AudioCommand::PipeOn { pipe, velocity } => {
+                                engine.apply_action(&ConsoleAction::PipeOn { pipe, velocity });
+                            }
+                            AudioCommand::PipeOff { pipe } => {
+                                engine.apply_action(&ConsoleAction::PipeOff { pipe });
+                            }
+                            AudioCommand::EnclosureChanged { enclosure, value } => {
+                                engine.apply_action(&ConsoleAction::EnclosureChanged {
+                                    enclosure,
+                                    value,
+                                });
+                            }
+                            AudioCommand::SetMasterGainDb(db) => {
+                                engine.config.master_gain_db = db.clamp(-48.0, 12.0);
+                            }
+                            AudioCommand::SetWindEnabled(on) => {
+                                engine.config.enable_wind_model = on;
+                            }
+                            AudioCommand::AllNotesOff => {
+                                engine.all_notes_off();
+                            }
+                        }
+                    }
+
+                    // 2. Render in chunks <= 2048 frames (guaranteed zero allocation).
+                    let total_frames = data.len() / ch_count;
+                    let mut offset = 0usize;
+                    while offset < total_frames {
+                        let n = (total_frames - offset).min(buf_l.len());
+                        engine.render_block(&mut buf_l[..n], &mut buf_r[..n]);
+                        for i in 0..n {
+                            let base = (offset + i) * ch_count;
+                            data[base] = buf_l[i];
+                            data[base + 1] = buf_r[i];
+                            for extra in 2..ch_count {
+                                data[base + extra] = 0.0;
+                            }
+                        }
+                        offset += n;
+                    }
+
+                    let elapsed_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+                    cb_telemetry.publish(&engine, total_frames, elapsed_us);
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| RealtimeError::AudioStream(e.to_string()))?;
+
+        stream
+            .play()
+            .map_err(|e| RealtimeError::AudioStream(e.to_string()))?;
+
+        Ok(Self {
+            _audio_stream: stream,
+            midi_connections: Vec::new(),
+            controller,
+            device_name: actual_name,
+            sample_rate,
+            buffer_frames: requested_buffer_frames.unwrap_or(128),
+            next_midi_device_id: 100,
+        })
+    }
+
+    /// Connect to a MIDI input port by substring/exact name (or all non-virtual ports if `None`).
+    pub fn connect_midi_port(&mut self, port_name_filter: Option<&str>) -> Result<Vec<String>, RealtimeError> {
+        let mut connected = Vec::new();
+        let probe = MidiInput::new("schwellwerk-midi-list")
+            .map_err(|e| RealtimeError::Midi(e.to_string()))?;
+        let port_names: Vec<String> = probe
+            .ports()
+            .iter()
+            .filter_map(|p| probe.port_name(p).ok())
+            .collect();
+
+        for name in port_names {
+            if let Some(filter) = port_name_filter
+                && !name.contains(filter)
+            {
+                continue;
+            }
+            if self.midi_connections.iter().any(|(_, n, _)| n == &name) {
+                continue;
+            }
+            let mut midi_in = MidiInput::new("schwellwerk-midi")
+                .map_err(|e| RealtimeError::Midi(e.to_string()))?;
+            midi_in.ignore(Ignore::Sysex | Ignore::Time | Ignore::ActiveSense);
+
+            let Some(port) = midi_in
+                .ports()
+                .into_iter()
+                .find(|p| midi_in.port_name(p).ok().as_deref() == Some(name.as_str()))
+            else {
+                continue;
+            };
+
+            let dev_id = self.next_midi_device_id;
+            self.next_midi_device_id += 1;
+            let ctrl = self.controller.clone();
+            let conn = midi_in
+                .connect(
+                    &port,
+                    "schwellwerk-in",
+                    move |_stamp, msg, _| {
+                        ctrl.handle_midi_message(dev_id, msg);
+                    },
+                    (),
+                )
+                .map_err(|e| RealtimeError::Midi(e.to_string()))?;
+
+            self.midi_connections.push((dev_id, name.clone(), conn));
+            connected.push(name);
+        }
+        Ok(connected)
+    }
+
+    /// Disconnect all MIDI inputs cleanly (releases only keys owned by those devices).
+    pub fn disconnect_all_midi(&mut self) {
+        for (dev_id, _, conn) in self.midi_connections.drain(..) {
+            drop(conn);
+            self.controller.device_disconnected(dev_id);
+        }
+    }
+
+    pub fn connected_midi_ports(&self) -> Vec<String> {
+        self.midi_connections
+            .iter()
+            .map(|(_, n, _)| n.clone())
+            .collect()
+    }
+}

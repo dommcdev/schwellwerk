@@ -32,7 +32,7 @@ for what period instruments were intended to do.
 | How does expression reach the listener? | [Tremulant dynamics](tremulant-dynamics.md), [enclosure measurements](enclosure-measurements.md) and [spatial capture](spatial-capture.md) identify what to measure at the source and what to measure in the room. |
 | What is one voice? | [Console semantics](console-semantics.md) gives event sequences for testing shared valves, stops and couplers. [Friesach survey](friesach-survey.md) separates physical files, ODF references and sampled estimates. |
 | What do existing engines actually do? | [GrandOrgue source verification](grandorgue-verification.md) and its [pitch probe](go-checks/pitch_increment.py) distinguish pitch step from actual error. [Hauptwerk evidence](hauptwerk-evidence.md) distinguishes documented workflows from implementation guesses. |
-| Which alternatives deserve a prototype? | [Synthesis lineage](synthesis-lineage.md) and [listening evidence](listening-evidence.md) separate engineering feasibility, audible difference, preference and resemblance to the instrument. |
+| Which alternatives deserve a prototype? | [Synthesis lineage](synthesis-lineage.md), [GPU physical modeling](gpu-modeling.md) and [listening evidence](listening-evidence.md) separate engineering feasibility, audible difference, preference and resemblance to the instrument. |
 
 ## Three checks to run before trusting an improvement
 

@@ -1,0 +1,15 @@
+[package]
+name = "schwellwerk-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "schwellwerk-cli"
+path = "src/main.rs"
+
+[dependencies]
+schwellwerk-core.workspace = true
+schwellwerk-dsp.workspace = true
+schwellwerk-formats.workspace = true
+schwellwerk-engine.workspace = true
