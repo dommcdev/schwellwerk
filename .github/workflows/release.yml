@@ -1,0 +1,69 @@
+# Builds portable Linux x86_64 release artifacts (AppImage + CLI tarball +
+# SHA256SUMS.txt) on every `v*` tag push or manual dispatch, and publishes them
+# to the GitHub Release so `install.sh` always fetches the latest release.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build and publish (e.g. v0.1.0)
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release-linux:
+    runs-on: ubuntu-22.04
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            file \
+            libasound2-dev \
+            libfontconfig1-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            crates/schwellwerk-ui
+
+      - name: Build AppImage
+        run: ./scripts/build-appimage.sh
+
+      - name: Build CLI tarball
+        run: |
+          cargo build --release --locked -p schwellwerk-cli
+          mkdir -p build/release
+          cp build/appimage/Schwellwerk-x86_64.AppImage build/release/
+          tar -C target/release -czf build/release/schwellwerk-cli-x86_64-linux.tar.gz schwellwerk-cli
+          (cd build/release && sha256sum Schwellwerk-x86_64.AppImage schwellwerk-cli-x86_64-linux.tar.gz > SHA256SUMS.txt)
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 \
+            || gh release create "$TAG" --draft --title "Schwellwerk $TAG" --generate-notes
+          gh release upload "$TAG" \
+            build/release/Schwellwerk-x86_64.AppImage \
+            build/release/schwellwerk-cli-x86_64-linux.tar.gz \
+            build/release/SHA256SUMS.txt \
+            --clobber
+          gh release edit "$TAG" --draft=false --latest

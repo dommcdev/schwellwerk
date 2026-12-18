@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Schwellwerk
+GenericName=Virtual Pipe Organ
+Comment=Sample-grounded physical pipe organ simulator
+Exec=schwellwerk %f
+Icon=dev.schwellwerk.organ
+Terminal=false
+Categories=AudioVideo;Audio;Music;
+Keywords=organ;pipe organ;sampler;midi;hauptwerk;vpo;
+MimeType=application/x-hauptwerk-organ;application/x-hauptwerk-custom-organ;
+StartupWMClass=dev.schwellwerk.organ

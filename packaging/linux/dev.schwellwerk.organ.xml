@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Organ definition files opened by Schwellwerk. -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-hauptwerk-organ">
+    <sub-class-of type="application/xml"/>
+    <comment>Hauptwerk organ definition</comment>
+    <glob pattern="*.Organ_Hauptwerk_xml"/>
+    <icon name="dev.schwellwerk.organ"/>
+  </mime-type>
+  <mime-type type="application/x-hauptwerk-custom-organ">
+    <sub-class-of type="application/xml"/>
+    <comment>Hauptwerk custom organ definition</comment>
+    <glob pattern="*.CustomOrgan_Hauptwerk_xml"/>
+    <icon name="dev.schwellwerk.organ"/>
+  </mime-type>
+</mime-info>

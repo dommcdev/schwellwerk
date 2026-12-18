@@ -1,0 +1,83 @@
+# Tests the engine workspace and Rune UI, and builds the Linux x86_64 AppImage
+# and CLI artifacts on every push to main and pull request.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            libasound2-dev \
+            libfontconfig1-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            crates/schwellwerk-ui
+
+      - name: Test engine workspace
+        run: cargo test --workspace --locked
+
+      - name: Test and check Rune UI
+        run: |
+          cargo test --manifest-path crates/schwellwerk-ui/Cargo.toml --locked
+          cargo check --manifest-path crates/schwellwerk-ui/Cargo.toml --locked
+
+  appimage:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            file \
+            libasound2-dev \
+            libfontconfig1-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            crates/schwellwerk-ui
+
+      - name: Build AppImage
+        run: ./scripts/build-appimage.sh
+
+      - name: Build CLI release binary
+        run: cargo build --release --locked -p schwellwerk-cli
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Schwellwerk-x86_64.AppImage
+          path: build/appimage/Schwellwerk-x86_64.AppImage
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: schwellwerk-cli-x86_64-linux
+          path: target/release/schwellwerk-cli
+          if-no-files-found: error
