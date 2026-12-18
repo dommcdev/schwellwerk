@@ -13,12 +13,14 @@ use crate::engine::OrganEngine;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use midir::{Ignore, MidiInput, MidiInputConnection};
 use schwellwerk_core::{
-    ConsoleAction, ConsoleState, CouplerId, DeviceId, EnclosureId, ManualId, OrganDefinition,
-    PipeId, StopId, TremulantId,
+    CombinationDefinition, ConsoleAction, ConsoleState, CouplerId, DeviceId, EnclosureId, ManualId,
+    OrganDefinition, PipeId, StopId, TremulantId,
 };
 use schwellwerk_dsp::resampler::ResamplerQuality;
 use schwellwerk_dsp::spatial::RoomPreset;
 use schwellwerk_dsp::temperament::Temperament;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -175,17 +177,108 @@ impl AtomicTelemetry {
     }
 }
 
+/// Explicit MIDI input assignment for an organ manual (persisted in XDG config).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MidiManualBinding {
+    pub manual_id: ManualId,
+    /// Optional MIDI port name (`None` matches any connected device).
+    pub device_name: Option<String>,
+    /// 0-based MIDI channel (`0..=15`), or `None` for omni.
+    pub channel: Option<u8>,
+}
+
+/// Explicit MIDI CC assignment for an organ enclosure/swell pedal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MidiEnclosureBinding {
+    pub enclosure_id: EnclosureId,
+    /// Optional MIDI port name (`None` matches any connected device).
+    pub device_name: Option<String>,
+    /// 0-based MIDI channel (`0..=15`), or `None` for omni.
+    pub channel: Option<u8>,
+    pub cc: u8,
+}
+
+/// Most recent incoming MIDI event, used for live activity indicators & MIDI Learn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MidiEventRecord {
+    pub seq: u64,
+    pub device_name: String,
+    pub channel: u8,
+    pub kind: MidiEventKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MidiEventKind {
+    NoteOn { note: u8, velocity: u8 },
+    ControlChange { cc: u8, value: u8 },
+}
+
 /// Non-RT console router shared by UI and MIDI threads.
 /// Never touched by the audio callback!
 struct ConsoleRouter {
     organ: OrganDefinition,
     console: ConsoleState,
     cmd_tx: rtrb::Producer<AudioCommand>,
-    /// Optional MIDI channel (0..15) -> ManualId mapping.
+    /// Fallback MIDI channel (0..15) -> ManualId mapping.
     channel_to_manual: [ManualId; 16],
+    /// Registered MIDI device ID -> port name.
+    device_names: BTreeMap<DeviceId, String>,
+    /// Explicit per-manual MIDI bindings (take precedence over `channel_to_manual`).
+    manual_bindings: Vec<MidiManualBinding>,
+    /// Explicit per-enclosure CC bindings (take precedence over default CC 7/11).
+    enclosure_bindings: Vec<MidiEnclosureBinding>,
+    /// Monotonic sequence counter & most recent MIDI event for MIDI Learn.
+    midi_seq: u64,
+    last_midi_event: Option<MidiEventRecord>,
+    midi_activity_counts: BTreeMap<String, u64>,
 }
 
 impl ConsoleRouter {
+    fn resolve_manual(&self, device_name: Option<&str>, ch: u8) -> ManualId {
+        // 1. Exact device + exact channel
+        for b in &self.manual_bindings {
+            if b.device_name.as_deref() == device_name && b.channel == Some(ch) {
+                return b.manual_id;
+            }
+        }
+        // 2. Exact device (omni channel) or any device + exact channel
+        for b in &self.manual_bindings {
+            let dev_ok = b.device_name.is_none() || b.device_name.as_deref() == device_name;
+            let ch_ok = b.channel.is_none() || b.channel == Some(ch);
+            if dev_ok && ch_ok {
+                return b.manual_id;
+            }
+        }
+        self.channel_to_manual[ch as usize]
+    }
+
+    fn resolve_enclosure(&self, device_name: Option<&str>, ch: u8, cc: u8) -> Option<EnclosureId> {
+        for b in &self.enclosure_bindings {
+            let dev_ok = b.device_name.is_none() || b.device_name.as_deref() == device_name;
+            let ch_ok = b.channel.is_none() || b.channel == Some(ch);
+            if dev_ok && ch_ok && b.cc == cc {
+                return Some(b.enclosure_id);
+            }
+        }
+        if matches!(cc, 7 | 11) {
+            return self.organ.enclosures.first().map(|e| e.id);
+        }
+        None
+    }
+
+    fn record_midi(&mut self, device_name: String, channel: u8, kind: MidiEventKind) {
+        self.midi_seq += 1;
+        *self
+            .midi_activity_counts
+            .entry(device_name.clone())
+            .or_insert(0) += 1;
+        self.last_midi_event = Some(MidiEventRecord {
+            seq: self.midi_seq,
+            device_name,
+            channel,
+            kind,
+        });
+    }
     fn push_actions(&mut self, actions: &[ConsoleAction]) {
         for a in actions {
             let cmd = match *a {
@@ -351,6 +444,74 @@ impl OrganController {
         }
     }
 
+    pub fn apply_combination(&self, combo: &CombinationDefinition) {
+        if let Ok(mut g) = self.router.lock() {
+            let r = &mut *g;
+            let actions = r.console.apply_combination(&r.organ, combo);
+            r.push_actions(&actions);
+        }
+    }
+
+    pub fn capture_combination(&self, combo_id: u32, name: String) -> Option<CombinationDefinition> {
+        self.router
+            .lock()
+            .ok()
+            .map(|r| r.console.capture_combination(&r.organ, combo_id, name))
+    }
+
+    pub fn general_cancel(&self) {
+        if let Ok(mut g) = self.router.lock() {
+            let r = &mut *g;
+            let actions = r.console.general_cancel(&r.organ);
+            r.push_actions(&actions);
+        }
+    }
+
+    pub fn set_transpose_semitones(&self, semitones: i8) {
+        if let Ok(mut g) = self.router.lock() {
+            g.console.set_transpose_semitones(semitones);
+        }
+    }
+
+    pub fn transpose_semitones(&self) -> i8 {
+        self.router
+            .lock()
+            .map(|r| r.console.transpose_semitones())
+            .unwrap_or(0)
+    }
+
+    pub fn register_midi_device_name(&self, device: DeviceId, name: String) {
+        if let Ok(mut g) = self.router.lock() {
+            g.device_names.insert(device, name);
+        }
+    }
+
+    pub fn set_manual_bindings(&self, bindings: Vec<MidiManualBinding>) {
+        if let Ok(mut g) = self.router.lock() {
+            g.manual_bindings = bindings;
+        }
+    }
+
+    pub fn set_enclosure_bindings(&self, bindings: Vec<MidiEnclosureBinding>) {
+        if let Ok(mut g) = self.router.lock() {
+            g.enclosure_bindings = bindings;
+        }
+    }
+
+    pub fn last_midi_event(&self) -> Option<MidiEventRecord> {
+        self.router
+            .lock()
+            .ok()
+            .and_then(|r| r.last_midi_event.clone())
+    }
+
+    pub fn midi_activity_counts(&self) -> BTreeMap<String, u64> {
+        self.router
+            .lock()
+            .map(|r| r.midi_activity_counts.clone())
+            .unwrap_or_default()
+    }
+
     pub fn all_notes_off(&self) {
         if let Ok(mut g) = self.router.lock() {
             let r = &mut *g;
@@ -373,15 +534,26 @@ impl OrganController {
             return;
         }
         let status = msg[0] & 0xF0;
-        let ch = (msg[0] & 0x0F) as usize;
+        let ch = msg[0] & 0x0F;
 
         if let Ok(mut g) = self.router.lock() {
             let r = &mut *g;
-            let manual = r.channel_to_manual[ch];
+            let dev_name = r.device_names.get(&device).cloned();
+            let manual = r.resolve_manual(dev_name.as_deref(), ch);
             match status {
                 0x90 if msg.len() >= 3 => {
                     let note = msg[1] & 0x7F;
                     let vel = msg[2] & 0x7F;
+                    if vel > 0 {
+                        r.record_midi(
+                            dev_name.unwrap_or_else(|| format!("Device {device}")),
+                            ch,
+                            MidiEventKind::NoteOn {
+                                note,
+                                velocity: vel,
+                            },
+                        );
+                    }
                     let actions = r.console.key_down(&r.organ, device, manual, note, vel);
                     r.push_actions(&actions);
                 }
@@ -394,20 +566,22 @@ impl OrganController {
                     let cc = msg[1] & 0x7F;
                     let val = msg[2] & 0x7F;
                     match cc {
-                        7 | 11 => {
-                            // Map CC7/CC11 to the first enclosure (if present).
-                            if let Some(enc) = r.organ.enclosures.first() {
-                                let enc_id = enc.id;
+                        120 | 123 => {
+                            let actions = r.console.disconnect_device(&r.organ, device);
+                            r.push_actions(&actions);
+                        }
+                        _ => {
+                            r.record_midi(
+                                dev_name.clone().unwrap_or_else(|| format!("Device {device}")),
+                                ch,
+                                MidiEventKind::ControlChange { cc, value: val },
+                            );
+                            if let Some(enc_id) = r.resolve_enclosure(dev_name.as_deref(), ch, cc) {
                                 let actions =
                                     r.console.set_enclosure(device, enc_id, val as f32 / 127.0);
                                 r.push_actions(&actions);
                             }
                         }
-                        120 | 123 => {
-                            let actions = r.console.disconnect_device(&r.organ, device);
-                            r.push_actions(&actions);
-                        }
-                        _ => {}
                     }
                 }
                 _ => {}
@@ -519,6 +693,12 @@ impl LiveAudioSession {
             console: console_clone,
             cmd_tx,
             channel_to_manual,
+            device_names: BTreeMap::new(),
+            manual_bindings: Vec::new(),
+            enclosure_bindings: Vec::new(),
+            midi_seq: 0,
+            last_midi_event: None,
+            midi_activity_counts: BTreeMap::new(),
         }));
         let controller = OrganController {
             router,
@@ -672,6 +852,8 @@ impl LiveAudioSession {
 
             let dev_id = self.next_midi_device_id;
             self.next_midi_device_id += 1;
+            self.controller
+                .register_midi_device_name(dev_id, name.clone());
             let ctrl = self.controller.clone();
             let conn = midi_in
                 .connect(
@@ -703,5 +885,106 @@ impl LiveAudioSession {
             .iter()
             .map(|(_, n, _)| n.clone())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use schwellwerk_core::{EnclosureDefinition, ManualDefinition};
+
+    #[test]
+    fn midi_bindings_route_manuals_and_enclosures_and_record_activity() {
+        let mut organ = OrganDefinition::default();
+        organ.manuals.push(ManualDefinition {
+            id: 0,
+            name: "Pedal".into(),
+            first_midi_note: 36,
+            num_logical_keys: 32,
+            first_accessible_key_index: 0,
+            num_accessible_keys: 32,
+            stops: Vec::new(),
+            couplers: Vec::new(),
+        });
+        organ.manuals.push(ManualDefinition {
+            id: 1,
+            name: "Great".into(),
+            first_midi_note: 36,
+            num_logical_keys: 61,
+            first_accessible_key_index: 0,
+            num_accessible_keys: 61,
+            stops: Vec::new(),
+            couplers: Vec::new(),
+        });
+        organ.enclosures.push(EnclosureDefinition {
+            id: 1,
+            name: "Swell".into(),
+            min_amplitude: 0.15,
+            default_position: 1.0,
+            low_shelf_attenuation_db: None,
+            low_shelf_hz: None,
+            high_shelf_attenuation_db: Some(-18.0),
+            high_shelf_hz: Some(850.0),
+        });
+
+        let (cmd_tx, mut cmd_rx) = rtrb::RingBuffer::<AudioCommand>::new(64);
+        let router = Arc::new(Mutex::new(ConsoleRouter {
+            console: ConsoleState::from_organ(&organ),
+            organ,
+            cmd_tx,
+            channel_to_manual: [1; 16],
+            device_names: BTreeMap::new(),
+            manual_bindings: Vec::new(),
+            enclosure_bindings: Vec::new(),
+            midi_seq: 0,
+            last_midi_event: None,
+            midi_activity_counts: BTreeMap::new(),
+        }));
+        let ctrl = OrganController {
+            router,
+            telemetry: Arc::new(AtomicTelemetry::new(48_000, 128)),
+        };
+
+        ctrl.register_midi_device_name(100, "Pedalboard USB".into());
+        ctrl.set_manual_bindings(vec![MidiManualBinding {
+            manual_id: 0,
+            device_name: Some("Pedalboard USB".into()),
+            channel: Some(2),
+        }]);
+        ctrl.set_enclosure_bindings(vec![MidiEnclosureBinding {
+            enclosure_id: 1,
+            device_name: Some("Pedalboard USB".into()),
+            channel: Some(2),
+            cc: 16,
+        }]);
+
+        // Send NoteOn ch 3 (0-based 2) & CC 16 on "Pedalboard USB"
+        ctrl.handle_midi_message(100, &[0x92, 48, 100]);
+        let ev1 = ctrl.last_midi_event().expect("recorded note event");
+        assert_eq!(ev1.device_name, "Pedalboard USB");
+        assert_eq!(ev1.channel, 2);
+        assert_eq!(
+            ev1.kind,
+            MidiEventKind::NoteOn {
+                note: 48,
+                velocity: 100
+            }
+        );
+
+        ctrl.handle_midi_message(100, &[0xB2, 16, 64]);
+        let ev2 = ctrl.last_midi_event().expect("recorded cc event");
+        assert_eq!(ev2.seq, 2);
+        assert_eq!(ev2.kind, MidiEventKind::ControlChange { cc: 16, value: 64 });
+        assert_eq!(ctrl.midi_activity_counts().get("Pedalboard USB"), Some(&2));
+
+        // Verify enclosure command was emitted onto lock-free ring
+        let mut saw_enc = false;
+        while let Ok(cmd) = cmd_rx.pop() {
+            if let AudioCommand::EnclosureChanged { enclosure: 1, value } = cmd {
+                assert!((value - 64.0 / 127.0).abs() < 1e-4);
+                saw_enc = true;
+            }
+        }
+        assert!(saw_enc, "custom CC 16 should control enclosure 1");
     }
 }

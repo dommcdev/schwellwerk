@@ -44,7 +44,10 @@ fn cmd_inspect(odf_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     println!("File:        {}", odf_path.display());
     println!("Parse time:  {:.2} ms", elapsed.as_secs_f64() * 1000.0);
     println!("Organ:       {} (Builder: {})", organ.metadata.name, organ.metadata.builder);
-    println!("Format:      {} | Acoustics: {:?}", organ.metadata.source_format, organ.metadata.acoustics);
+    println!(
+        "Format:      {} | Acoustics: {:?} | Base pitch: A4 = {:.1} Hz",
+        organ.metadata.source_format, organ.metadata.acoustics, organ.metadata.base_pitch_hz
+    );
     println!(
         "Master gain: {:.1} dB ({:.1}%)",
         organ.voicing.gain_db, organ.voicing.amplitude_percent

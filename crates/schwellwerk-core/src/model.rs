@@ -335,13 +335,33 @@ pub struct CombinationDefinition {
     pub couplers: Vec<(CouplerId, bool)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+fn default_base_pitch_hz() -> f64 {
+    440.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OrganMetadata {
     pub name: String,
     pub builder: String,
     pub recording_details: String,
     pub acoustics: AcousticsKind,
     pub source_format: String,
+    /// Recorded nominal A4 pitch of the organ in Hz (e.g. 440.0, or 436.0 for Lemmer).
+    #[serde(default = "default_base_pitch_hz")]
+    pub base_pitch_hz: f64,
+}
+
+impl Default for OrganMetadata {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            builder: String::new(),
+            recording_details: String::new(),
+            acoustics: AcousticsKind::default(),
+            source_format: String::new(),
+            base_pitch_hz: 440.0,
+        }
+    }
 }
 
 /// Complete, format-agnostic intermediate representation of a virtual pipe organ.

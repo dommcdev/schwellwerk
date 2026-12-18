@@ -34,8 +34,12 @@ const MAX_COUPLER_DEPTH: usize = 8;
 /// 4. Reference-counted physical `PipeId` demands.
 #[derive(Debug, Clone)]
 pub struct ConsoleState {
-    /// Held physical keys -> velocity.
-    held_keys: BTreeMap<KeyOrigin, u8>,
+    /// Held physical keys -> `(sounded_midi_note, velocity)`.
+    /// Storing the sounded note at key-down ensures changing transpose mid-chord
+    /// always releases the exact pipe that started (zero stuck notes).
+    held_keys: BTreeMap<KeyOrigin, (u8, u8)>,
+    /// Live console transpose in semitones (`-12..=12`).
+    transpose_semitones: i8,
     /// Engaged stops (manual hand-drawn layer).
     stops_engaged: BTreeSet<StopId>,
     /// Engaged couplers.
@@ -81,6 +85,7 @@ impl ConsoleState {
 
         Self {
             held_keys: BTreeMap::new(),
+            transpose_semitones: 0,
             stops_engaged,
             couplers_engaged,
             tremulants_engaged,
@@ -119,6 +124,14 @@ impl ConsoleState {
         self.active_pipes.contains_key(&pipe)
     }
 
+    pub fn transpose_semitones(&self) -> i8 {
+        self.transpose_semitones
+    }
+
+    pub fn set_transpose_semitones(&mut self, semitones: i8) {
+        self.transpose_semitones = semitones.clamp(-12, 12);
+    }
+
     /// Press a physical key on `(device, manual, midi_note)`.
     pub fn key_down(
         &mut self,
@@ -136,7 +149,8 @@ impl ConsoleState {
             manual,
             midi_note,
         };
-        self.held_keys.insert(origin, velocity);
+        let sounded = (midi_note as i16 + self.transpose_semitones as i16).clamp(0, 127) as u8;
+        self.held_keys.insert(origin, (sounded, velocity));
         self.reconcile_pipes(organ)
     }
 
@@ -241,16 +255,12 @@ impl ConsoleState {
         self.reconcile_pipes(organ)
     }
 
-    /// Recall a combination piston (`CombinationDefinition`), applying its stored
-    /// stop/coupler states (or performing general cancel) and reconciling pipes.
-    pub fn recall_combination(
+    /// Apply an arbitrary `CombinationDefinition` (from XML or user XDG persistence).
+    pub fn apply_combination(
         &mut self,
         organ: &OrganDefinition,
-        combo_id: u32,
+        combo: &CombinationDefinition,
     ) -> Vec<ConsoleAction> {
-        let Some(combo) = organ.combinations.iter().find(|c| c.id == combo_id) else {
-            return Vec::new();
-        };
         if combo.is_general_cancel {
             return self.general_cancel(organ);
         }
@@ -269,6 +279,19 @@ impl ConsoleState {
             }
         }
         self.reconcile_pipes(organ)
+    }
+
+    /// Recall a combination piston (`CombinationDefinition`), applying its stored
+    /// stop/coupler states (or performing general cancel) and reconciling pipes.
+    pub fn recall_combination(
+        &mut self,
+        organ: &OrganDefinition,
+        combo_id: u32,
+    ) -> Vec<ConsoleAction> {
+        let Some(combo) = organ.combinations.iter().find(|c| c.id == combo_id).cloned() else {
+            return Vec::new();
+        };
+        self.apply_combination(organ, &combo)
     }
 
     /// Capture the current stop/coupler registration into a combination preset.
@@ -318,11 +341,11 @@ impl ConsoleState {
     /// active couplers, and active stops, emitting transitions strictly on
     /// `0 -> >0` and `>0 -> 0`.
     fn reconcile_pipes(&mut self, organ: &OrganDefinition) -> Vec<ConsoleAction> {
-        // 1. Aggregate physical key velocity per (manual, midi_note) across devices.
+        // 1. Aggregate physical key velocity per (manual, sounded_midi_note) across devices.
         let mut source_keys: BTreeMap<(ManualId, u8), u8> = BTreeMap::new();
-        for (origin, &vel) in &self.held_keys {
+        for (origin, &(sounded_note, vel)) in &self.held_keys {
             let entry = source_keys
-                .entry((origin.manual, origin.midi_note))
+                .entry((origin.manual, sounded_note))
                 .or_insert(0);
             *entry = (*entry).max(vel);
         }
@@ -786,5 +809,24 @@ mod tests {
         // Disconnect device 2: now C4 releases
         let a2 = console.disconnect_device(&organ, 2);
         assert_eq!(a2, vec![ConsoleAction::PipeOff { pipe: c4 }]);
+    }
+
+    #[test]
+    fn transpose_mid_chord_releases_exact_started_pipe_without_stuck_notes() {
+        let organ = test_organ();
+        let mut console = ConsoleState::from_organ(&organ);
+        console.set_transpose_semitones(2);
+
+        // Pressing C4 (60) with +2 transpose sounds D4 (62 -> index 26)
+        let d4 = PipeId { rank: 1, index: 26 };
+        let a1 = console.key_down(&organ, 1, 1, 60, 100);
+        assert_eq!(a1, vec![ConsoleAction::PipeOn { pipe: d4, velocity: 100 }]);
+
+        // Change transpose while key 60 is still held!
+        console.set_transpose_semitones(-3);
+        // Releasing key 60 must release D4 cleanly with zero stuck pipes.
+        let a2 = console.key_up(&organ, 1, 1, 60);
+        assert_eq!(a2, vec![ConsoleAction::PipeOff { pipe: d4 }]);
+        assert_eq!(console.active_pipe_count(), 0);
     }
 }

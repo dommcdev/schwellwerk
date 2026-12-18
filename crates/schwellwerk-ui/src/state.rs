@@ -1,10 +1,10 @@
 //! Application state for the Schwellwerk Rune standalone app.
 //!
-//! Coordinates XDG config persistence, the dockable panels-as-tabs workspace,
-//! background hybrid organ loading, and lock-free communication with the
-//! real-time audio/MIDI session.
+//! Coordinates XDG config & per-organ registration persistence, the dockable
+//! panels-as-tabs workspace, background hybrid organ loading, MIDI Learn +
+//! live activity monitoring, and lock-free real-time audio/MIDI communication.
 
-use crate::config::{AppConfig, XdgPaths};
+use crate::config::{AppConfig, OrganUserMemory, USER_GENERAL_SLOTS, XdgPaths};
 use crate::workspace::{Tab, Workspace};
 use rune::{TextEdit, Tx};
 use rune_kit::SelectState;
@@ -15,8 +15,9 @@ use schwellwerk_dsp::resampler::ResamplerQuality;
 use schwellwerk_dsp::spatial::RoomPreset;
 use schwellwerk_dsp::temperament::Temperament;
 use schwellwerk_engine::{
-    EngineConfig, EngineTelemetry, LiveAudioSession, LoadPolicy, OrganEngine, SampleBank,
-    list_audio_output_devices, list_midi_input_ports,
+    EngineConfig, EngineTelemetry, LiveAudioSession, LoadPolicy, MidiEnclosureBinding,
+    MidiEventKind, MidiManualBinding, OrganEngine, SampleBank, list_audio_output_devices,
+    list_midi_input_ports,
 };
 use schwellwerk_formats::{ImportReport, import_organ, wav::read_wav};
 use std::collections::{HashMap, HashSet};
@@ -25,6 +26,12 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 
 pub const UI_DEVICE_ID: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MidiLearnTarget {
+    Manual(ManualId),
+    Enclosure(EnclosureId),
+}
 
 pub struct LoadedOrganResult {
     pub path: PathBuf,
@@ -57,6 +64,7 @@ pub struct AppState {
     pub organ: Option<OrganDefinition>,
     pub import_report: Option<ImportReport>,
     pub session: Option<LiveAudioSession>,
+    pub user_memory: OrganUserMemory,
     pub load_secs: f64,
     pub resident_mb: f64,
     pub full_equiv_mb: f64,
@@ -68,18 +76,33 @@ pub struct AppState {
     pub status_message: Option<String>,
     pub error_message: Option<String>,
 
-    // Detected audio/MIDI endpoints
+    // Detected audio/MIDI endpoints & live MIDI Learn / activity monitor
     pub audio_devices: Vec<String>,
     pub midi_ports: Vec<String>,
     pub connected_midi: Vec<String>,
+    pub midi_learn: Option<(MidiLearnTarget, u64)>,
+    pub midi_counts: HashMap<String, u64>,
+    pub midi_last_seen: HashMap<String, f64>,
+    pub now_secs: f64,
 
     // Interactive console state
     pub active_manual: ManualId,
     pub keyboard_octave: i8,
+    pub transpose_semitones: i8,
+    pub combination_set_mode: bool,
+    pub active_general_slot: Option<usize>,
     pub held_ui_notes: HashSet<u8>,
     pub perspective_gains: [f32; 8],
     pub telemetry: EngineTelemetry,
     pub last_telemetry_poll: f64,
+
+    // Smoothed stereo level meters (0..1) + peak hold + clip indicator
+    pub meter_l: f32,
+    pub meter_r: f32,
+    pub peak_hold_l: f32,
+    pub peak_hold_r: f32,
+    pub clip_hold_l: f32,
+    pub clip_hold_r: f32,
 }
 
 impl AppState {
@@ -110,6 +133,7 @@ impl AppState {
             organ: None,
             import_report: None,
             session: None,
+            user_memory: OrganUserMemory::default(),
             load_secs: 0.0,
             resident_mb: 0.0,
             full_equiv_mb: 0.0,
@@ -121,12 +145,25 @@ impl AppState {
             audio_devices: Vec::new(),
             midi_ports: Vec::new(),
             connected_midi: Vec::new(),
+            midi_learn: None,
+            midi_counts: HashMap::new(),
+            midi_last_seen: HashMap::new(),
+            now_secs: 0.0,
             active_manual: 1,
             keyboard_octave: 4,
+            transpose_semitones: 0,
+            combination_set_mode: false,
+            active_general_slot: None,
             held_ui_notes: HashSet::new(),
             perspective_gains: [1.0; 8],
             telemetry: EngineTelemetry::default(),
             last_telemetry_poll: 0.0,
+            meter_l: 0.0,
+            meter_r: 0.0,
+            peak_hold_l: 0.0,
+            peak_hold_r: 0.0,
+            clip_hold_l: 0.0,
+            clip_hold_r: 0.0,
         };
         s.refresh_devices();
         s
@@ -163,13 +200,22 @@ impl AppState {
         }
     }
 
+    pub fn is_midi_port_lit(&self, port: &str) -> bool {
+        self.midi_last_seen
+            .get(port)
+            .is_some_and(|&t| (self.now_secs - t) < 0.35)
+    }
+
     pub fn rescan_library(&mut self) {
         let added = self.config.scan_organs();
         self.save_config();
         self.status_message = Some(if added == 0 {
             format!("Library up to date ({} organs).", self.config.library.len())
         } else {
-            format!("Found {added} new organ(s) ({} total).", self.config.library.len())
+            format!(
+                "Found {added} new organ(s) ({} total).",
+                self.config.library.len()
+            )
         });
     }
 
@@ -196,6 +242,9 @@ impl AppState {
         }
         self.session = None;
         self.held_ui_notes.clear();
+        self.midi_learn = None;
+        self.combination_set_mode = false;
+        self.active_general_slot = None;
         self.error_message = None;
         self.status_message = None;
         let name = path
@@ -234,14 +283,25 @@ impl AppState {
         self.organ = None;
         self.organ_path = None;
         self.import_report = None;
+        self.user_memory = OrganUserMemory::default();
         self.held_ui_notes.clear();
+        self.midi_learn = None;
+        self.combination_set_mode = false;
+        self.active_general_slot = None;
         self.active_custom_ir_label = None;
+        self.meter_l = 0.0;
+        self.meter_r = 0.0;
+        self.peak_hold_l = 0.0;
+        self.peak_hold_r = 0.0;
+        self.clip_hold_l = 0.0;
+        self.clip_hold_r = 0.0;
         self.ws.close_organ_tabs();
         self.status_message = Some("Organ closed.".into());
     }
 
-    /// Poll background load completions & 30 Hz live engine telemetry updates.
+    /// Poll background load completions, 30 Hz telemetry, level meters, and MIDI Learn.
     pub fn poll(&mut self, now: f64) -> bool {
+        self.now_secs = now;
         let mut changed = false;
 
         if let Some(path) = self.open_at_start.take() {
@@ -262,7 +322,17 @@ impl AppState {
                         Some(self.config.buffer_frames),
                     ) {
                         Ok(mut session) => {
-                            // Auto-connect saved MIDI ports, or first available if none saved.
+                            // Apply persisted MIDI manual & enclosure bindings + transpose.
+                            session
+                                .controller
+                                .set_manual_bindings(self.config.midi_manual_bindings.clone());
+                            session
+                                .controller
+                                .set_enclosure_bindings(self.config.midi_enclosure_bindings.clone());
+                            session
+                                .controller
+                                .set_transpose_semitones(self.transpose_semitones);
+
                             if !self.config.midi_ports.is_empty() {
                                 for port in &self.config.midi_ports {
                                     let _ = session.connect_midi_port(Some(port));
@@ -280,6 +350,12 @@ impl AppState {
                                 .map(|m| m.id)
                                 .unwrap_or(1);
 
+                            self.user_memory = OrganUserMemory::load_for_organ(
+                                &self.xdg,
+                                &loaded.path,
+                                &loaded.organ.metadata.name,
+                            );
+
                             self.config.touch_organ(
                                 &loaded.path,
                                 &loaded.organ.metadata.name,
@@ -293,8 +369,9 @@ impl AppState {
                             self.full_equiv_mb = loaded.full_equiv_mb;
                             self.active_custom_ir_label = loaded.custom_ir_loaded;
                             self.status_message = Some(format!(
-                                "Loaded {} in {:.2} s ({:.0} MB RAM vs {:.0} MB full PCM) on {}",
+                                "Loaded {} (base {:.0} Hz) in {:.2} s · {:.0} MB RAM vs {:.0} MB full PCM on {}",
                                 loaded.organ.metadata.name,
+                                loaded.organ.metadata.base_pitch_hz,
                                 loaded.load_secs,
                                 loaded.resident_mb,
                                 loaded.full_equiv_mb,
@@ -320,8 +397,96 @@ impl AppState {
         if let Some(sess) = &self.session
             && now - self.last_telemetry_poll >= 0.033
         {
-            self.telemetry = sess.controller.telemetry();
+            let t = sess.controller.telemetry();
+            self.telemetry = t;
             self.last_telemetry_poll = now;
+
+            // Smooth level meters (fast attack, musical exponential falloff) + peak/clip hold
+            let to_meter = |lin: f32| -> f32 {
+                if lin <= 1e-4 {
+                    0.0
+                } else {
+                    let db = 20.0 * lin.log10();
+                    ((db + 48.0) / 48.0).clamp(0.0, 1.0)
+                }
+            };
+            let ml = to_meter(t.peak_l);
+            let mr = to_meter(t.peak_r);
+            self.meter_l = ml.max(self.meter_l * 0.82);
+            self.meter_r = mr.max(self.meter_r * 0.82);
+            self.peak_hold_l = ml.max((self.peak_hold_l - 0.008).max(0.0));
+            self.peak_hold_r = mr.max((self.peak_hold_r - 0.008).max(0.0));
+            if t.peak_l >= 0.99 {
+                self.clip_hold_l = 1.0;
+            } else {
+                self.clip_hold_l = (self.clip_hold_l - 0.03).max(0.0);
+            }
+            if t.peak_r >= 0.99 {
+                self.clip_hold_r = 1.0;
+            } else {
+                self.clip_hold_r = (self.clip_hold_r - 0.03).max(0.0);
+            }
+
+            // Poll MIDI activity counters
+            let counts = sess.controller.midi_activity_counts();
+            for (port, count) in counts {
+                let prev = self.midi_counts.insert(port.clone(), count);
+                if prev.is_some_and(|p| p != count) || (prev.is_none() && count > 0) {
+                    self.midi_last_seen.insert(port, now);
+                }
+            }
+
+            // Poll MIDI Learn completion
+            if let Some((target, start_seq)) = self.midi_learn
+                && let Some(ev) = sess.controller.last_midi_event()
+                && ev.seq > start_seq
+            {
+                match (target, ev.kind) {
+                    (MidiLearnTarget::Manual(mid), MidiEventKind::NoteOn { .. }) => {
+                        self.config
+                            .midi_manual_bindings
+                            .retain(|b| b.manual_id != mid);
+                        self.config.midi_manual_bindings.push(MidiManualBinding {
+                            manual_id: mid,
+                            device_name: Some(ev.device_name.clone()),
+                            channel: Some(ev.channel),
+                        });
+                        sess.controller
+                            .set_manual_bindings(self.config.midi_manual_bindings.clone());
+                        self.midi_learn = None;
+                        self.save_config();
+                        self.status_message = Some(format!(
+                            "Bound manual #{mid} to {} (ch {}).",
+                            ev.device_name,
+                            ev.channel + 1
+                        ));
+                    }
+                    (MidiLearnTarget::Enclosure(eid), MidiEventKind::ControlChange { cc, .. }) => {
+                        self.config
+                            .midi_enclosure_bindings
+                            .retain(|b| b.enclosure_id != eid);
+                        self.config
+                            .midi_enclosure_bindings
+                            .push(MidiEnclosureBinding {
+                                enclosure_id: eid,
+                                device_name: Some(ev.device_name.clone()),
+                                channel: Some(ev.channel),
+                                cc,
+                            });
+                        sess.controller
+                            .set_enclosure_bindings(self.config.midi_enclosure_bindings.clone());
+                        self.midi_learn = None;
+                        self.save_config();
+                        self.status_message = Some(format!(
+                            "Bound enclosure #{eid} to {} (ch {}, CC {cc}).",
+                            ev.device_name,
+                            ev.channel + 1
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+
             changed = true;
         }
 
@@ -397,6 +562,90 @@ impl AppState {
         }
     }
 
+    pub fn general_cancel(&mut self) {
+        self.combination_set_mode = false;
+        self.active_general_slot = None;
+        if let Some(sess) = &self.session {
+            sess.controller.general_cancel();
+        }
+    }
+
+    /// Press one of the 10 user-persisted General pistons (`0..10`).
+    /// When `combination_set_mode` is engaged, captures the current registration
+    /// and saves it to `$XDG_DATA_HOME/schwellwerk/registrations/`.
+    pub fn press_general(&mut self, slot: usize) {
+        if slot >= USER_GENERAL_SLOTS {
+            return;
+        }
+        let Some(sess) = &self.session else {
+            return;
+        };
+        if self.combination_set_mode {
+            let name = format!("G{}", slot + 1);
+            if let Some(combo) = sess
+                .controller
+                .capture_combination((slot + 1) as u32, name.clone())
+            {
+                if self.user_memory.generals.len() < USER_GENERAL_SLOTS {
+                    self.user_memory.generals.resize(USER_GENERAL_SLOTS, None);
+                }
+                self.user_memory.generals[slot] = Some(combo);
+                self.active_general_slot = Some(slot);
+                self.combination_set_mode = false;
+                if let Some(path) = &self.organ_path {
+                    if let Err(e) = self.user_memory.save_for_organ(&self.xdg, path) {
+                        self.error_message = Some(e);
+                    } else {
+                        self.status_message = Some(format!("Saved registration to {name}."));
+                    }
+                }
+            }
+        } else if let Some(Some(combo)) = self.user_memory.generals.get(slot) {
+            sess.controller.apply_combination(combo);
+            self.active_general_slot = Some(slot);
+        } else {
+            self.status_message =
+                Some(format!("General {} is empty — press Set then G{} to store.", slot + 1, slot + 1));
+        }
+    }
+
+    pub fn step_general(&mut self, delta: isize) {
+        let filled: Vec<usize> = self
+            .user_memory
+            .generals
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.as_ref().map(|_| i))
+            .collect();
+        if filled.is_empty() {
+            return;
+        }
+        let next = match self.active_general_slot {
+            Some(cur) => {
+                let pos = filled.iter().position(|&i| i == cur).unwrap_or(0) as isize;
+                let idx = (pos + delta).rem_euclid(filled.len() as isize) as usize;
+                filled[idx]
+            }
+            None => {
+                if delta >= 0 {
+                    filled[0]
+                } else {
+                    *filled.last().unwrap()
+                }
+            }
+        };
+        self.combination_set_mode = false;
+        self.press_general(next);
+    }
+
+    pub fn set_transpose_semitones(&mut self, semitones: i8) {
+        self.transpose_semitones = semitones.clamp(-12, 12);
+        if let Some(sess) = &self.session {
+            sess.controller
+                .set_transpose_semitones(self.transpose_semitones);
+        }
+    }
+
     pub fn panic_all_notes_off(&mut self) {
         self.held_ui_notes.clear();
         if let Some(sess) = &self.session {
@@ -422,12 +671,54 @@ impl AppState {
         }
     }
 
+    // --- MIDI Learn ---
+
+    pub fn start_midi_learn(&mut self, target: MidiLearnTarget) {
+        let seq = self
+            .session
+            .as_ref()
+            .and_then(|s| s.controller.last_midi_event())
+            .map_or(0, |e| e.seq);
+        self.midi_learn = Some((target, seq));
+        self.status_message = Some(match target {
+            MidiLearnTarget::Manual(m) => format!("Listening for a MIDI note for manual #{m}…"),
+            MidiLearnTarget::Enclosure(e) => format!("Listening for a MIDI CC for enclosure #{e}…"),
+        });
+    }
+
+    pub fn cancel_midi_learn(&mut self) {
+        self.midi_learn = None;
+    }
+
+    pub fn clear_manual_binding(&mut self, manual_id: ManualId) {
+        self.config
+            .midi_manual_bindings
+            .retain(|b| b.manual_id != manual_id);
+        if let Some(sess) = &self.session {
+            sess.controller
+                .set_manual_bindings(self.config.midi_manual_bindings.clone());
+        }
+        self.save_config();
+    }
+
+    pub fn clear_enclosure_binding(&mut self, enclosure_id: EnclosureId) {
+        self.config
+            .midi_enclosure_bindings
+            .retain(|b| b.enclosure_id != enclosure_id);
+        if let Some(sess) = &self.session {
+            sess.controller
+                .set_enclosure_bindings(self.config.midi_enclosure_bindings.clone());
+        }
+        self.save_config();
+    }
+
     // --- Settings mutations (applied live + persisted to XDG config.json) ---
 
     pub fn set_master_gain_db(&mut self, db: f32, persist: bool) {
         self.config.master_gain_db = db.clamp(-36.0, 6.0);
         if let Some(sess) = &self.session {
-            sess.controller.set_master_gain_db(self.config.master_gain_db);
+            sess.controller
+                .set_master_gain_db(self.config.master_gain_db);
         }
         if persist {
             self.save_config();
@@ -566,6 +857,7 @@ fn load_organ_worker(path: &Path, cfg: &AppConfig) -> Result<LoadedOrganResult, 
             enable_room_engine: cfg.room_preset != 0,
             temperament: cfg.temperament_enum(),
             reference_a4_hz: cfg.reference_a4_hz,
+            organ_base_a4_hz: organ.metadata.base_pitch_hz,
             master_gain_db: cfg.master_gain_db,
             ..Default::default()
         },

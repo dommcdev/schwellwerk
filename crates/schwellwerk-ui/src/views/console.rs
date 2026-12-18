@@ -25,40 +25,120 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
     let mut content = col().w_full().px(24.0).py(20.0).gap(18.0);
 
-    // 1. Combination pistons bar (General Cancel + Generals)
-    if !organ.combinations.is_empty() {
-        let mut p_row = row().gap(6.0).flex_wrap().center_y();
-        p_row = p_row.child(
-            text("Pistons")
-                .font(k.ty.text_small_medium)
-                .color(k.c.text_muted)
-                .pr(4.0),
-        );
-        for combo in organ.combinations.iter().take(16) {
-            let cid = combo.id;
-            let variant = if combo.is_general_cancel {
-                ButtonVariant::Danger
-            } else {
-                ButtonVariant::Outline
-            };
-            p_row = p_row.child(
-                Button::new(combo.name.clone())
-                    .variant(variant)
+    // 1. Combination pistons bar: User Generals (Set / Prev / Next / G1..G10 / GC) + Organ XML presets
+    {
+        let mut user_row = row().gap(6.0).flex_wrap().center_y();
+        user_row = user_row
+            .child(
+                text("Generals")
+                    .font(k.ty.text_small_medium)
+                    .color(k.c.text_muted)
+                    .pr(4.0),
+            )
+            .child(
+                Button::new("Set")
+                    .variant(if s.combination_set_mode {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Outline
+                    })
                     .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut AppState| s.recall_combination(cid))
+                    .on_press(|s: &mut AppState| {
+                        s.combination_set_mode = !s.combination_set_mode;
+                    })
                     .build(k)
-                    .key(format!("combo-{cid}")),
+                    .key("gen-set"),
+            )
+            .child(
+                Button::new("‹")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| s.step_general(-1))
+                    .build(k)
+                    .key("gen-prev"),
+            )
+            .child(
+                Button::new("›")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| s.step_general(1))
+                    .build(k)
+                    .key("gen-next"),
+            );
+
+        for slot in 0..crate::config::USER_GENERAL_SLOTS {
+            let filled = s
+                .user_memory
+                .generals
+                .get(slot)
+                .is_some_and(|c| c.is_some());
+            let active = s.active_general_slot == Some(slot);
+            let label = if filled {
+                format!("G{}·", slot + 1)
+            } else {
+                format!("G{}", slot + 1)
+            };
+            user_row = user_row.child(
+                Button::new(label)
+                    .variant(if active {
+                        ButtonVariant::Submit
+                    } else if filled {
+                        ButtonVariant::Outline
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut AppState| s.press_general(slot))
+                    .build(k)
+                    .key(format!("gen-slot-{slot}")),
             );
         }
-        content = content.child(
-            col()
-                .w_full()
-                .px(14.0)
-                .py(10.0)
-                .radius(10.0)
-                .fill(k.c.surface_raised_base)
-                .child(p_row),
+
+        user_row = user_row.child(
+            Button::new("GC")
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| s.general_cancel())
+                .build(k)
+                .key("gen-cancel"),
         );
+
+        let mut card = col()
+            .w_full()
+            .px(14.0)
+            .py(10.0)
+            .gap(8.0)
+            .radius(10.0)
+            .fill(k.c.surface_raised_base)
+            .child(user_row);
+
+        if !organ.combinations.is_empty() {
+            let mut p_row = row().gap(6.0).flex_wrap().center_y();
+            p_row = p_row.child(
+                text("Organ presets")
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_faint)
+                    .pr(4.0),
+            );
+            for combo in organ.combinations.iter().take(12) {
+                let cid = combo.id;
+                let variant = if combo.is_general_cancel {
+                    ButtonVariant::Danger
+                } else {
+                    ButtonVariant::Ghost
+                };
+                p_row = p_row.child(
+                    Button::new(combo.name.clone())
+                        .variant(variant)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut AppState| s.recall_combination(cid))
+                        .build(k)
+                        .key(format!("combo-{cid}")),
+                );
+            }
+            card = card.child(p_row);
+        }
+        content = content.child(card);
     }
 
     // 2. Expression row: Enclosures (Dal Moro two-path swell boxes) + Causal Tremulants + Multi-Perspective Mixer

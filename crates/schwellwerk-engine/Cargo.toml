@@ -8,6 +8,7 @@ license.workspace = true
 schwellwerk-core.workspace = true
 schwellwerk-dsp.workspace = true
 schwellwerk-formats.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 rtrb.workspace = true
 cpal.workspace = true

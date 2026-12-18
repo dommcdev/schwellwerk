@@ -526,6 +526,10 @@ fn build_full_or_compact_organ(
             .cloned()
             .unwrap_or_default();
         organ.voicing.gain_db = parse_f64(gen_row, "AudioOut_AmplitudeLevelAdjustDecibels", 0.0) as f32;
+        let base_hz = parse_f64(gen_row, "AudioEngine_BasePitchHz", 440.0);
+        if (350.0..=500.0).contains(&base_hz) {
+            organ.metadata.base_pitch_hz = base_hz;
+        }
     }
 
     // 2. Switches & SwitchLinkage graph (used to resolve combinations and default states)

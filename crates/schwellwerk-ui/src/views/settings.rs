@@ -5,7 +5,7 @@
 //! - Every change persists immediately to `$XDG_CONFIG_HOME/schwellwerk/config.json`.
 
 use crate::icons;
-use crate::state::AppState;
+use crate::state::{AppState, MidiLearnTarget};
 use crate::style;
 use crate::views;
 use rune::{Color, Cx, El, Icon, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
@@ -255,10 +255,21 @@ fn midi_page(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> Page {
         for (i, port) in s.midi_ports.iter().enumerate() {
             let connected = s.connected_midi.iter().any(|c| c == port);
             let preferred = s.config.midi_ports.iter().any(|c| c == port);
+            let lit = s.is_midi_port_lit(port);
             let port_name = port.clone();
             let ctrl = row()
                 .gap(8.0)
                 .center_y()
+                .child(style::dot(
+                    if lit {
+                        Color::srgb(style::OK)
+                    } else if connected {
+                        Color::srgb(style::OK).alpha(0.30)
+                    } else {
+                        k.c.border_base
+                    },
+                    8.0,
+                ))
                 .children(connected.then(|| style::badge(k, "Connected", Color::srgb(style::OK))))
                 .children(
                     (!connected && preferred)
@@ -280,6 +291,139 @@ fn midi_page(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> Page {
         }
     }
 
+    let mut groups = vec![
+        Group::new("MIDI input ports", port_rows).hint(style::hint(
+            k,
+            "Press a key on a connected keyboard to see its activity light flash. Connected ports persist in XDG config.",
+        )),
+    ];
+
+    // Interactive MIDI Learn for manuals & enclosures of the loaded organ
+    if let Some(organ) = &s.organ {
+        let mut learn_rows = Vec::new();
+        for m in &organ.manuals {
+            let mid = m.id;
+            let target = MidiLearnTarget::Manual(mid);
+            let learning = s.midi_learn.is_some_and(|(t, _)| t == target);
+            let existing = s
+                .config
+                .midi_manual_bindings
+                .iter()
+                .find(|b| b.manual_id == mid);
+            let desc = if learning {
+                "Press any key on this manual…".to_owned()
+            } else if let Some(b) = existing {
+                let dev = b.device_name.as_deref().unwrap_or("Any port");
+                let ch = b
+                    .channel
+                    .map(|c| format!("ch {}", c + 1))
+                    .unwrap_or_else(|| "omni".into());
+                format!("{dev} · {ch}")
+            } else {
+                "Default channel mapping".to_owned()
+            };
+            let ctrl = row()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    Button::new(if learning { "Cancel" } else { "Listen…" })
+                        .variant(if learning {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut AppState| {
+                            if learning {
+                                s.cancel_midi_learn();
+                            } else {
+                                s.start_midi_learn(target);
+                            }
+                        })
+                        .build(k)
+                        .key(format!("learn-m-{mid}")),
+                )
+                .children(existing.is_some().then(|| {
+                    Button::new("Clear")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut AppState| s.clear_manual_binding(mid))
+                        .build(k)
+                        .key(format!("clear-m-{mid}"))
+                }));
+            learn_rows.push(r_sub(
+                k,
+                &m.name,
+                &desc,
+                ctrl,
+                "midi learn manual keyboard pedal great swell channel assign",
+            ));
+        }
+
+        for enc in &organ.enclosures {
+            let eid = enc.id;
+            let target = MidiLearnTarget::Enclosure(eid);
+            let learning = s.midi_learn.is_some_and(|(t, _)| t == target);
+            let existing = s
+                .config
+                .midi_enclosure_bindings
+                .iter()
+                .find(|b| b.enclosure_id == eid);
+            let desc = if learning {
+                "Move your expression pedal / CC control…".to_owned()
+            } else if let Some(b) = existing {
+                let dev = b.device_name.as_deref().unwrap_or("Any port");
+                let ch = b
+                    .channel
+                    .map(|c| format!("ch {}", c + 1))
+                    .unwrap_or_else(|| "omni".into());
+                format!("{dev} · {ch} · CC {}", b.cc)
+            } else {
+                "Default CC 7 / CC 11".to_owned()
+            };
+            let ctrl = row()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    Button::new(if learning { "Cancel" } else { "Listen…" })
+                        .variant(if learning {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut AppState| {
+                            if learning {
+                                s.cancel_midi_learn();
+                            } else {
+                                s.start_midi_learn(target);
+                            }
+                        })
+                        .build(k)
+                        .key(format!("learn-e-{eid}")),
+                )
+                .children(existing.is_some().then(|| {
+                    Button::new("Clear")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut AppState| s.clear_enclosure_binding(eid))
+                        .build(k)
+                        .key(format!("clear-e-{eid}"))
+                }));
+            learn_rows.push(r_sub(
+                k,
+                &format!("{} (enclosure)", enc.name),
+                &desc,
+                ctrl,
+                "midi learn swell expression shoe pedal cc",
+            ));
+        }
+
+        if !learn_rows.is_empty() {
+            groups.push(Group::new("Manual & enclosure assignments", learn_rows));
+        }
+    }
+
     let actions = row()
         .gap(8.0)
         .child(
@@ -296,24 +440,20 @@ fn midi_page(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> Page {
                 .build(k),
         );
 
+    groups.push(Group::new(
+        "Connection actions",
+        vec![r_of(k, "Manage MIDI connections", actions, "refresh disconnect")],
+    ));
+
     Page {
-        groups: vec![
-            Group::new("MIDI input ports", port_rows).hint(style::hint(
-                k,
-                "Connected keyboards are remembered in XDG config and auto-reconnected when loading an organ.",
-            )),
-            Group::new(
-                "Connection actions",
-                vec![r_of(k, "Manage MIDI connections", actions, "refresh disconnect")],
-            ),
-        ],
+        groups,
         advanced: vec![Group::new(
             "Default channel mapping",
             vec![r_sub(
                 k,
-                "MIDI channels to divisions",
-                "Channel 1 → Manual I (Great), Channel 2 → Manual II (Swell), Channel 3 → Pedal, CC 7/11 → Enclosure.",
-                style::badge(k, "Standard", k.c.text_muted),
+                "Fallback MIDI channels",
+                "Used when no explicit MIDI Learn assignment exists: Ch 1 → Manual I, Ch 2 → Manual II, Ch 3 → Pedal, CC 7/11 → Enclosure.",
+                style::badge(k, "Fallback", k.c.text_muted),
                 "channel manual pedal swell expression cc",
             )],
         )],

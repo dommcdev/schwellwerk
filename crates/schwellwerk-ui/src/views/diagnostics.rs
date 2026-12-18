@@ -120,9 +120,12 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             style::row_of(
                 k,
                 "Organ",
-                text(organ.metadata.name.clone())
-                    .font(k.ty.ui_medium)
-                    .color(k.c.text_base),
+                text(format!(
+                    "{} · base pitch {:.1} Hz",
+                    organ.metadata.name, organ.metadata.base_pitch_hz
+                ))
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base),
             ),
             style::row_of(
                 k,
@@ -226,6 +229,13 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 k,
                 "Impulse responses directory",
                 text(style::shorten_home(&s.xdg.ir_dir()))
+                    .font(k.ty.text_small)
+                    .color(k.c.text_muted),
+            ),
+            style::row_of(
+                k,
+                "Registrations directory",
+                text(style::shorten_home(&s.xdg.registrations_dir()))
                     .font(k.ty.text_small)
                     .color(k.c.text_muted),
             ),

@@ -3489,6 +3489,7 @@ dependencies = [
  "schwellwerk-core",
  "schwellwerk-dsp",
  "schwellwerk-formats",
+ "serde",
  "thiserror 2.0.21",
 ]
 

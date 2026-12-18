@@ -9,8 +9,9 @@ pub mod voice;
 
 pub use engine::{EngineConfig, EngineMetrics, OrganEngine};
 pub use realtime::{
-    AudioCommand, EngineTelemetry, LiveAudioSession, OrganController, RealtimeError,
-    list_audio_output_devices, list_midi_input_ports,
+    AudioCommand, EngineTelemetry, LiveAudioSession, MidiEnclosureBinding, MidiEventKind,
+    MidiEventRecord, MidiManualBinding, OrganController, RealtimeError, list_audio_output_devices,
+    list_midi_input_ports,
 };
 pub use sample_bank::{LoadPolicy, LoadedPipeSamples, LoadedSample, SampleBank, SampleId};
 pub use streaming::{STREAM_RING_FRAMES, StreamHandle, StreamPool};

@@ -5,8 +5,10 @@
 //! - Data:   `$XDG_DATA_HOME/schwellwerk/organs/` and `ir/` (default `~/.local/share/schwellwerk/...`)
 //! - Cache:  `$XDG_CACHE_HOME/schwellwerk/` (default `~/.cache/schwellwerk/`)
 
+use schwellwerk_core::CombinationDefinition;
 use schwellwerk_dsp::resampler::ResamplerQuality;
 use schwellwerk_dsp::temperament::Temperament;
+use schwellwerk_engine::{MidiEnclosureBinding, MidiManualBinding};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -65,12 +67,17 @@ impl XdgPaths {
         self.data_dir.join("ir")
     }
 
+    pub fn registrations_dir(&self) -> PathBuf {
+        self.data_dir.join("registrations")
+    }
+
     pub fn ensure_dirs(&self) -> Result<(), String> {
         for dir in [
             &self.config_dir,
             &self.data_dir,
             &self.organs_dir(),
             &self.ir_dir(),
+            &self.registrations_dir(),
             &self.cache_dir,
         ] {
             std::fs::create_dir_all(dir)
@@ -127,6 +134,8 @@ pub struct AppConfig {
     pub master_gain_db: f32,
     pub resampler_quality: String,
     pub midi_ports: Vec<String>,
+    pub midi_manual_bindings: Vec<MidiManualBinding>,
+    pub midi_enclosure_bindings: Vec<MidiEnclosureBinding>,
     pub wind_enabled: bool,
     /// `0` = Off, `1` = St. Jakobus Church, Ilmenau, `2` = Romantic Cathedral
     pub room_preset: u8,
@@ -147,6 +156,8 @@ impl Default for AppConfig {
             master_gain_db: -3.0,
             resampler_quality: "reference32".into(),
             midi_ports: Vec::new(),
+            midi_manual_bindings: Vec::new(),
+            midi_enclosure_bindings: Vec::new(),
             wind_enabled: true,
             room_preset: 0,
             custom_ir_path: None,
@@ -350,6 +361,87 @@ pub fn now_epoch_secs() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
+/// Number of user-capturable General piston slots persisted per organ.
+pub const USER_GENERAL_SLOTS: usize = 10;
+
+/// Per-organ user combination memory persisted in `$XDG_DATA_HOME/schwellwerk/registrations/`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OrganUserMemory {
+    pub organ_name: String,
+    pub generals: Vec<Option<CombinationDefinition>>,
+}
+
+impl Default for OrganUserMemory {
+    fn default() -> Self {
+        Self {
+            organ_name: String::new(),
+            generals: vec![None; USER_GENERAL_SLOTS],
+        }
+    }
+}
+
+impl OrganUserMemory {
+    pub fn file_path(paths: &XdgPaths, organ_path: &Path) -> PathBuf {
+        let stem = organ_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("organ");
+        let slug: String = stem
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .take(32)
+            .collect();
+        let hash = fnv1a_64(organ_path.to_string_lossy().as_bytes());
+        paths
+            .registrations_dir()
+            .join(format!("{slug}-{hash:016x}.json"))
+    }
+
+    pub fn load_for_organ(paths: &XdgPaths, organ_path: &Path, organ_name: &str) -> Self {
+        let path = Self::file_path(paths, organ_path);
+        let mut mem = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<OrganUserMemory>(&s).ok())
+            .unwrap_or_default();
+        if mem.organ_name.is_empty() {
+            mem.organ_name = organ_name.to_owned();
+        }
+        if mem.generals.len() < USER_GENERAL_SLOTS {
+            mem.generals.resize(USER_GENERAL_SLOTS, None);
+        }
+        mem
+    }
+
+    pub fn save_for_organ(&self, paths: &XdgPaths, organ_path: &Path) -> Result<(), String> {
+        paths.ensure_dirs()?;
+        let target = Self::file_path(paths, organ_path);
+        let tmp = target.with_extension("json.tmp");
+        let payload = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("failed to serialize registrations: {e}"))?;
+        std::fs::write(&tmp, payload)
+            .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &target)
+            .map_err(|e| format!("failed to save {}: {e}", target.display()))?;
+        Ok(())
+    }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,6 +517,20 @@ mod tests {
         assert_eq!(reloaded.library[0].name, "Lemmer Organ");
         assert_eq!(reloaded.library[0].builder, "Van Dam");
         assert_eq!(reloaded.last_organ.as_deref(), Some(organ_file.as_path()));
+
+        // Per-organ registration memory roundtrip
+        let mut mem = OrganUserMemory::load_for_organ(&paths, &organ_file, "Lemmer Organ");
+        mem.generals[0] = Some(CombinationDefinition {
+            id: 1,
+            name: "G1".into(),
+            is_general_cancel: false,
+            stops: vec![(1, true), (2, false)],
+            couplers: vec![(1, true)],
+        });
+        mem.save_for_organ(&paths, &organ_file)
+            .expect("save user memory");
+        let reloaded_mem = OrganUserMemory::load_for_organ(&paths, &organ_file, "Lemmer Organ");
+        assert_eq!(reloaded_mem.generals[0], mem.generals[0]);
 
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
