@@ -1,14 +1,19 @@
 //! Native Rune standalone application for Schwellwerk Virtual Pipe Organ.
 //!
 //! Run with:
-//!   cargo run --manifest-path crates/schwellwerk-ui/Cargo.toml -- [path/to/Organ.organ]
+//!   cargo run --manifest-path crates/schwellwerk-ui/Cargo.toml -- [path/to/Organ.Organ_Hauptwerk_xml]
 
+mod config;
+mod icons;
 mod state;
-mod ui;
+mod style;
+mod views;
+mod workspace;
 
 use rune::{App, AppSpec, Key, KeyEvent, Tx, Waker};
 use state::AppState;
 use std::path::PathBuf;
+use workspace::Tab;
 
 fn init() -> AppState {
     AppState::new(None)
@@ -44,16 +49,36 @@ fn qwerty_semitone(c: char) -> Option<u8> {
 }
 
 fn on_key(s: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if (event.mods.cmd || event.mods.ctrl) && event.is_command('o') {
-        ui::open_organ_dialog(tx);
-        return true;
+    if event.mods.cmd || event.mods.ctrl {
+        if event.is_command('o') {
+            views::open_organ_dialog(s, tx);
+            return true;
+        }
+        if event.is_command('l') {
+            s.open_tab(Tab::Library, tx);
+            return true;
+        }
+        if event.is_command(',') {
+            s.open_settings("audio", tx);
+            return true;
+        }
+    }
+
+    // Do not intercept plain letter keys when the user is typing in Settings/Library search.
+    let typing_search = s.ws.visible_tabs().contains(&Tab::Settings)
+        && !s.settings_filter.text.is_empty()
+        || s.ws.visible_tabs().contains(&Tab::Library) && !s.library_filter.text.is_empty();
+    if typing_search {
+        return false;
     }
 
     if let Key::Text(t) = &event.key
         && let Some(c) = t.chars().next()
         && t.len() == 1
     {
-        if let Some(semi) = qwerty_semitone(c) {
+        if s.session.is_some()
+            && let Some(semi) = qwerty_semitone(c)
+        {
             let note = ((s.keyboard_octave as i32 + 1) * 12 + semi as i32).clamp(0, 127) as u8;
             if s.held_ui_notes.contains(&note) {
                 s.ui_note_up(note);
@@ -63,19 +88,19 @@ fn on_key(s: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         match c.to_ascii_lowercase() {
-            'z' => {
+            'z' if s.session.is_some() => {
                 s.keyboard_octave = (s.keyboard_octave - 1).max(1);
                 return true;
             }
-            'x' => {
+            'x' if s.session.is_some() => {
                 s.keyboard_octave = (s.keyboard_octave + 1).min(6);
                 return true;
             }
-            ' ' => {
+            ' ' if s.session.is_some() => {
                 s.panic_all_notes_off();
                 return true;
             }
-            '0'..='4' => {
+            '0'..='4' if s.session.is_some() => {
                 let m = (c as u8 - b'0') as u16;
                 if s.organ.as_ref().is_some_and(|o| o.manual(m).is_some()) {
                     s.active_manual = m;
@@ -99,7 +124,7 @@ fn main() {
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
-        ..AppSpec::new("Schwellwerk", (1280.0, 820.0), init, ui::view)
+        ..AppSpec::new("Schwellwerk", (1280.0, 820.0), init, views::view)
     };
 
     rune::set_app_id("dev.schwellwerk.organ");

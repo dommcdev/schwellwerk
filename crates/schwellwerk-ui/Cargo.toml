@@ -8,8 +8,11 @@ publish = false
 
 [dependencies]
 schwellwerk-core = { path = "../schwellwerk-core" }
+schwellwerk-dsp = { path = "../schwellwerk-dsp" }
 schwellwerk-formats = { path = "../schwellwerk-formats" }
 schwellwerk-engine = { path = "../schwellwerk-engine" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 # Pinned to anomalyco/rune matching grandorgue-rune.
 rune = { git = "https://github.com/anomalyco/rune", rev = "0d44733ce9b0e345f991afca745373a445ff5479", features = ["native-file-dialog"] }

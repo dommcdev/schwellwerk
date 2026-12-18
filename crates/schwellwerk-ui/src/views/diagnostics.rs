@@ -1,0 +1,250 @@
+//! Diagnostics tab: live engine telemetry, hybrid memory footprint, Hauptwerk XML
+//! import summary/warnings, and windchest physics inspection.
+
+use crate::state::AppState;
+use crate::style;
+use rune::{Color, Cx, El, ScrollSpec, col, row, text};
+
+pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    let k = style::kit(cx.system_dark());
+    let mut body = col()
+        .w_full()
+        .max_w(860.0)
+        .px(32.0)
+        .pt(28.0)
+        .pb(48.0)
+        .gap(24.0)
+        .child(style::page_title(k, "Diagnostics"));
+
+    // 1. Live Engine Telemetry
+    if let Some(sess) = &s.session {
+        let t = s.telemetry;
+        let budget_us = if t.sample_rate > 0 {
+            (t.buffer_frames as f64 * 1_000_000.0 / t.sample_rate as f64) as u32
+        } else {
+            0
+        };
+        let saved_pct = if s.full_equiv_mb > 0.1 {
+            (1.0 - s.resident_mb / s.full_equiv_mb) * 100.0
+        } else {
+            0.0
+        };
+        let val = |v: String, c: Color| text(v).font(k.ty.ui_medium).color(c);
+
+        body = body.child(style::group(
+            k,
+            "Real-time audio engine",
+            vec![
+                style::row_of(
+                    k,
+                    "Output device",
+                    val(
+                        format!("{} @ {} Hz ({} frames)", sess.device_name, t.sample_rate, t.buffer_frames),
+                        k.c.text_base,
+                    ),
+                ),
+                style::row_of(
+                    k,
+                    "Active voices",
+                    val(
+                        format!(
+                            "{} sustain · {} release (peak {})",
+                            t.active_sustain_voices, t.active_release_voices, t.peak_voices
+                        ),
+                        k.c.text_base,
+                    ),
+                ),
+                style::row_of(
+                    k,
+                    "Disk streaming",
+                    val(
+                        format!(
+                            "{} active slots · {} underruns",
+                            t.active_stream_slots, t.stream_underruns
+                        ),
+                        if t.stream_underruns > 0 {
+                            Color::srgb(style::BAD)
+                        } else {
+                            Color::srgb(style::OK)
+                        },
+                    ),
+                ),
+                style::row_of(
+                    k,
+                    "Callback timing",
+                    val(
+                        format!(
+                            "last {} µs · max {} µs · budget {} µs · {} misses",
+                            t.callback_last_us, t.callback_max_us, budget_us, t.deadline_misses
+                        ),
+                        if t.deadline_misses > 0 {
+                            Color::srgb(style::BAD)
+                        } else {
+                            Color::srgb(style::OK)
+                        },
+                    ),
+                ),
+                style::row_of(
+                    k,
+                    "Memory footprint (hybrid disk streaming)",
+                    val(
+                        format!(
+                            "{:.1} MB resident vs {:.1} MB full PCM ({:.1}% saved) · loaded in {:.2} s",
+                            s.resident_mb, s.full_equiv_mb, saved_pct, s.load_secs
+                        ),
+                        k.c.text_accent,
+                    ),
+                ),
+                style::row_of(
+                    k,
+                    "Primary windchest pressure",
+                    val(format!("{:.1} Pa", t.primary_chest_pressure_pa), k.c.text_base),
+                ),
+            ],
+        ));
+    } else {
+        body = body.child(style::group(
+            k,
+            "Real-time audio engine",
+            vec![style::row_of(
+                k,
+                "Status",
+                style::dim_text(k, "Idle — load an organ to start real-time audio."),
+            )],
+        ));
+    }
+
+    // 2. Loaded Organ & Import Report
+    if let Some(organ) = &s.organ {
+        let mut rows = vec![
+            style::row_of(
+                k,
+                "Organ",
+                text(organ.metadata.name.clone())
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base),
+            ),
+            style::row_of(
+                k,
+                "Disposition",
+                text(format!(
+                    "{} manuals · {} stops · {} ranks · {} pipes · {} combinations",
+                    organ.manuals.len(),
+                    organ.stops.len(),
+                    organ.ranks.len(),
+                    organ.ranks.iter().map(|r| r.pipes.len()).sum::<usize>(),
+                    organ.combinations.len(),
+                ))
+                .font(k.ty.ui)
+                .color(k.c.text_muted),
+            ),
+            style::row_of(
+                k,
+                "Windchests & perspectives",
+                text(format!(
+                    "{} windchests · {} perspective(s) ({})",
+                    organ.windchests.len(),
+                    organ.perspective_names.len().max(1),
+                    if organ.perspective_names.is_empty() {
+                        "Main".into()
+                    } else {
+                        organ.perspective_names.join(", ")
+                    }
+                ))
+                .font(k.ty.ui)
+                .color(k.c.text_muted),
+            ),
+        ];
+
+        if let Some(report) = &s.import_report {
+            rows.push(style::row_of(
+                k,
+                "Hauptwerk XML import",
+                text(format!(
+                    "{} objects · {} warnings",
+                    report.total_objects,
+                    report.warnings.len()
+                ))
+                .font(k.ty.ui)
+                .color(if report.warnings.is_empty() {
+                    Color::srgb(style::OK)
+                } else {
+                    k.c.text_accent
+                }),
+            ));
+        }
+        body = body.child(style::group(k, "Loaded organ", rows));
+
+        if let Some(report) = &s.import_report
+            && !report.warnings.is_empty()
+        {
+            let warn_rows: Vec<El> = report
+                .warnings
+                .iter()
+                .take(40)
+                .map(|w| {
+                    row()
+                        .w_full()
+                        .px(16.0)
+                        .py(8.0)
+                        .child(
+                            text(w.clone())
+                                .font(k.ty.text_small)
+                                .color(k.c.text_muted)
+                                .wrap(),
+                        )
+                })
+                .collect();
+            body = body.child(style::group(
+                k,
+                &format!("Import warnings (showing up to 40 of {})", report.warnings.len()),
+                warn_rows,
+            ));
+        }
+    }
+
+    // 3. XDG Paths Summary
+    body = body.child(style::group(
+        k,
+        "XDG Base Directory paths",
+        vec![
+            style::row_of(
+                k,
+                "Config file",
+                text(style::shorten_home(&s.xdg.config_file()))
+                    .font(k.ty.text_small)
+                    .color(k.c.text_muted),
+            ),
+            style::row_of(
+                k,
+                "Organs directory",
+                text(style::shorten_home(&s.xdg.organs_dir()))
+                    .font(k.ty.text_small)
+                    .color(k.c.text_muted),
+            ),
+            style::row_of(
+                k,
+                "Impulse responses directory",
+                text(style::shorten_home(&s.xdg.ir_dir()))
+                    .font(k.ty.text_small)
+                    .color(k.c.text_muted),
+            ),
+            style::row_of(
+                k,
+                "Cache directory",
+                text(style::shorten_home(&s.xdg.cache_dir))
+                    .font(k.ty.text_small)
+                    .color(k.c.text_muted),
+            ),
+        ],
+    ));
+
+    col()
+        .key("diagnostics")
+        .w_full()
+        .h_full()
+        .items_center()
+        .fill(k.c.bg_base)
+        .scroll(ScrollSpec::default())
+        .child(body)
+}

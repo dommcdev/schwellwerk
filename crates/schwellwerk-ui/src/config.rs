@@ -1,0 +1,431 @@
+//! XDG Base Directory configuration, organ library persistence, and organ folder discovery.
+//!
+//! Follows the XDG Base Directory Specification:
+//! - Config: `$XDG_CONFIG_HOME/schwellwerk/config.json` (default `~/.config/schwellwerk/config.json`)
+//! - Data:   `$XDG_DATA_HOME/schwellwerk/organs/` and `ir/` (default `~/.local/share/schwellwerk/...`)
+//! - Cache:  `$XDG_CACHE_HOME/schwellwerk/` (default `~/.cache/schwellwerk/`)
+
+use schwellwerk_dsp::resampler::ResamplerQuality;
+use schwellwerk_dsp::temperament::Temperament;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const APP_DIR: &str = "schwellwerk";
+
+/// Resolved XDG directories for Schwellwerk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XdgPaths {
+    pub config_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub cache_dir: PathBuf,
+}
+
+impl XdgPaths {
+    /// Resolve XDG directories from the current process environment.
+    pub fn resolve() -> Self {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let xdg_config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+        let xdg_data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+        let xdg_cache = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
+        Self::from_env(home, xdg_config, xdg_data, xdg_cache)
+    }
+
+    /// Deterministic XDG resolution (unit-testable without mutating process env).
+    pub fn from_env(
+        home: Option<PathBuf>,
+        xdg_config: Option<PathBuf>,
+        xdg_data: Option<PathBuf>,
+        xdg_cache: Option<PathBuf>,
+    ) -> Self {
+        let home = home.unwrap_or_else(|| PathBuf::from("."));
+        let resolve_one = |xdg: Option<PathBuf>, fallback_rel: &str| -> PathBuf {
+            match xdg {
+                Some(p) if !p.as_os_str().is_empty() && p.is_absolute() => p.join(APP_DIR),
+                _ => home.join(fallback_rel).join(APP_DIR),
+            }
+        };
+        Self {
+            config_dir: resolve_one(xdg_config, ".config"),
+            data_dir: resolve_one(xdg_data, ".local/share"),
+            cache_dir: resolve_one(xdg_cache, ".cache"),
+        }
+    }
+
+    pub fn config_file(&self) -> PathBuf {
+        self.config_dir.join("config.json")
+    }
+
+    pub fn organs_dir(&self) -> PathBuf {
+        self.data_dir.join("organs")
+    }
+
+    pub fn ir_dir(&self) -> PathBuf {
+        self.data_dir.join("ir")
+    }
+
+    pub fn ensure_dirs(&self) -> Result<(), String> {
+        for dir in [
+            &self.config_dir,
+            &self.data_dir,
+            &self.organs_dir(),
+            &self.ir_dir(),
+            &self.cache_dir,
+        ] {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OrganLibraryEntry {
+    pub name: String,
+    pub builder: String,
+    pub path: PathBuf,
+    pub last_used_epoch: i64,
+    pub favorite: bool,
+}
+
+impl Default for OrganLibraryEntry {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            builder: String::new(),
+            path: PathBuf::new(),
+            last_used_epoch: 0,
+            favorite: false,
+        }
+    }
+}
+
+impl OrganLibraryEntry {
+    pub fn exists(&self) -> bool {
+        self.path.is_file()
+    }
+
+    pub fn display_name(&self) -> String {
+        if !self.name.trim().is_empty() {
+            return self.name.clone();
+        }
+        self.path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Untitled organ")
+            .to_owned()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub audio_device: Option<String>,
+    pub buffer_frames: u32,
+    pub master_gain_db: f32,
+    pub resampler_quality: String,
+    pub midi_ports: Vec<String>,
+    pub wind_enabled: bool,
+    /// `0` = Off, `1` = St. Jakobus Church, Ilmenau, `2` = Romantic Cathedral
+    pub room_preset: u8,
+    pub custom_ir_path: Option<PathBuf>,
+    pub temperament: String,
+    pub reference_a4_hz: f64,
+    pub auto_load_last_organ: bool,
+    pub organ_search_dirs: Vec<PathBuf>,
+    pub library: Vec<OrganLibraryEntry>,
+    pub last_organ: Option<PathBuf>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            audio_device: None,
+            buffer_frames: 128,
+            master_gain_db: -3.0,
+            resampler_quality: "reference32".into(),
+            midi_ports: Vec::new(),
+            wind_enabled: true,
+            room_preset: 0,
+            custom_ir_path: None,
+            temperament: "original".into(),
+            reference_a4_hz: 440.0,
+            auto_load_last_organ: false,
+            organ_search_dirs: Vec::new(),
+            library: Vec::new(),
+            last_organ: None,
+        }
+    }
+}
+
+impl AppConfig {
+    /// Load configuration from `$XDG_CONFIG_HOME/schwellwerk/config.json`, seed default XDG
+    /// organ directories, and scan for Hauptwerk XML sample sets.
+    pub fn load(paths: &XdgPaths) -> Self {
+        Self::load_with_options(paths, true)
+    }
+
+    pub fn load_with_options(paths: &XdgPaths, include_home_defaults: bool) -> Self {
+        let mut cfg = std::fs::read_to_string(paths.config_file())
+            .ok()
+            .and_then(|s| serde_json::from_str::<AppConfig>(&s).ok())
+            .unwrap_or_default();
+
+        if cfg.organ_search_dirs.is_empty() {
+            cfg.organ_search_dirs = if include_home_defaults {
+                default_search_dirs(paths)
+            } else {
+                vec![paths.organs_dir()]
+            };
+        } else if !cfg.organ_search_dirs.contains(&paths.organs_dir()) {
+            cfg.organ_search_dirs.insert(0, paths.organs_dir());
+        }
+
+        cfg.scan_organs();
+        cfg
+    }
+
+    /// Persist configuration atomically to `$XDG_CONFIG_HOME/schwellwerk/config.json`.
+    pub fn save(&self, paths: &XdgPaths) -> Result<(), String> {
+        paths.ensure_dirs()?;
+        let target = paths.config_file();
+        let tmp = target.with_extension("json.tmp");
+        let payload = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("failed to serialize config: {e}"))?;
+        std::fs::write(&tmp, payload)
+            .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &target)
+            .map_err(|e| format!("failed to save {}: {e}", target.display()))?;
+        Ok(())
+    }
+
+    pub fn temperament_enum(&self) -> Temperament {
+        Temperament::from_id(&self.temperament)
+    }
+
+    pub fn resampler_quality_enum(&self) -> ResamplerQuality {
+        match self.resampler_quality.as_str() {
+            "balanced16" => ResamplerQuality::Balanced16,
+            "fast_hermite" => ResamplerQuality::FastHermite,
+            _ => ResamplerQuality::Reference32,
+        }
+    }
+
+    pub fn set_resampler_quality(&mut self, quality: ResamplerQuality) {
+        self.resampler_quality = match quality {
+            ResamplerQuality::Reference32 => "reference32".into(),
+            ResamplerQuality::Balanced16 => "balanced16".into(),
+            ResamplerQuality::FastHermite => "fast_hermite".into(),
+        };
+    }
+
+    /// Scan all configured `organ_search_dirs` for unencrypted Hauptwerk XML definitions
+    /// and add any newly discovered organs to `library` without duplicating existing paths.
+    pub fn scan_organs(&mut self) -> usize {
+        let mut seen: HashSet<PathBuf> = self.library.iter().map(|e| e.path.clone()).collect();
+        let mut found = Vec::new();
+        for dir in &self.organ_search_dirs {
+            collect_hw_xmls(dir, 5, &mut found);
+        }
+        found.sort();
+
+        let mut added = 0usize;
+        for path in found {
+            if seen.insert(path.clone()) {
+                let name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Organ")
+                    .to_owned();
+                self.library.push(OrganLibraryEntry {
+                    name,
+                    builder: String::new(),
+                    path,
+                    last_used_epoch: 0,
+                    favorite: false,
+                });
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// Record that an organ was loaded, updating its metadata and last-used timestamp.
+    pub fn touch_organ(&mut self, path: &Path, name: &str, builder: &str) {
+        let now = now_epoch_secs();
+        self.last_organ = Some(path.to_path_buf());
+        if let Some(entry) = self.library.iter_mut().find(|e| e.path == path) {
+            if !name.trim().is_empty() {
+                entry.name = name.to_owned();
+            }
+            if !builder.trim().is_empty() {
+                entry.builder = builder.to_owned();
+            }
+            entry.last_used_epoch = now;
+        } else {
+            self.library.insert(
+                0,
+                OrganLibraryEntry {
+                    name: name.to_owned(),
+                    builder: builder.to_owned(),
+                    path: path.to_path_buf(),
+                    last_used_epoch: now,
+                    favorite: false,
+                },
+            );
+        }
+    }
+
+    pub fn add_search_dir(&mut self, dir: PathBuf) -> bool {
+        if self.organ_search_dirs.contains(&dir) {
+            return false;
+        }
+        self.organ_search_dirs.push(dir);
+        self.scan_organs();
+        true
+    }
+
+    pub fn remove_search_dir(&mut self, idx: usize) {
+        if idx < self.organ_search_dirs.len() {
+            self.organ_search_dirs.remove(idx);
+        }
+    }
+
+    pub fn remove_library_entry(&mut self, idx: usize) {
+        if idx < self.library.len() {
+            self.library.remove(idx);
+        }
+    }
+
+    pub fn move_library_entry(&mut self, from: usize, to: usize) {
+        if from < self.library.len() && to < self.library.len() && from != to {
+            let item = self.library.remove(from);
+            self.library.insert(to, item);
+        }
+    }
+}
+
+fn default_search_dirs(paths: &XdgPaths) -> Vec<PathBuf> {
+    let mut dirs = vec![paths.organs_dir()];
+    if let Ok(home) = std::env::var("HOME") {
+        let home = PathBuf::from(home);
+        for candidate in [
+            home.join("programs/GrandOrgue/Organs/Hauptwerk"),
+            home.join("Hauptwerk"),
+            home.join("OrganDefinitions"),
+        ] {
+            if candidate.is_dir() && !dirs.contains(&candidate) {
+                dirs.push(candidate);
+            }
+        }
+    }
+    dirs
+}
+
+fn collect_hw_xmls(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth == 0 || !dir.is_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            collect_hw_xmls(&p, depth - 1, out);
+        } else if let Some(ext) = p.extension().and_then(|x| x.to_str()) {
+            let lower = ext.to_ascii_lowercase();
+            if lower == "organ_hauptwerk_xml" || lower == "customorgan_hauptwerk_xml" {
+                out.push(p);
+            }
+        }
+    }
+}
+
+pub fn now_epoch_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xdg_paths_respect_env_and_fallbacks() {
+        let custom = XdgPaths::from_env(
+            Some(PathBuf::from("/home/organist")),
+            Some(PathBuf::from("/etc/xdg-custom")),
+            Some(PathBuf::from("/srv/data")),
+            Some(PathBuf::from("/tmp/cache")),
+        );
+        assert_eq!(custom.config_file(), PathBuf::from("/etc/xdg-custom/schwellwerk/config.json"));
+        assert_eq!(custom.organs_dir(), PathBuf::from("/srv/data/schwellwerk/organs"));
+        assert_eq!(custom.cache_dir, PathBuf::from("/tmp/cache/schwellwerk"));
+
+        // Relative or missing XDG vars must fall back to $HOME defaults per XDG spec.
+        let fallback = XdgPaths::from_env(
+            Some(PathBuf::from("/home/organist")),
+            Some(PathBuf::from("relative/path")),
+            None,
+            Some(PathBuf::new()),
+        );
+        assert_eq!(
+            fallback.config_file(),
+            PathBuf::from("/home/organist/.config/schwellwerk/config.json")
+        );
+        assert_eq!(
+            fallback.organs_dir(),
+            PathBuf::from("/home/organist/.local/share/schwellwerk/organs")
+        );
+        assert_eq!(
+            fallback.cache_dir,
+            PathBuf::from("/home/organist/.cache/schwellwerk")
+        );
+    }
+
+    #[test]
+    fn config_roundtrip_and_organ_discovery() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "schwellwerk_cfg_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let paths = XdgPaths::from_env(
+            Some(tmp_root.clone()),
+            Some(tmp_root.join("cfg")),
+            Some(tmp_root.join("data")),
+            Some(tmp_root.join("cache")),
+        );
+        paths.ensure_dirs().expect("ensure dirs");
+
+        let organ_file = paths
+            .organs_dir()
+            .join("Lemmer/Lemmer.Organ_Hauptwerk_xml");
+        std::fs::create_dir_all(organ_file.parent().unwrap()).unwrap();
+        std::fs::write(&organ_file, "<Hauptwerk/>").unwrap();
+
+        let mut cfg = AppConfig::load_with_options(&paths, false);
+        assert_eq!(cfg.library.len(), 1);
+        assert_eq!(cfg.library[0].path, organ_file);
+
+        cfg.temperament = "kirnberger3".into();
+        cfg.reference_a4_hz = 415.0;
+        cfg.room_preset = 1;
+        cfg.touch_organ(&organ_file, "Lemmer Organ", "Van Dam");
+        cfg.save(&paths).expect("save config");
+
+        let reloaded = AppConfig::load_with_options(&paths, false);
+        assert_eq!(reloaded.temperament_enum(), Temperament::KirnbergerIII);
+        assert_eq!(reloaded.reference_a4_hz, 415.0);
+        assert_eq!(reloaded.room_preset, 1);
+        assert_eq!(reloaded.library[0].name, "Lemmer Organ");
+        assert_eq!(reloaded.library[0].builder, "Van Dam");
+        assert_eq!(reloaded.last_organ.as_deref(), Some(organ_file.as_path()));
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+}

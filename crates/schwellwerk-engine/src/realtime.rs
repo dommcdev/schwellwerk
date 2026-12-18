@@ -14,8 +14,11 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use midir::{Ignore, MidiInput, MidiInputConnection};
 use schwellwerk_core::{
     ConsoleAction, ConsoleState, CouplerId, DeviceId, EnclosureId, ManualId, OrganDefinition,
-    PipeId, StopId,
+    PipeId, StopId, TremulantId,
 };
+use schwellwerk_dsp::resampler::ResamplerQuality;
+use schwellwerk_dsp::spatial::RoomPreset;
+use schwellwerk_dsp::temperament::Temperament;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -41,9 +44,13 @@ pub enum AudioCommand {
     PipeOn { pipe: PipeId, velocity: u8 },
     PipeOff { pipe: PipeId },
     EnclosureChanged { enclosure: EnclosureId, value: f32 },
+    TremulantChanged { tremulant: TremulantId, engaged: bool },
     SetMasterGainDb(f32),
     SetWindEnabled(bool),
-    SetRoomEnabled(bool),
+    SetRoomPreset(u8), // 0 = Off, 1 = St. Jakobus, 2 = Romantic Cathedral
+    SetTemperament(Temperament),
+    SetReferenceA4Hz(f64),
+    SetResamplerQuality(ResamplerQuality),
     SetPerspectiveGain { layer: u8, gain: f32 },
     AllNotesOff,
 }
@@ -189,7 +196,9 @@ impl ConsoleRouter {
                 ConsoleAction::EnclosureChanged { enclosure, value } => {
                     AudioCommand::EnclosureChanged { enclosure, value }
                 }
-                ConsoleAction::TremulantChanged { .. } => continue,
+                ConsoleAction::TremulantChanged { tremulant, engaged } => {
+                    AudioCommand::TremulantChanged { tremulant, engaged }
+                }
             };
             let _ = self.cmd_tx.push(cmd);
         }
@@ -287,9 +296,42 @@ impl OrganController {
         }
     }
 
-    pub fn set_room_enabled(&self, enabled: bool) {
+    pub fn set_tremulant(&self, tremulant: TremulantId, engaged: bool) {
         if let Ok(mut g) = self.router.lock() {
-            let _ = g.cmd_tx.push(AudioCommand::SetRoomEnabled(enabled));
+            let r = &mut *g;
+            let actions = r.console.set_tremulant(tremulant, engaged);
+            r.push_actions(&actions);
+        }
+    }
+
+    pub fn is_tremulant_engaged(&self, tremulant: TremulantId) -> bool {
+        self.router
+            .lock()
+            .map(|r| r.console.is_tremulant_engaged(tremulant))
+            .unwrap_or(false)
+    }
+
+    pub fn set_room_preset(&self, preset_idx: u8) {
+        if let Ok(mut g) = self.router.lock() {
+            let _ = g.cmd_tx.push(AudioCommand::SetRoomPreset(preset_idx));
+        }
+    }
+
+    pub fn set_temperament(&self, temperament: Temperament) {
+        if let Ok(mut g) = self.router.lock() {
+            let _ = g.cmd_tx.push(AudioCommand::SetTemperament(temperament));
+        }
+    }
+
+    pub fn set_reference_a4_hz(&self, hz: f64) {
+        if let Ok(mut g) = self.router.lock() {
+            let _ = g.cmd_tx.push(AudioCommand::SetReferenceA4Hz(hz));
+        }
+    }
+
+    pub fn set_resampler_quality(&self, quality: ResamplerQuality) {
+        if let Ok(mut g) = self.router.lock() {
+            let _ = g.cmd_tx.push(AudioCommand::SetResamplerQuality(quality));
         }
     }
 
@@ -513,14 +555,39 @@ impl LiveAudioSession {
                                     value,
                                 });
                             }
+                            AudioCommand::TremulantChanged { tremulant, engaged } => {
+                                engine.apply_action(&ConsoleAction::TremulantChanged {
+                                    tremulant,
+                                    engaged,
+                                });
+                            }
                             AudioCommand::SetMasterGainDb(db) => {
                                 engine.config.master_gain_db = db.clamp(-48.0, 12.0);
                             }
                             AudioCommand::SetWindEnabled(on) => {
                                 engine.config.enable_wind_model = on;
                             }
-                            AudioCommand::SetRoomEnabled(on) => {
-                                engine.config.enable_room_engine = on;
+                            AudioCommand::SetRoomPreset(idx) => {
+                                match idx {
+                                    0 => engine.config.enable_room_engine = false,
+                                    1 => {
+                                        engine.set_room_preset(RoomPreset::st_jakobus_ilmenau());
+                                        engine.config.enable_room_engine = true;
+                                    }
+                                    _ => {
+                                        engine.set_room_preset(RoomPreset::romantic_cathedral());
+                                        engine.config.enable_room_engine = true;
+                                    }
+                                }
+                            }
+                            AudioCommand::SetTemperament(t) => {
+                                engine.config.temperament = t;
+                            }
+                            AudioCommand::SetReferenceA4Hz(hz) => {
+                                engine.config.reference_a4_hz = hz.clamp(380.0, 480.0);
+                            }
+                            AudioCommand::SetResamplerQuality(q) => {
+                                engine.config.resampler_quality = q;
                             }
                             AudioCommand::SetPerspectiveGain { layer, gain } => {
                                 engine.set_perspective_gain(layer, gain);

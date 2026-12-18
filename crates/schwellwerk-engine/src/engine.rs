@@ -13,13 +13,15 @@ use crate::streaming::StreamPool;
 use crate::voice::{TAIL_HISTORY_FRAMES, Voice, VoiceKind};
 use schwellwerk_core::{
     AcousticsKind, ConsoleAction, ConsoleState, CouplerId, DeviceId, EnclosureId, ManualId,
-    OrganDefinition, PipeId, StopId, WindchestId,
+    OrganDefinition, PipeId, StopId, TremulantId, TremulantKind, WindchestId,
 };
 use schwellwerk_dsp::cents_to_ratio;
 use schwellwerk_dsp::enclosure::SwellBoxProcessor;
 use schwellwerk_dsp::release_align::{ReleaseAlignConfig, align_release_multichannel};
 use schwellwerk_dsp::resampler::{ResamplerQuality, SincResamplerBank};
-use schwellwerk_dsp::spatial::{RoomPreset, SpatialRoomEngine};
+use schwellwerk_dsp::spatial::{PartitionedConvolver, RoomPreset, SpatialRoomEngine};
+use schwellwerk_dsp::temperament::Temperament;
+use schwellwerk_dsp::tremulant::{TremulantParams, TremulantState};
 use schwellwerk_dsp::wind::{WindBranchParams, WindDeltaTracker};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -42,9 +44,13 @@ pub struct EngineConfig {
     pub enable_wind_model: bool,
     pub allow_wet_wind_pitch_mod: bool,
     /// Enable persistent spatial room engine (early reflections + FDN late field).
-    /// Defaults to `false` for `AcousticsKind::Wet` sets (no double ambience) and
-    /// `true` for `Dry` / `SemiDry` sets; can be toggled live.
     pub enable_room_engine: bool,
+    /// Active historical or modern temperament.
+    pub temperament: Temperament,
+    /// Target tuning pitch A4 in Hz (e.g., 440.0, 415.0 Baroque, 436.0 Lemmer).
+    pub reference_a4_hz: f64,
+    /// Recorded base pitch A4 of the loaded organ in Hz.
+    pub organ_base_a4_hz: f64,
     /// Master output trim in dB (0.0 = unity).
     pub master_gain_db: f32,
 }
@@ -61,6 +67,9 @@ impl Default for EngineConfig {
             enable_wind_model: true,
             allow_wet_wind_pitch_mod: false,
             enable_room_engine: false,
+            temperament: Temperament::Original,
+            reference_a4_hz: 440.0,
+            organ_base_a4_hz: 440.0,
             master_gain_db: 0.0,
         }
     }
@@ -106,7 +115,9 @@ pub struct OrganEngine {
     voices: Vec<Voice>,
     wind_branches: BTreeMap<WindchestId, WindDeltaTracker>,
     enclosures: BTreeMap<EnclosureId, SwellBoxProcessor>,
+    tremulants: BTreeMap<TremulantId, TremulantState>,
     room: SpatialRoomEngine,
+    custom_convolver: Option<PartitionedConvolver>,
     /// Per-perspective mixer gains (`0.0..=2.0`, indexed by `layer_index 0..8`).
     pub perspective_gains: [f32; 8],
     /// Reusable per-windchest scratch buffers (zero allocation in `render_block`).
@@ -174,6 +185,28 @@ impl OrganEngine {
             );
         }
 
+        let mut tremulants = BTreeMap::new();
+        for (idx, tr) in organ.tremulants.iter().enumerate() {
+            let params = match tr.kind {
+                TremulantKind::Synth {
+                    period_ms,
+                    start_rate,
+                    stop_rate,
+                    amp_mod_depth_pct,
+                } => TremulantParams {
+                    freq_hz: (1000.0 / period_ms.max(40.0)) as f64,
+                    start_time_s: (15.0 / start_rate.max(5.0)) as f64,
+                    stop_time_s: (15.0 / stop_rate.max(5.0)) as f64,
+                    amp_depth: (amp_mod_depth_pct * 0.01).clamp(0.01, 0.25),
+                    ..TremulantParams::default()
+                },
+                TremulantKind::Wave => TremulantParams::default(),
+            };
+            let mut st = TremulantState::new(params, (idx as u64) + 1);
+            st.set_engaged(tr.default_engaged);
+            tremulants.insert(tr.id, st);
+        }
+
         let room = SpatialRoomEngine::new(config.sample_rate as f32, RoomPreset::st_jakobus_ilmenau());
 
         Self {
@@ -191,7 +224,9 @@ impl OrganEngine {
             voices,
             wind_branches,
             enclosures,
+            tremulants,
             room,
+            custom_convolver: None,
             perspective_gains: [1.0; 8],
             scratch_l: vec![0.0; 2048],
             scratch_r: vec![0.0; 2048],
@@ -225,6 +260,21 @@ impl OrganEngine {
         if (layer as usize) < self.perspective_gains.len() {
             self.perspective_gains[layer as usize] = gain.clamp(0.0, 2.0);
         }
+    }
+
+    pub fn set_tremulant(&mut self, tremulant: TremulantId, engaged: bool) {
+        let actions = self.console.set_tremulant(tremulant, engaged);
+        self.apply_actions(&actions);
+    }
+
+    pub fn set_room_preset(&mut self, preset: RoomPreset) {
+        self.room = SpatialRoomEngine::new(self.config.sample_rate as f32, preset);
+        self.custom_convolver = None;
+    }
+
+    /// Load a custom stereo WAV room impulse response into the partitioned FFT convolver.
+    pub fn set_custom_ir(&mut self, ir_left: &[f32], ir_right: &[f32]) {
+        self.custom_convolver = Some(PartitionedConvolver::from_stereo_ir(ir_left, ir_right, 256));
     }
 
     pub fn key_down(&mut self, device: DeviceId, manual: ManualId, midi_note: u8, velocity: u8) {
@@ -276,7 +326,11 @@ impl OrganEngine {
                     proc.set_target(value);
                 }
             }
-            ConsoleAction::TremulantChanged { .. } => {}
+            ConsoleAction::TremulantChanged { tremulant, engaged } => {
+                if let Some(tr) = self.tremulants.get_mut(&tremulant) {
+                    tr.set_engaged(engaged);
+                }
+            }
         }
     }
 
@@ -339,7 +393,18 @@ impl OrganEngine {
                     continue;
                 };
                 let sr_ratio = attack.sample_rate as f64 / self.config.sample_rate as f64;
-                let pitch_ratio = cents_to_ratio(voicing.total_pitch_cents() + layer.pitch_cents);
+                let pipe_midi = self
+                    .organ
+                    .pipe(pipe_id)
+                    .map(|p| p.midi_note)
+                    .unwrap_or(60);
+                let temp_cents = self.config.temperament.retune_cents(
+                    pipe_midi,
+                    self.config.reference_a4_hz,
+                    self.config.organ_base_a4_hz,
+                );
+                let pitch_ratio =
+                    cents_to_ratio(voicing.total_pitch_cents() + layer.pitch_cents + temp_cents);
                 let base_ratio = sr_ratio * pitch_ratio;
                 let gain = voicing.linear_gain() * layer.linear_gain;
                 let needs_stream = attack.needs_streaming(attack.total_frames);
@@ -528,6 +593,18 @@ impl OrganEngine {
             && (self.organ.metadata.acoustics != AcousticsKind::Wet
                 || self.config.allow_wet_wind_pitch_mod);
 
+        // Advance shared mechanical tremulant clocks once per block (synchronized per mechanism).
+        let block_dt = n as f64 * dt;
+        let mut active_trem_amp = 1.0_f32;
+        let mut active_trem_cents = 0.0_f64;
+        for tr in self.tremulants.values_mut() {
+            if tr.is_active() {
+                let (a, c) = tr.step_block(block_dt);
+                active_trem_amp *= a;
+                active_trem_cents += c;
+            }
+        }
+
         let mut sustain_count = 0usize;
         let mut release_count = 0usize;
         let mut primary_p_pa = 850.0_f32;
@@ -587,6 +664,11 @@ impl OrganEngine {
                 {
                     amp_mod = (1.0 + 0.5 * rel_dp as f32).clamp(0.7, 1.3);
                 }
+            }
+            // Apply active mechanical tremulant modulation (pitch gated on wet sets).
+            amp_mod *= active_trem_amp;
+            if allow_pitch_mod && active_trem_cents.abs() > 1e-4 {
+                pitch_mod *= cents_to_ratio(active_trem_cents);
             }
 
             self.scratch_l[..n].fill(0.0);
@@ -668,14 +750,24 @@ impl OrganEngine {
         }
 
         if use_room {
-            self.room.process_direct_diffuse(
-                &self.room_dir_l[..n],
-                &self.room_dir_r[..n],
-                &self.room_dif_l[..n],
-                &self.room_dif_r[..n],
-                &mut left[..n],
-                &mut right[..n],
-            );
+            if let Some(conv) = self.custom_convolver.as_mut() {
+                left[..n].copy_from_slice(&self.room_dif_l[..n]);
+                right[..n].copy_from_slice(&self.room_dif_r[..n]);
+                conv.process_stereo(&mut left[..n], &mut right[..n]);
+                for i in 0..n {
+                    left[i] = 0.55 * self.room_dir_l[i] + 0.55 * left[i];
+                    right[i] = 0.55 * self.room_dir_r[i] + 0.55 * right[i];
+                }
+            } else {
+                self.room.process_direct_diffuse(
+                    &self.room_dir_l[..n],
+                    &self.room_dir_r[..n],
+                    &self.room_dif_l[..n],
+                    &self.room_dif_r[..n],
+                    &mut left[..n],
+                    &mut right[..n],
+                );
+            }
         }
 
         let master = 10.0_f32.powf(self.config.master_gain_db / 20.0);
