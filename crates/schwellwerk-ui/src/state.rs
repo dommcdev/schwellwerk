@@ -1,8 +1,9 @@
 //! Application state for the Schwellwerk Rune standalone app.
 //!
 //! Coordinates XDG config & per-organ registration persistence, the dockable
-//! panels-as-tabs workspace, background hybrid organ loading, MIDI Learn +
-//! live activity monitoring, and lock-free real-time audio/MIDI communication.
+//! panels-as-tabs workspace, background hybrid organ loading, guided MIDI
+//! assignment (single-key, two-key split range, and expression pedal calibration),
+//! and lock-free real-time audio/MIDI communication.
 
 use crate::config::{AppConfig, OrganUserMemory, USER_GENERAL_SLOTS, XdgPaths};
 use crate::workspace::{Tab, Workspace};
@@ -33,6 +34,74 @@ pub enum MidiLearnTarget {
     Enclosure(EnclosureId),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MidiLearnMode {
+    Idle,
+    /// Listen for any single key press -> binds keyboard + channel across full range.
+    AnyKey { start_seq: u64 },
+    /// Step 1 of 2: listen for the lowest key of a split/compact keyboard range.
+    RangeLow { start_seq: u64 },
+    /// Step 2 of 2: lowest key captured, waiting for the highest key on the same keyboard.
+    RangeHigh {
+        device_name: String,
+        channel: u8,
+        first_note: u8,
+        start_seq: u64,
+    },
+    /// Listen for expression pedal movement across its travel to detect CC + min/max range.
+    PedalSweep {
+        start_seq: u64,
+        /// `(device_name, channel, cc, min_seen, max_seen, last_seen)`
+        detected: Option<(String, u8, u8, u8, u8, u8)>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MidiAssignSheet {
+    pub target: MidiLearnTarget,
+    pub display_name: String,
+    pub mode: MidiLearnMode,
+    pub manual_open: bool,
+    pub last_played_note: Option<u8>,
+    pub feedback: Option<String>,
+}
+
+/// Format a MIDI note number (`0..=127`) as human-readable pitch (`C4`, `F#2`, etc.).
+pub fn format_midi_note(note: u8) -> String {
+    const NAMES: [&str; 12] = [
+        "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B",
+    ];
+    let name = NAMES[(note % 12) as usize];
+    let octave = (note as i32 / 12) - 1;
+    format!("{name}{octave}")
+}
+
+/// Friendly human summary of a manual's current keyboard assignment.
+pub fn format_manual_binding(b: &MidiManualBinding) -> String {
+    let dev = b.device_name.as_deref().unwrap_or("Any keyboard");
+    let range = if b.is_full_range() {
+        "Full keyboard".to_owned()
+    } else {
+        format!(
+            "{} – {}",
+            format_midi_note(b.low_note.min(b.high_note)),
+            format_midi_note(b.low_note.max(b.high_note))
+        )
+    };
+    if b.transpose != 0 {
+        format!("{dev} · {range} ({:+} st)", b.transpose)
+    } else {
+        format!("{dev} · {range}")
+    }
+}
+
+/// Friendly human summary of an enclosure's current expression pedal assignment.
+pub fn format_enclosure_binding(b: &MidiEnclosureBinding) -> String {
+    let dev = b.device_name.as_deref().unwrap_or("Any controller");
+    let dir = if b.reversed { " · Reversed" } else { "" };
+    format!("{dev} · Pedal CC {}{dir}", b.cc)
+}
+
 pub struct LoadedOrganResult {
     pub path: PathBuf,
     pub organ: OrganDefinition,
@@ -58,6 +127,9 @@ pub struct AppState {
     pub settings_filter: TextEdit,
     pub settings_advanced_open: HashSet<String>,
     pub pickers: HashMap<String, SelectState>,
+    pub midi_sheet: Option<MidiAssignSheet>,
+    pub show_screen_keyboard: bool,
+    pub audio_needs_apply: bool,
 
     // Loaded organ + live real-time audio/MIDI session
     pub organ_path: Option<PathBuf>,
@@ -76,11 +148,10 @@ pub struct AppState {
     pub status_message: Option<String>,
     pub error_message: Option<String>,
 
-    // Detected audio/MIDI endpoints & live MIDI Learn / activity monitor
+    // Detected audio/MIDI endpoints & live MIDI activity monitor
     pub audio_devices: Vec<String>,
     pub midi_ports: Vec<String>,
     pub connected_midi: Vec<String>,
-    pub midi_learn: Option<(MidiLearnTarget, u64)>,
     pub midi_counts: HashMap<String, u64>,
     pub midi_last_seen: HashMap<String, f64>,
     pub now_secs: f64,
@@ -129,6 +200,9 @@ impl AppState {
             settings_filter: TextEdit::new(""),
             settings_advanced_open: HashSet::new(),
             pickers: HashMap::new(),
+            midi_sheet: None,
+            show_screen_keyboard: false,
+            audio_needs_apply: false,
             organ_path: None,
             organ: None,
             import_report: None,
@@ -145,7 +219,6 @@ impl AppState {
             audio_devices: Vec::new(),
             midi_ports: Vec::new(),
             connected_midi: Vec::new(),
-            midi_learn: None,
             midi_counts: HashMap::new(),
             midi_last_seen: HashMap::new(),
             now_secs: 0.0,
@@ -212,10 +285,7 @@ impl AppState {
         self.status_message = Some(if added == 0 {
             format!("Library up to date ({} organs).", self.config.library.len())
         } else {
-            format!(
-                "Found {added} new organ(s) ({} total).",
-                self.config.library.len()
-            )
+            format!("Found {added} new organ(s).")
         });
     }
 
@@ -223,9 +293,8 @@ impl AppState {
         if self.config.add_search_dir(dir.clone()) {
             self.save_config();
             self.status_message = Some(format!(
-                "Added organ folder {} ({} organs in library).",
-                crate::style::shorten_home(&dir),
-                self.config.library.len()
+                "Added folder {}.",
+                crate::style::shorten_home(&dir)
             ));
         }
     }
@@ -235,24 +304,24 @@ impl AppState {
         self.save_config();
     }
 
-    /// Begin asynchronous hybrid loading of a Hauptwerk XML organ on a worker thread.
     pub fn start_load_organ(&mut self, path: PathBuf) {
         if self.loading_label.is_some() {
             return;
         }
         self.session = None;
         self.held_ui_notes.clear();
-        self.midi_learn = None;
+        self.midi_sheet = None;
         self.combination_set_mode = false;
         self.active_general_slot = None;
+        self.audio_needs_apply = false;
         self.error_message = None;
         self.status_message = None;
         let name = path
-            .file_name()
+            .file_stem()
             .and_then(|n| n.to_str())
             .unwrap_or("organ")
             .to_owned();
-        self.loading_label = Some(format!("Loading {name} (hybrid disk streaming)..."));
+        self.loading_label = Some(format!("Loading {name}…"));
 
         let cfg = self.config.clone();
         let waker = self.waker.clone();
@@ -285,9 +354,10 @@ impl AppState {
         self.import_report = None;
         self.user_memory = OrganUserMemory::default();
         self.held_ui_notes.clear();
-        self.midi_learn = None;
+        self.midi_sheet = None;
         self.combination_set_mode = false;
         self.active_general_slot = None;
+        self.audio_needs_apply = false;
         self.active_custom_ir_label = None;
         self.meter_l = 0.0;
         self.meter_r = 0.0;
@@ -299,7 +369,7 @@ impl AppState {
         self.status_message = Some("Organ closed.".into());
     }
 
-    /// Poll background load completions, 30 Hz telemetry, level meters, and MIDI Learn.
+    /// Poll background load completions, 30 Hz telemetry, level meters, and guided MIDI Learn.
     pub fn poll(&mut self, now: f64) -> bool {
         self.now_secs = now;
         let mut changed = false;
@@ -322,7 +392,6 @@ impl AppState {
                         Some(self.config.buffer_frames),
                     ) {
                         Ok(mut session) => {
-                            // Apply persisted MIDI manual & enclosure bindings + transpose.
                             session
                                 .controller
                                 .set_manual_bindings(self.config.midi_manual_bindings.clone());
@@ -333,6 +402,7 @@ impl AppState {
                                 .controller
                                 .set_transpose_semitones(self.transpose_semitones);
 
+                            // Auto-connect saved keyboards, or all detected keyboards on first run.
                             if !self.config.midi_ports.is_empty() {
                                 for port in &self.config.midi_ports {
                                     let _ = session.connect_midi_port(Some(port));
@@ -341,6 +411,8 @@ impl AppState {
                                 let _ = session.connect_midi_port(None);
                             }
                             self.connected_midi = session.connected_midi_ports();
+                            self.show_screen_keyboard = self.connected_midi.is_empty();
+
                             self.active_manual = loaded
                                 .organ
                                 .manuals
@@ -369,13 +441,8 @@ impl AppState {
                             self.full_equiv_mb = loaded.full_equiv_mb;
                             self.active_custom_ir_label = loaded.custom_ir_loaded;
                             self.status_message = Some(format!(
-                                "Loaded {} (base {:.0} Hz) in {:.2} s · {:.0} MB RAM vs {:.0} MB full PCM on {}",
-                                loaded.organ.metadata.name,
-                                loaded.organ.metadata.base_pitch_hz,
-                                loaded.load_secs,
-                                loaded.resident_mb,
-                                loaded.full_equiv_mb,
-                                session.device_name
+                                "{} ready.",
+                                loaded.organ.metadata.name
                             ));
                             self.import_report = Some(loaded.report);
                             self.organ = Some(loaded.organ);
@@ -383,7 +450,7 @@ impl AppState {
                             self.ws.open(Tab::Console);
                         }
                         Err(e) => {
-                            self.error_message = Some(format!("Audio stream failed: {e}"));
+                            self.error_message = Some(format!("Could not start audio: {e}"));
                         }
                     }
                 }
@@ -401,7 +468,6 @@ impl AppState {
             self.telemetry = t;
             self.last_telemetry_poll = now;
 
-            // Smooth level meters (fast attack, musical exponential falloff) + peak/clip hold
             let to_meter = |lin: f32| -> f32 {
                 if lin <= 1e-4 {
                     0.0
@@ -416,18 +482,17 @@ impl AppState {
             self.meter_r = mr.max(self.meter_r * 0.82);
             self.peak_hold_l = ml.max((self.peak_hold_l - 0.008).max(0.0));
             self.peak_hold_r = mr.max((self.peak_hold_r - 0.008).max(0.0));
-            if t.peak_l >= 0.99 {
-                self.clip_hold_l = 1.0;
+            self.clip_hold_l = if t.peak_l >= 0.99 {
+                1.0
             } else {
-                self.clip_hold_l = (self.clip_hold_l - 0.03).max(0.0);
-            }
-            if t.peak_r >= 0.99 {
-                self.clip_hold_r = 1.0;
+                (self.clip_hold_l - 0.03).max(0.0)
+            };
+            self.clip_hold_r = if t.peak_r >= 0.99 {
+                1.0
             } else {
-                self.clip_hold_r = (self.clip_hold_r - 0.03).max(0.0);
-            }
+                (self.clip_hold_r - 0.03).max(0.0)
+            };
 
-            // Poll MIDI activity counters
             let counts = sess.controller.midi_activity_counts();
             for (port, count) in counts {
                 let prev = self.midi_counts.insert(port.clone(), count);
@@ -436,61 +501,146 @@ impl AppState {
                 }
             }
 
-            // Poll MIDI Learn completion
-            if let Some((target, start_seq)) = self.midi_learn
-                && let Some(ev) = sess.controller.last_midi_event()
-                && ev.seq > start_seq
-            {
-                match (target, ev.kind) {
-                    (MidiLearnTarget::Manual(mid), MidiEventKind::NoteOn { .. }) => {
-                        self.config
-                            .midi_manual_bindings
-                            .retain(|b| b.manual_id != mid);
-                        self.config.midi_manual_bindings.push(MidiManualBinding {
-                            manual_id: mid,
-                            device_name: Some(ev.device_name.clone()),
-                            channel: Some(ev.channel),
-                        });
-                        sess.controller
-                            .set_manual_bindings(self.config.midi_manual_bindings.clone());
-                        self.midi_learn = None;
-                        self.save_config();
-                        self.status_message = Some(format!(
-                            "Bound manual #{mid} to {} (ch {}).",
-                            ev.device_name,
-                            ev.channel + 1
-                        ));
-                    }
-                    (MidiLearnTarget::Enclosure(eid), MidiEventKind::ControlChange { cc, .. }) => {
-                        self.config
-                            .midi_enclosure_bindings
-                            .retain(|b| b.enclosure_id != eid);
-                        self.config
-                            .midi_enclosure_bindings
-                            .push(MidiEnclosureBinding {
-                                enclosure_id: eid,
-                                device_name: Some(ev.device_name.clone()),
-                                channel: Some(ev.channel),
-                                cc,
-                            });
-                        sess.controller
-                            .set_enclosure_bindings(self.config.midi_enclosure_bindings.clone());
-                        self.midi_learn = None;
-                        self.save_config();
-                        self.status_message = Some(format!(
-                            "Bound enclosure #{eid} to {} (ch {}, CC {cc}).",
-                            ev.device_name,
-                            ev.channel + 1
-                        ));
-                    }
-                    _ => {}
-                }
+            if let Some(ev) = sess.controller.last_midi_event() {
+                self.poll_midi_sheet_event(&ev);
             }
 
             changed = true;
         }
 
         changed
+    }
+
+    fn poll_midi_sheet_event(&mut self, ev: &schwellwerk_engine::MidiEventRecord) {
+        let Some(sheet) = self.midi_sheet.as_mut() else {
+            return;
+        };
+
+        if let MidiEventKind::NoteOn { note, .. } = ev.kind {
+            sheet.last_played_note = Some(note);
+        }
+
+        match sheet.mode.clone() {
+            MidiLearnMode::Idle => {}
+            MidiLearnMode::AnyKey { start_seq } => {
+                if ev.seq > start_seq
+                    && let MidiLearnTarget::Manual(mid) = sheet.target
+                    && let MidiEventKind::NoteOn { .. } = ev.kind
+                {
+                    let dev = ev.device_name.clone();
+                    let ch = ev.channel;
+                    let name = sheet.display_name.clone();
+                    sheet.mode = MidiLearnMode::Idle;
+                    sheet.feedback = Some(format!("Assigned {dev} to {name}."));
+                    self.upsert_manual_binding(MidiManualBinding {
+                        manual_id: mid,
+                        device_name: Some(dev),
+                        channel: Some(ch),
+                        low_note: 0,
+                        high_note: 127,
+                        transpose: 0,
+                    });
+                }
+            }
+            MidiLearnMode::RangeLow { start_seq } => {
+                if ev.seq > start_seq
+                    && let MidiEventKind::NoteOn { note, .. } = ev.kind
+                {
+                    sheet.mode = MidiLearnMode::RangeHigh {
+                        device_name: ev.device_name.clone(),
+                        channel: ev.channel,
+                        first_note: note,
+                        start_seq: ev.seq,
+                    };
+                    sheet.feedback = Some(format!(
+                        "Lowest key set to {} — now press the highest key.",
+                        format_midi_note(note)
+                    ));
+                }
+            }
+            MidiLearnMode::RangeHigh {
+                device_name,
+                channel,
+                first_note,
+                start_seq,
+            } => {
+                if ev.seq > start_seq
+                    && let MidiLearnTarget::Manual(mid) = sheet.target
+                    && let MidiEventKind::NoteOn { note, .. } = ev.kind
+                    && ev.device_name == device_name
+                    && ev.channel == channel
+                    && note != first_note
+                {
+                    let lo = first_note.min(note);
+                    let hi = first_note.max(note);
+                    let name = sheet.display_name.clone();
+                    sheet.mode = MidiLearnMode::Idle;
+                    sheet.feedback = Some(format!(
+                        "Assigned {device_name} ({} – {}) to {name}.",
+                        format_midi_note(lo),
+                        format_midi_note(hi)
+                    ));
+                    self.upsert_manual_binding(MidiManualBinding {
+                        manual_id: mid,
+                        device_name: Some(device_name),
+                        channel: Some(channel),
+                        low_note: lo,
+                        high_note: hi,
+                        transpose: 0,
+                    });
+                }
+            }
+            MidiLearnMode::PedalSweep {
+                start_seq,
+                detected,
+            } => {
+                if ev.seq > start_seq
+                    && let MidiLearnTarget::Enclosure(eid) = sheet.target
+                    && let MidiEventKind::ControlChange { cc, value } = ev.kind
+                {
+                    let next = match detected {
+                        Some((dev, ch, prev_cc, min_v, max_v, _))
+                            if dev == ev.device_name && ch == ev.channel && prev_cc == cc =>
+                        {
+                            (dev, ch, cc, min_v.min(value), max_v.max(value), value)
+                        }
+                        _ => (
+                            ev.device_name.clone(),
+                            ev.channel,
+                            cc,
+                            value,
+                            value,
+                            value,
+                        ),
+                    };
+                    let (dev, ch, cc, min_v, max_v, last_v) = next.clone();
+                    sheet.mode = MidiLearnMode::PedalSweep {
+                        start_seq: ev.seq,
+                        detected: Some(next),
+                    };
+                    if max_v.saturating_sub(min_v) >= 12 {
+                        let existing_rev = self
+                            .config
+                            .midi_enclosure_bindings
+                            .iter()
+                            .find(|b| b.enclosure_id == eid)
+                            .is_some_and(|b| b.reversed);
+                        sheet.feedback = Some(format!(
+                            "Detected pedal on {dev} (range {min_v}–{max_v}, now {last_v}). Press Done when finished."
+                        ));
+                        self.upsert_enclosure_binding(MidiEnclosureBinding {
+                            enclosure_id: eid,
+                            device_name: Some(dev),
+                            channel: Some(ch),
+                            cc,
+                            min_cc: min_v,
+                            max_cc: max_v,
+                            reversed: existing_rev,
+                        });
+                    }
+                }
+            }
+        }
     }
 
     // --- Console controls ---
@@ -570,9 +720,6 @@ impl AppState {
         }
     }
 
-    /// Press one of the 10 user-persisted General pistons (`0..10`).
-    /// When `combination_set_mode` is engaged, captures the current registration
-    /// and saves it to `$XDG_DATA_HOME/schwellwerk/registrations/`.
     pub fn press_general(&mut self, slot: usize) {
         if slot >= USER_GENERAL_SLOTS {
             return;
@@ -581,7 +728,7 @@ impl AppState {
             return;
         };
         if self.combination_set_mode {
-            let name = format!("G{}", slot + 1);
+            let name = format!("Preset {}", slot + 1);
             if let Some(combo) = sess
                 .controller
                 .capture_combination((slot + 1) as u32, name.clone())
@@ -596,7 +743,7 @@ impl AppState {
                     if let Err(e) = self.user_memory.save_for_organ(&self.xdg, path) {
                         self.error_message = Some(e);
                     } else {
-                        self.status_message = Some(format!("Saved registration to {name}."));
+                        self.status_message = Some(format!("Saved current stops to {name}."));
                     }
                 }
             }
@@ -604,8 +751,11 @@ impl AppState {
             sess.controller.apply_combination(combo);
             self.active_general_slot = Some(slot);
         } else {
-            self.status_message =
-                Some(format!("General {} is empty — press Set then G{} to store.", slot + 1, slot + 1));
+            self.status_message = Some(format!(
+                "Preset {} is empty — click Set, then click {} to save your current stops.",
+                slot + 1,
+                slot + 1
+            ));
         }
     }
 
@@ -671,23 +821,95 @@ impl AppState {
         }
     }
 
-    // --- MIDI Learn ---
+    // --- Guided MIDI Assignment Sheet ---
 
-    pub fn start_midi_learn(&mut self, target: MidiLearnTarget) {
-        let seq = self
-            .session
+    fn current_midi_seq(&self) -> u64 {
+        self.session
             .as_ref()
             .and_then(|s| s.controller.last_midi_event())
-            .map_or(0, |e| e.seq);
-        self.midi_learn = Some((target, seq));
-        self.status_message = Some(match target {
-            MidiLearnTarget::Manual(m) => format!("Listening for a MIDI note for manual #{m}…"),
-            MidiLearnTarget::Enclosure(e) => format!("Listening for a MIDI CC for enclosure #{e}…"),
+            .map_or(0, |e| e.seq)
+    }
+
+    pub fn open_midi_sheet(&mut self, target: MidiLearnTarget, display_name: String) {
+        self.midi_sheet = Some(MidiAssignSheet {
+            target,
+            display_name,
+            mode: MidiLearnMode::Idle,
+            manual_open: false,
+            last_played_note: None,
+            feedback: None,
         });
     }
 
-    pub fn cancel_midi_learn(&mut self) {
-        self.midi_learn = None;
+    pub fn close_midi_sheet(&mut self) {
+        self.midi_sheet = None;
+    }
+
+    pub fn start_sheet_any_key(&mut self) {
+        let seq = self.current_midi_seq();
+        if let Some(sheet) = self.midi_sheet.as_mut() {
+            sheet.mode = MidiLearnMode::AnyKey { start_seq: seq };
+            sheet.feedback = Some(format!(
+                "Press any key on the keyboard you want to use for {}.",
+                sheet.display_name
+            ));
+        }
+    }
+
+    pub fn start_sheet_key_range(&mut self) {
+        let seq = self.current_midi_seq();
+        if let Some(sheet) = self.midi_sheet.as_mut() {
+            sheet.mode = MidiLearnMode::RangeLow { start_seq: seq };
+            sheet.feedback = Some(format!(
+                "Step 1 of 2 — Press the lowest key you want for {}.",
+                sheet.display_name
+            ));
+        }
+    }
+
+    pub fn start_sheet_pedal_sweep(&mut self) {
+        let seq = self.current_midi_seq();
+        if let Some(sheet) = self.midi_sheet.as_mut() {
+            sheet.mode = MidiLearnMode::PedalSweep {
+                start_seq: seq,
+                detected: None,
+            };
+            sheet.feedback = Some(format!(
+                "Move your expression pedal smoothly from closed to open for {}.",
+                sheet.display_name
+            ));
+        }
+    }
+
+    pub fn cancel_sheet_listening(&mut self) {
+        if let Some(sheet) = self.midi_sheet.as_mut() {
+            sheet.mode = MidiLearnMode::Idle;
+            sheet.feedback = None;
+        }
+    }
+
+    pub fn upsert_manual_binding(&mut self, binding: MidiManualBinding) {
+        self.config
+            .midi_manual_bindings
+            .retain(|b| b.manual_id != binding.manual_id);
+        self.config.midi_manual_bindings.push(binding);
+        if let Some(sess) = &self.session {
+            sess.controller
+                .set_manual_bindings(self.config.midi_manual_bindings.clone());
+        }
+        self.save_config();
+    }
+
+    pub fn upsert_enclosure_binding(&mut self, binding: MidiEnclosureBinding) {
+        self.config
+            .midi_enclosure_bindings
+            .retain(|b| b.enclosure_id != binding.enclosure_id);
+        self.config.midi_enclosure_bindings.push(binding);
+        if let Some(sess) = &self.session {
+            sess.controller
+                .set_enclosure_bindings(self.config.midi_enclosure_bindings.clone());
+        }
+        self.save_config();
     }
 
     pub fn clear_manual_binding(&mut self, manual_id: ManualId) {
@@ -708,6 +930,30 @@ impl AppState {
         if let Some(sess) = &self.session {
             sess.controller
                 .set_enclosure_bindings(self.config.midi_enclosure_bindings.clone());
+        }
+        self.save_config();
+    }
+
+    pub fn toggle_midi_port(&mut self, port: &str, enable: bool) {
+        if enable {
+            if !self.config.midi_ports.iter().any(|p| p == port) {
+                self.config.midi_ports.push(port.to_owned());
+            }
+            if let Some(sess) = &mut self.session {
+                match sess.connect_midi_port(Some(port)) {
+                    Ok(_) => {
+                        self.connected_midi = sess.connected_midi_ports();
+                        self.error_message = None;
+                    }
+                    Err(e) => self.error_message = Some(format!("Could not connect {port}: {e}")),
+                }
+            }
+        } else {
+            self.config.midi_ports.retain(|p| p != port);
+            if let Some(sess) = &mut self.session {
+                sess.disconnect_midi_port(port);
+                self.connected_midi = sess.connected_midi_ports();
+            }
         }
         self.save_config();
     }
@@ -747,9 +993,7 @@ impl AppState {
         self.config.custom_ir_path = path;
         self.save_config();
         if self.organ_path.is_some() {
-            self.status_message = Some(
-                "Custom impulse response saved — reload the organ to engage the new IR.".into(),
-            );
+            self.audio_needs_apply = true;
         }
     }
 
@@ -784,8 +1028,7 @@ impl AppState {
         self.config.audio_device = device;
         self.save_config();
         if self.organ_path.is_some() {
-            self.status_message =
-                Some("Audio device updated — reload organ to switch output stream.".into());
+            self.audio_needs_apply = true;
         }
     }
 
@@ -793,8 +1036,7 @@ impl AppState {
         self.config.buffer_frames = frames;
         self.save_config();
         if self.organ_path.is_some() {
-            self.status_message =
-                Some("Buffer size updated — reload organ to apply to audio callback.".into());
+            self.audio_needs_apply = true;
         }
     }
 
@@ -802,45 +1044,18 @@ impl AppState {
         self.config.auto_load_last_organ = enabled;
         self.save_config();
     }
-
-    pub fn connect_midi(&mut self, port: Option<&str>) {
-        if let Some(p) = port
-            && !self.config.midi_ports.iter().any(|x| x == p)
-        {
-            self.config.midi_ports.push(p.to_owned());
-            self.save_config();
-        }
-        if let Some(sess) = &mut self.session {
-            match sess.connect_midi_port(port) {
-                Ok(_) => {
-                    self.connected_midi = sess.connected_midi_ports();
-                    self.error_message = None;
-                }
-                Err(e) => self.error_message = Some(e.to_string()),
-            }
-        }
-    }
-
-    pub fn disconnect_all_midi(&mut self) {
-        self.config.midi_ports.clear();
-        self.save_config();
-        if let Some(sess) = &mut self.session {
-            sess.disconnect_all_midi();
-            self.connected_midi.clear();
-        }
-    }
 }
 
 fn load_organ_worker(path: &Path, cfg: &AppConfig) -> Result<LoadedOrganResult, String> {
     let t0 = Instant::now();
-    let (organ, report) = import_organ(path).map_err(|e| format!("Organ import error: {e}"))?;
+    let (organ, report) = import_organ(path).map_err(|e| format!("Could not open organ: {e}"))?;
 
     let mut bank = SampleBank::with_policy(LoadPolicy::HybridStream {
         attack_preload_ms: 400,
         release_preload_ms: 300,
     });
     bank.load_all_ranks(&organ)
-        .map_err(|e| format!("Sample load error: {e}"))?;
+        .map_err(|e| format!("Could not load pipe audio: {e}"))?;
 
     let resident_mb = bank.resident_bytes() as f64 / (1024.0 * 1024.0);
     let full_equiv_mb = bank.full_equivalent_bytes() as f64 / (1024.0 * 1024.0);
@@ -892,8 +1107,6 @@ fn load_organ_worker(path: &Path, cfg: &AppConfig) -> Result<LoadedOrganResult, 
             .map(|s| s.to_owned());
     }
 
-    // Engage one musical Principal/Flute stop by default if none are engaged in XML so
-    // the user hears sound immediately on the first keypress.
     let any_engaged = organ.stops.iter().any(|s| s.default_engaged);
     if !any_engaged
         && let Some(stop) = organ.stops.iter().find(|s| {
@@ -916,4 +1129,34 @@ fn load_organ_worker(path: &Path, cfg: &AppConfig) -> Result<LoadedOrganResult, 
         full_equiv_mb,
         custom_ir_loaded,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn midi_note_and_binding_formatting_are_human_friendly() {
+        assert_eq!(format_midi_note(36), "C2");
+        assert_eq!(format_midi_note(60), "C4");
+        assert_eq!(format_midi_note(69), "A4");
+
+        let full = MidiManualBinding {
+            manual_id: 1,
+            device_name: Some("Keystation 61".into()),
+            channel: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(format_manual_binding(&full), "Keystation 61 · Full keyboard");
+
+        let split = MidiManualBinding {
+            manual_id: 0,
+            device_name: Some("Yamaha P-125".into()),
+            channel: Some(0),
+            low_note: 36,
+            high_note: 59,
+            transpose: 0,
+        };
+        assert_eq!(format_manual_binding(&split), "Yamaha P-125 · C2 – B3");
+    }
 }

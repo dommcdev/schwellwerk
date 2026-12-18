@@ -128,40 +128,6 @@ pub fn row_sub(k: &Kit, label: &str, sub: &str, control: El) -> El {
         .child(control)
 }
 
-/// Setting row with an inline info icon tooltip beside the label.
-pub fn row_help(k: &Kit, label: &str, help: &str, control: El) -> El {
-    row()
-        .w_full()
-        .min_h(48.0)
-        .px(16.0)
-        .py(8.0)
-        .gap(16.0)
-        .center_y()
-        .child(
-            row()
-                .gap(6.0)
-                .center_y()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .child(
-                    text(label.to_owned())
-                        .font(k.ty.body)
-                        .color(k.c.text_base)
-                        .wrap()
-                        .shrink()
-                        .min_w(0.0),
-                )
-                .child(
-                    glyph(&icons::INFO, 14.0, k.c.icon_faint)
-                        .help(help.to_owned())
-                        .focusable(true)
-                        .label(format!("About {label}")),
-                ),
-        )
-        .child(control)
-}
-
 /// Collapsible disclosure header (chevron + label); attach `.on_press(...)`.
 pub fn disclosure(k: &Kit, key: &str, label: &str, open: bool) -> El {
     row()

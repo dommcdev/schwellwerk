@@ -1,14 +1,14 @@
-//! Slim top toolbar matching grandorgue-rune:
-//! Left: App menu + loaded organ + quick panel toggles (Organs, Console, Stops, Diagnostics).
-//! Center: Master volume + quick acoustics/tuning readout.
-//! Right: Audio/MIDI status dots (open their settings page), Panic, and Settings button.
+//! Quiet, GNOME-HIG / macOS-style top toolbar:
+//! Left: Menu, active organ title, and primary musical tabs (Organs, Console, Stops).
+//! Center: Volume with live stereo meters, musical Transpose stepper, and Tuning readout.
+//! Right: Sound & Keyboard status lights (click to configure), calm Silence button, Settings.
 
 use crate::icons;
 use crate::state::AppState;
 use crate::style;
 use crate::views;
 use crate::workspace::Tab;
-use rune::{Color, El, Tx, el, row, text};
+use rune::{Color, El, Tx, col, el, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Slider,
 };
@@ -75,21 +75,12 @@ fn app_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             .item(menu_item("Stops", &icons::STOPS, |s, tx| {
                 s.open_tab(Tab::Stops, tx)
             }))
-            .item(menu_item("Diagnostics", &icons::LOG, |s, tx| {
-                s.open_tab(Tab::Diagnostics, tx)
-            }))
             .separator()
             .item(menu_item("Reload organ", &icons::REFRESH, |s, _| {
                 s.reload_organ()
             }))
             .item(menu_item("Close organ", &icons::CLOSE, |s, _| {
                 s.close_organ()
-            }))
-            .separator();
-    } else {
-        menu = menu
-            .item(menu_item("Diagnostics", &icons::LOG, |s, tx| {
-                s.open_tab(Tab::Diagnostics, tx)
             }))
             .separator();
     }
@@ -100,6 +91,9 @@ fn app_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         })
         .shortcut("Ctrl+,"),
     )
+    .item(menu_item("Diagnostics", &icons::LOG, |s, tx| {
+        s.open_tab(Tab::Diagnostics, tx)
+    }))
     .build(k, layer)
 }
 
@@ -174,18 +168,37 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             text(organ_title)
                 .font(k.ty.ui_medium)
                 .color(k.c.text_base)
-                .max_w(220.0)
+                .max_w(210.0)
                 .truncate(),
         )
         .child(el().w(6.0))
-        .child(quick_tab_btn(s, k, Tab::Library, "Organs", &icons::LIBRARY, false))
-        .child(quick_tab_btn(s, k, Tab::Console, "Console", &icons::CONSOLE, !has_organ))
-        .child(quick_tab_btn(s, k, Tab::Stops, "Stops", &icons::STOPS, !has_organ))
-        .child(quick_tab_btn(s, k, Tab::Diagnostics, "Info", &icons::LOG, false));
+        .child(quick_tab_btn(
+            s,
+            k,
+            Tab::Library,
+            "Organs",
+            &icons::LIBRARY,
+            false,
+        ))
+        .child(quick_tab_btn(
+            s,
+            k,
+            Tab::Console,
+            "Console",
+            &icons::CONSOLE,
+            !has_organ,
+        ))
+        .child(quick_tab_btn(
+            s,
+            k,
+            Tab::Stops,
+            "Stops",
+            &icons::STOPS,
+            !has_organ,
+        ));
 
-    let temp_short = s.config.temperament_enum().name();
     let meter_bar = |key: &str, level: f32, peak: f32, clip: f32| -> El {
-        let w = 68.0_f32;
+        let w = 64.0_f32;
         let h = 4.5_f32;
         let fill_w = (w * level.clamp(0.0, 1.0)).max(0.0);
         let peak_x = (w * peak.clamp(0.0, 1.0) - 2.0).max(0.0);
@@ -223,7 +236,7 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                     }),
             )
     };
-    let meters = rune::col()
+    let meters = col()
         .gap(2.5)
         .center_y()
         .child(meter_bar("meter-l", s.meter_l, s.peak_hold_l, s.clip_hold_l))
@@ -232,32 +245,37 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let tr = s.transpose_semitones;
     let transpose_stepper = row()
         .key("tb-transpose")
-        .gap(0.0)
+        .gap(2.0)
         .center_y()
+        .child(
+            text("Transpose")
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted),
+        )
         .child(
             IconButton::new(&icons::MINUS)
                 .control_size(ControlSize::Small)
                 .variant(IconButtonVariant::GhostMuted)
-                .help("Transpose down 1 semitone")
+                .help("Transpose down one semitone")
                 .disabled(tr <= -12)
                 .on_press(move |s: &mut AppState| s.set_transpose_semitones(tr - 1))
                 .build(k),
         )
         .child(
             text(if tr == 0 {
-                "0 st".into()
+                "0".into()
             } else {
-                format!("{tr:+} st")
+                format!("{tr:+}")
             })
-            .font(k.ty.text_xsmall)
+            .font(k.ty.ui_medium)
             .color(if tr == 0 {
                 k.c.text_muted
             } else {
                 k.c.text_accent
             })
-            .min_w(36.0)
+            .min_w(24.0)
             .align(rune::Align::Center)
-            .help("Console transpose in semitones (click to reset)")
+            .help("Semitones transposed (click to reset to 0)")
             .role("button")
             .on_press(|s: &mut AppState| s.set_transpose_semitones(0)),
         )
@@ -265,14 +283,15 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             IconButton::new(&icons::PLUS)
                 .control_size(ControlSize::Small)
                 .variant(IconButtonVariant::GhostMuted)
-                .help("Transpose up 1 semitone")
+                .help("Transpose up one semitone")
                 .disabled(tr >= 12)
                 .on_press(move |s: &mut AppState| s.set_transpose_semitones(tr + 1))
                 .build(k),
         );
 
+    let temp_short = s.config.temperament_enum().name();
     let center = row()
-        .gap(12.0)
+        .gap(14.0)
         .center_y()
         .child(
             row()
@@ -283,7 +302,7 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                     Slider::new("toolbar-gain", s.config.master_gain_db)
                         .range(-36.0..=6.0)
                         .step(0.5)
-                        .width(92.0)
+                        .width(88.0)
                         .on_change(|s: &mut AppState, v: f32, committed: bool| {
                             s.set_master_gain_db(v, committed)
                         })
@@ -303,7 +322,7 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .hover_fill(k.c.hover)
                 .role("button")
                 .focusable(true)
-                .help("Open Acoustics & Tuning settings")
+                .help("Change tuning or room acoustics")
                 .on_press(|s: &mut AppState, tx: &mut Tx| s.open_settings("acoustics", tx))
                 .child(style::glyph(&icons::MUSIC, 13.0, k.c.icon_muted))
                 .child(
@@ -316,68 +335,65 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let audio_ok = s.session.is_some();
     let midi_ok = !s.connected_midi.is_empty();
 
-    let status_pill = |key: &str,
-                       label: &str,
-                       ok: bool,
-                       help: &str,
-                       section: &'static str|
-     -> El {
-        row()
-            .key(key.to_owned())
-            .h(26.0)
-            .px(8.0)
-            .gap(6.0)
-            .center_y()
-            .radius(6.0)
-            .hover_fill(k.c.hover)
-            .role("button")
-            .focusable(true)
-            .help(help.to_owned())
-            .on_press(move |s: &mut AppState, tx: &mut Tx| s.open_settings(section, tx))
-            .child(style::dot(
-                if ok {
-                    Color::srgb(style::OK)
-                } else {
-                    k.c.icon_faint
-                },
-                7.0,
-            ))
-            .child(
-                text(label.to_owned())
-                    .font(k.ty.text_xsmall)
-                    .color(k.c.text_muted),
-            )
-    };
+    let status_pill =
+        |key: &str, label: &str, ok: bool, help: &str, section: &'static str| -> El {
+            row()
+                .key(key.to_owned())
+                .h(26.0)
+                .px(8.0)
+                .gap(6.0)
+                .center_y()
+                .radius(6.0)
+                .hover_fill(k.c.hover)
+                .role("button")
+                .focusable(true)
+                .help(help.to_owned())
+                .on_press(move |s: &mut AppState, tx: &mut Tx| s.open_settings(section, tx))
+                .child(style::dot(
+                    if ok {
+                        Color::srgb(style::OK)
+                    } else {
+                        k.c.icon_faint
+                    },
+                    7.0,
+                ))
+                .child(
+                    text(label.to_owned())
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_muted),
+                )
+        };
 
     let right = row()
         .gap(6.0)
         .center_y()
         .child(status_pill(
             "tb-audio-status",
-            "Audio",
+            "Sound",
             audio_ok,
             if audio_ok {
-                "Audio running — open Audio settings"
+                "Sound is active — open Audio settings"
             } else {
-                "No organ loaded — open Audio settings"
+                "Open Audio settings"
             },
             "audio",
         ))
         .child(status_pill(
             "tb-midi-status",
-            if midi_ok { "MIDI" } else { "No MIDI" },
+            if midi_ok { "Keyboard" } else { "No keyboard" },
             midi_ok,
-            "Open MIDI settings",
+            "Configure keyboards and expression pedals",
             "midi",
         ))
         .child(
-            Button::new("Panic")
-                .variant(ButtonVariant::Danger)
+            Button::new("Silence")
+                .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(!has_organ)
                 .on_press(|s: &mut AppState| s.panic_all_notes_off())
                 .build(k)
-                .key("tb-panic"),
+                .key("tb-silence")
+                .help("Stop all sounding notes (Space)"),
         )
         .child(
             IconButton::new(&icons::SETTINGS)

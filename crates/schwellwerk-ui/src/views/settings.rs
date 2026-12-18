@@ -1,26 +1,27 @@
-//! Program settings tab matching grandorgue-rune's clean 4-page layout:
-//! - Left sidebar navigation on wide screens / segmented tabs on narrow panes
-//! - Live search across all pages (including Advanced)
-//! - Grouped `rows_box` settings with collapsible Advanced disclosure
-//! - Every change persists immediately to `$XDG_CONFIG_HOME/schwellwerk/config.json`.
+//! Program settings following GNOME HIG boxed lists + progressive disclosure:
+//! - 4 plain-language pages: Audio, Keyboards, Sound, General
+//! - Synonym-aware search across every page (including Advanced)
+//! - Immediate apply, zero raw jargon on primary surfaces, one-click MIDI Assign sheets.
 
 use crate::icons;
-use crate::state::{AppState, MidiLearnTarget};
+use crate::state::{
+    AppState, MidiLearnTarget, format_enclosure_binding, format_manual_binding,
+};
 use crate::style;
 use crate::views;
 use rune::{Color, Cx, El, Icon, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, SegmentedControl,
-    Select, SelectOption, Slider, Switch,
+    Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Kit,
+    SegmentedControl, Select, SelectOption, Slider, Switch,
 };
 use schwellwerk_dsp::resampler::ResamplerQuality;
 use schwellwerk_dsp::temperament::Temperament;
 
 const PAGES: &[(&str, &str, &str, &Icon)] = &[
-    ("audio", "Audio output", "Audio", &icons::VOLUME),
-    ("midi", "MIDI keyboards", "MIDI", &icons::MIDI),
-    ("acoustics", "Acoustics & tuning", "Acoustics", &icons::MUSIC),
-    ("general", "General & paths", "General", &icons::SETTINGS),
+    ("audio", "Audio", "Audio", &icons::VOLUME),
+    ("midi", "Keyboards", "Keyboards", &icons::MIDI),
+    ("acoustics", "Sound", "Sound", &icons::MUSIC),
+    ("general", "General", "General", &icons::SETTINGS),
 ];
 
 struct RowItem {
@@ -51,6 +52,7 @@ impl Group {
 
 #[derive(Default)]
 struct Page {
+    notices: Vec<El>,
     groups: Vec<Group>,
     advanced: Vec<Group>,
 }
@@ -69,13 +71,6 @@ fn r_sub(k: &Kit, label: &str, sub: &str, control: El, words: &str) -> RowItem {
     }
 }
 
-fn r_help(k: &Kit, label: &str, help: &str, control: El, words: &str) -> RowItem {
-    RowItem {
-        words: format!("{label} {help} {words}"),
-        el: style::row_help(k, label, help, control),
-    }
-}
-
 fn choose_page(s: &mut AppState, key: &str) {
     s.settings_filter = TextEdit::new("");
     s.settings_section = key.into();
@@ -85,6 +80,42 @@ fn choose_page(s: &mut AppState, key: &str) {
 }
 
 fn audio_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
+    let mut notices = Vec::new();
+    if s.audio_needs_apply && s.organ_path.is_some() {
+        notices.push(
+            Callout::info()
+                .title("Audio setting changed")
+                .description("Apply now to switch the live audio stream to your new setting.")
+                .action(
+                    Button::new("Apply now")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| s.reload_organ())
+                        .build(k),
+                )
+                .build(k),
+        );
+    } else if s.session.is_some() && s.telemetry.deadline_misses > 0 {
+        notices.push(
+            Callout::warning()
+                .title("Audio dropouts detected")
+                .description(
+                    "Your computer couldn't keep up with the current response speed. Try Balanced or Safe below.",
+                )
+                .action(
+                    Button::new("Use Balanced")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| {
+                            s.set_buffer_frames(256);
+                            s.reload_organ();
+                        })
+                        .build(k),
+                )
+                .build(k),
+        );
+    }
+
     let mut dev_opts = vec![SelectOption::new("__default__", "System default")];
     for d in &s.audio_devices {
         dev_opts.push(SelectOption::new(d.clone(), d.clone()));
@@ -95,11 +126,7 @@ fn audio_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
         .as_deref()
         .unwrap_or("__default__")
         .to_owned();
-    let dev_state = s
-        .pickers
-        .get("audio-device")
-        .cloned()
-        .unwrap_or_default();
+    let dev_state = s.pickers.get("audio-device").cloned().unwrap_or_default();
     let dev_select = Select::options("audio-device", &dev_opts)
         .current(Some(&current_dev))
         .open_state(&dev_state, |s: &mut AppState| {
@@ -124,24 +151,25 @@ fn audio_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
         .child(
             IconButton::new(&icons::REFRESH)
                 .variant(IconButtonVariant::GhostMuted)
-                .help("Rescan audio devices")
+                .help("Look for audio devices")
                 .on_press(|s: &mut AppState| s.refresh_devices())
                 .build(k),
         );
 
-    let buf_choices: &[(u32, &str)] = &[
-        (64, "64 (1.3 ms)"),
-        (128, "128 (2.7 ms)"),
-        (256, "256 (5.3 ms)"),
-        (512, "512 (10.7 ms)"),
+    let speed_choices: &[(u32, &str)] = &[
+        (64, "Fastest"),
+        (128, "Fast"),
+        (256, "Balanced"),
+        (512, "Safe"),
     ];
-    let buf_labels: Vec<&str> = buf_choices.iter().map(|c| c.1).collect();
-    let buf_selected = buf_choices
+    let speed_labels: Vec<&str> = speed_choices.iter().map(|c| c.1).collect();
+    let speed_selected = speed_choices
         .iter()
-        .position(|(f, _)| *f == s.config.buffer_frames);
-    let buf_ctrl = SegmentedControl::new(&buf_labels, buf_selected)
+        .position(|(f, _)| *f == s.config.buffer_frames)
+        .or(Some(1));
+    let speed_ctrl = SegmentedControl::new(&speed_labels, speed_selected)
         .fit()
-        .label("Buffer size")
+        .label("Response speed")
         .on_pick(|s: &mut AppState, idx: usize, _tx: &mut Tx| {
             let sizes = [64u32, 128, 256, 512];
             if let Some(&sz) = sizes.get(idx) {
@@ -164,16 +192,16 @@ fn audio_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
                 .build(k),
         )
         .child(
-            text(format!("{:+.1} dB", s.config.master_gain_db))
+            text(format!("{:+.0} dB", s.config.master_gain_db))
                 .font(k.ty.ui_medium)
                 .color(k.c.text_base)
-                .min_w(56.0),
+                .min_w(48.0),
         );
 
     let qual_opts = vec![
-        SelectOption::new("reference32", "Reference 32-tap Kaiser Sinc"),
-        SelectOption::new("balanced16", "Balanced 16-tap Sinc"),
-        SelectOption::new("fast_hermite", "Fast Cubic Hermite"),
+        SelectOption::new("reference32", "Studio (highest clarity)"),
+        SelectOption::new("balanced16", "Balanced"),
+        SelectOption::new("fast_hermite", "Low CPU"),
     ];
     let qual_state = s
         .pickers
@@ -185,7 +213,7 @@ fn audio_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
         .open_state(&qual_state, |s: &mut AppState| {
             s.pickers.entry("resampler-quality".into()).or_default()
         })
-        .width(240.0)
+        .width(220.0)
         .on_choose(|s: &mut AppState, id: &str, _tx: &mut Tx| {
             let q = match id {
                 "balanced16" => ResamplerQuality::Balanced16,
@@ -197,55 +225,71 @@ fn audio_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
         .build(k, layer);
 
     let latency_ms = s.config.buffer_frames as f64 / 48.0;
-    let status_text = if let Some(sess) = &s.session {
-        format!(
-            "Active on {} · last callback {} µs ({} misses)",
-            sess.device_name, s.telemetry.callback_last_us, s.telemetry.deadline_misses
-        )
-    } else {
-        format!("Target callback latency {:.1} ms @ 48 kHz", latency_ms)
-    };
+    let speed_hint = format!(
+        "About {:.1} ms delay. If you hear crackles or dropouts, choose a slower setting.",
+        latency_ms
+    );
 
     Page {
+        notices,
         groups: vec![
             Group::new(
                 "Output",
                 vec![
-                    r_of(k, "Output device", dev_ctrl, "sound card speakers headphones alsa pipewire"),
-                    r_sub(
+                    r_of(
                         k,
-                        "Buffer size",
-                        "Smaller buffers reduce playing lag; larger buffers give extra headroom.",
-                        buf_ctrl,
-                        "latency lag frames xrun dropouts",
+                        "Speakers or headphones",
+                        dev_ctrl,
+                        "audio output device sound card alsa pipewire",
                     ),
-                    r_of(k, "Master volume", gain_ctrl, "gain level loudness db"),
+                    r_of(k, "Volume", gain_ctrl, "master gain loudness level db"),
                 ],
+            ),
+            Group::new(
+                "Responsiveness",
+                vec![r_of(
+                    k,
+                    "Response speed",
+                    speed_ctrl,
+                    "latency lag crackles buffer size frames dropouts xrun",
+                )],
             )
-            .hint(style::hint(k, status_text)),
+            .hint(style::hint(k, speed_hint)),
         ],
         advanced: vec![Group::new(
-            "DSP quality",
-            vec![r_help(
-                k,
-                "Pitch resampler",
-                "Reference 32-tap Kaiser-windowed sinc provides >90 dB alias rejection for live temperament & A4 tuning changes.",
-                qual_select,
-                "sinc interpolation aliasing cpu quality",
-            )],
+            "Audio processing",
+            vec![
+                r_sub(
+                    k,
+                    "Pitch quality",
+                    "Higher clarity reduces artifacts when changing tuning or temperament.",
+                    qual_select,
+                    "resampler sinc interpolation aliasing cpu quality",
+                ),
+                r_of(
+                    k,
+                    "Buffer size",
+                    text(format!("{} frames", s.config.buffer_frames))
+                        .font(k.ty.text_small)
+                        .color(k.c.text_muted),
+                    "samples buffer frames",
+                ),
+            ],
         )],
     }
 }
 
 fn midi_page(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> Page {
+    // 1. Connected keyboards (auto-connected, clean GNOME Switch toggles + live activity lights)
     let mut port_rows = Vec::new();
     if s.midi_ports.is_empty() {
         port_rows.push(RowItem {
-            words: "midi keyboard input ports".into(),
-            el: style::row_of(
+            words: "midi keyboard usb controller input".into(),
+            el: style::row_sub(
                 k,
-                "No MIDI input ports detected",
-                Button::new("Rescan")
+                "No keyboards found",
+                "Plug in a USB MIDI keyboard or organ console, then click Refresh.",
+                Button::new("Refresh")
                     .variant(ButtonVariant::Outline)
                     .on_press(|s: &mut AppState| s.refresh_devices())
                     .build(k),
@@ -254,11 +298,11 @@ fn midi_page(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> Page {
     } else {
         for (i, port) in s.midi_ports.iter().enumerate() {
             let connected = s.connected_midi.iter().any(|c| c == port);
-            let preferred = s.config.midi_ports.iter().any(|c| c == port);
+            let enabled = connected || s.config.midi_ports.iter().any(|c| c == port);
             let lit = s.is_midi_port_lit(port);
             let port_name = port.clone();
             let ctrl = row()
-                .gap(8.0)
+                .gap(12.0)
                 .center_y()
                 .child(style::dot(
                     if lit {
@@ -270,208 +314,133 @@ fn midi_page(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> Page {
                     },
                     8.0,
                 ))
-                .children(connected.then(|| style::badge(k, "Connected", Color::srgb(style::OK))))
-                .children(
-                    (!connected && preferred)
-                        .then(|| style::badge(k, "Auto-connect", k.c.text_accent)),
-                )
                 .child(
-                    Button::new(if connected { "Connected" } else { "Connect" })
-                        .variant(if connected {
-                            ButtonVariant::Ghost
-                        } else {
-                            ButtonVariant::Outline
-                        })
-                        .disabled(connected)
-                        .on_press(move |s: &mut AppState| s.connect_midi(Some(&port_name)))
+                    Switch::new(enabled)
+                        .label(port.clone())
+                        .hide_label()
+                        .on_toggle(move |s: &mut AppState| s.toggle_midi_port(&port_name, !enabled))
                         .build(k)
-                        .key(format!("midi-conn-{i}")),
+                        .key(format!("midi-sw-{i}")),
                 );
             port_rows.push(r_of(k, port, ctrl, "midi keyboard usb controller port"));
         }
-    }
-
-    let mut groups = vec![
-        Group::new("MIDI input ports", port_rows).hint(style::hint(
+        port_rows.push(r_of(
             k,
-            "Press a key on a connected keyboard to see its activity light flash. Connected ports persist in XDG config.",
-        )),
-    ];
-
-    // Interactive MIDI Learn for manuals & enclosures of the loaded organ
-    if let Some(organ) = &s.organ {
-        let mut learn_rows = Vec::new();
-        for m in &organ.manuals {
-            let mid = m.id;
-            let target = MidiLearnTarget::Manual(mid);
-            let learning = s.midi_learn.is_some_and(|(t, _)| t == target);
-            let existing = s
-                .config
-                .midi_manual_bindings
-                .iter()
-                .find(|b| b.manual_id == mid);
-            let desc = if learning {
-                "Press any key on this manual…".to_owned()
-            } else if let Some(b) = existing {
-                let dev = b.device_name.as_deref().unwrap_or("Any port");
-                let ch = b
-                    .channel
-                    .map(|c| format!("ch {}", c + 1))
-                    .unwrap_or_else(|| "omni".into());
-                format!("{dev} · {ch}")
-            } else {
-                "Default channel mapping".to_owned()
-            };
-            let ctrl = row()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    Button::new(if learning { "Cancel" } else { "Listen…" })
-                        .variant(if learning {
-                            ButtonVariant::Submit
-                        } else {
-                            ButtonVariant::Outline
-                        })
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut AppState| {
-                            if learning {
-                                s.cancel_midi_learn();
-                            } else {
-                                s.start_midi_learn(target);
-                            }
-                        })
-                        .build(k)
-                        .key(format!("learn-m-{mid}")),
-                )
-                .children(existing.is_some().then(|| {
-                    Button::new("Clear")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut AppState| s.clear_manual_binding(mid))
-                        .build(k)
-                        .key(format!("clear-m-{mid}"))
-                }));
-            learn_rows.push(r_sub(
-                k,
-                &m.name,
-                &desc,
-                ctrl,
-                "midi learn manual keyboard pedal great swell channel assign",
-            ));
-        }
-
-        for enc in &organ.enclosures {
-            let eid = enc.id;
-            let target = MidiLearnTarget::Enclosure(eid);
-            let learning = s.midi_learn.is_some_and(|(t, _)| t == target);
-            let existing = s
-                .config
-                .midi_enclosure_bindings
-                .iter()
-                .find(|b| b.enclosure_id == eid);
-            let desc = if learning {
-                "Move your expression pedal / CC control…".to_owned()
-            } else if let Some(b) = existing {
-                let dev = b.device_name.as_deref().unwrap_or("Any port");
-                let ch = b
-                    .channel
-                    .map(|c| format!("ch {}", c + 1))
-                    .unwrap_or_else(|| "omni".into());
-                format!("{dev} · {ch} · CC {}", b.cc)
-            } else {
-                "Default CC 7 / CC 11".to_owned()
-            };
-            let ctrl = row()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    Button::new(if learning { "Cancel" } else { "Listen…" })
-                        .variant(if learning {
-                            ButtonVariant::Submit
-                        } else {
-                            ButtonVariant::Outline
-                        })
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut AppState| {
-                            if learning {
-                                s.cancel_midi_learn();
-                            } else {
-                                s.start_midi_learn(target);
-                            }
-                        })
-                        .build(k)
-                        .key(format!("learn-e-{eid}")),
-                )
-                .children(existing.is_some().then(|| {
-                    Button::new("Clear")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut AppState| s.clear_enclosure_binding(eid))
-                        .build(k)
-                        .key(format!("clear-e-{eid}"))
-                }));
-            learn_rows.push(r_sub(
-                k,
-                &format!("{} (enclosure)", enc.name),
-                &desc,
-                ctrl,
-                "midi learn swell expression shoe pedal cc",
-            ));
-        }
-
-        if !learn_rows.is_empty() {
-            groups.push(Group::new("Manual & enclosure assignments", learn_rows));
-        }
-    }
-
-    let actions = row()
-        .gap(8.0)
-        .child(
-            Button::new("Rescan")
-                .variant(ButtonVariant::Outline)
+            "Look for new keyboards",
+            Button::new("Refresh")
+                .variant(ButtonVariant::Ghost)
                 .on_press(|s: &mut AppState| s.refresh_devices())
                 .build(k),
-        )
-        .child(
-            Button::new("Disconnect all")
-                .variant(ButtonVariant::Ghost)
-                .disabled(s.connected_midi.is_empty() && s.config.midi_ports.is_empty())
-                .on_press(|s: &mut AppState| s.disconnect_all_midi())
-                .build(k),
-        );
+            "refresh scan midi",
+        ));
+    }
 
-    groups.push(Group::new(
-        "Connection actions",
-        vec![r_of(k, "Manage MIDI connections", actions, "refresh disconnect")],
-    ));
+    // 2. Manual & expression pedal assignments — always visible, opening the guided sheet!
+    let mut assign_rows = Vec::new();
+    let manuals: Vec<(u16, String)> = if let Some(organ) = &s.organ {
+        organ
+            .manuals
+            .iter()
+            .map(|m| (m.id, m.name.clone()))
+            .collect()
+    } else {
+        vec![
+            (0, "Pedal".into()),
+            (1, "Great".into()),
+            (2, "Swell".into()),
+        ]
+    };
+
+    for (mid, mname) in manuals {
+        let binding = s
+            .config
+            .midi_manual_bindings
+            .iter()
+            .find(|b| b.manual_id == mid);
+        let summary = binding
+            .map(format_manual_binding)
+            .unwrap_or_else(|| "Not assigned (uses automatic order)".into());
+        let label_clone = mname.clone();
+        let ctrl = Button::new("Assign…")
+            .variant(ButtonVariant::Outline)
+            .on_press(move |s: &mut AppState| {
+                s.open_midi_sheet(MidiLearnTarget::Manual(mid), label_clone.clone())
+            })
+            .build(k)
+            .key(format!("assign-m-{mid}"));
+        assign_rows.push(r_sub(
+            k,
+            &mname,
+            &summary,
+            ctrl,
+            "midi learn assign keyboard split range manual pedal great swell",
+        ));
+    }
+
+    let enclosures: Vec<(u16, String)> = if let Some(organ) = &s.organ {
+        organ
+            .enclosures
+            .iter()
+            .map(|e| (e.id, e.name.clone()))
+            .collect()
+    } else {
+        vec![(1, "Swell pedal".into())]
+    };
+
+    for (eid, ename) in enclosures {
+        let binding = s
+            .config
+            .midi_enclosure_bindings
+            .iter()
+            .find(|b| b.enclosure_id == eid);
+        let summary = binding
+            .map(format_enclosure_binding)
+            .unwrap_or_else(|| "Not assigned (uses standard expression pedal)".into());
+        let label_clone = ename.clone();
+        let ctrl = Button::new("Assign…")
+            .variant(ButtonVariant::Outline)
+            .on_press(move |s: &mut AppState| {
+                s.open_midi_sheet(MidiLearnTarget::Enclosure(eid), label_clone.clone())
+            })
+            .build(k)
+            .key(format!("assign-e-{eid}"));
+        assign_rows.push(r_sub(
+            k,
+            &format!("{ename} (expression)"),
+            &summary,
+            ctrl,
+            "midi learn swell expression shoe pedal cc calibrate reverse",
+        ));
+    }
 
     Page {
-        groups,
-        advanced: vec![Group::new(
-            "Default channel mapping",
-            vec![r_sub(
+        notices: Vec::new(),
+        groups: vec![
+            Group::new("Connected keyboards", port_rows).hint(style::hint(
                 k,
-                "Fallback MIDI channels",
-                "Used when no explicit MIDI Learn assignment exists: Ch 1 → Manual I, Ch 2 → Manual II, Ch 3 → Pedal, CC 7/11 → Enclosure.",
-                style::badge(k, "Fallback", k.c.text_muted),
-                "channel manual pedal swell expression cc",
-            )],
-        )],
+                "Press a key on a connected keyboard to see its green indicator flash.",
+            )),
+            Group::new("Manuals & expression pedals", assign_rows).hint(style::hint(
+                k,
+                "Click Assign to detect a full keyboard, split one keyboard into key ranges, or calibrate an expression pedal.",
+            )),
+        ],
+        advanced: Vec::new(),
     }
 }
 
 fn acoustics_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
     let wind_on = s.config.wind_enabled;
     let wind_ctrl = Switch::new(wind_on)
-        .label("Coupled pneumatic wind network")
+        .label("Natural wind sag")
         .hide_label()
         .on_toggle(move |s: &mut AppState| s.set_wind_enabled(!wind_on))
         .build(k);
 
     let room_opts = vec![
-        SelectOption::new("0", "Off (use sample set acoustics)"),
-        SelectOption::new("1", "St. Jakobus Church, Ilmenau (FDN + ER)"),
-        SelectOption::new("2", "Romantic Cathedral (long FDN + ER)"),
+        SelectOption::new("0", "Organ's own recording"),
+        SelectOption::new("1", "Warm parish church"),
+        SelectOption::new("2", "Large cathedral"),
     ];
     let room_key = s.config.room_preset.to_string();
     let room_state = s.pickers.get("room-preset").cloned().unwrap_or_default();
@@ -480,7 +449,7 @@ fn acoustics_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
         .open_state(&room_state, |s: &mut AppState| {
             s.pickers.entry("room-preset".into()).or_default()
         })
-        .width(260.0)
+        .width(230.0)
         .on_choose(|s: &mut AppState, id: &str, _tx: &mut Tx| {
             let preset = id.parse::<u8>().unwrap_or(0);
             s.set_room_preset(preset);
@@ -491,7 +460,8 @@ fn acoustics_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
         .config
         .custom_ir_path
         .as_ref()
-        .map(|p| style::shorten_home(p))
+        .and_then(|p| p.file_name().and_then(|n| n.to_str()))
+        .map(|s| s.to_owned())
         .unwrap_or_else(|| "None".into());
     let has_ir = s.config.custom_ir_path.is_some();
     let ir_ctrl = row()
@@ -501,11 +471,11 @@ fn acoustics_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
             text(ir_label)
                 .font(k.ty.text_small)
                 .color(k.c.text_muted)
-                .max_w(200.0)
+                .max_w(180.0)
                 .truncate(),
         )
         .child(
-            Button::new("Choose WAV…")
+            Button::new("Choose…")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press(|s: &mut AppState, tx: &mut Tx| views::pick_ir_file_dialog(s, tx))
@@ -551,10 +521,10 @@ fn acoustics_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
                 .build(k),
         )
         .child(
-            text(format!("{:.1} Hz", s.config.reference_a4_hz))
+            text(format!("{:.0} Hz", s.config.reference_a4_hz))
                 .font(k.ty.ui_medium)
                 .color(k.c.text_base)
-                .min_w(62.0),
+                .min_w(54.0),
         );
 
     let quick_a4 = row()
@@ -567,14 +537,14 @@ fn acoustics_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
                 .build(k),
         )
         .child(
-            Button::new("436 Hz (Lemmer)")
+            Button::new("436 Hz")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press(|s: &mut AppState| s.set_reference_a4_hz(436.0, true))
                 .build(k),
         )
         .child(
-            Button::new("440 Hz (Modern)")
+            Button::new("440 Hz (Standard)")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press(|s: &mut AppState| s.set_reference_a4_hz(440.0, true))
@@ -582,35 +552,36 @@ fn acoustics_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
         );
 
     Page {
+        notices: Vec::new(),
         groups: vec![
             Group::new(
-                "Tuning & temperament",
+                "Tuning",
                 vec![
                     r_sub(
                         k,
-                        "Historical temperament",
-                        "Retunes every pipe live via the 64-bit phase accumulator with no sample reload.",
+                        "Temperament",
+                        "Changes tuning immediately with no reload.",
                         temp_select,
                         "tuning pitch kirnberger werckmeister vallotti meantone silbermann equal",
                     ),
-                    r_of(k, "Reference pitch (A4)", a4_ctrl, "pitch hz tuning baroque"),
-                    r_of(k, "Quick pitch presets", quick_a4, "415 436 440 hz"),
+                    r_of(k, "Concert pitch (A4)", a4_ctrl, "pitch hz tuning baroque"),
+                    r_of(k, "Common pitches", quick_a4, "415 436 440 hz"),
                 ],
             ),
             Group::new(
-                "Wind & room acoustics",
+                "Room & wind",
                 vec![
                     r_sub(
                         k,
-                        "Coupled pneumatic wind network",
-                        "Simulates bellows, trunks, chests, and pipe flow sag (validated against Koenig 2026).",
+                        "Natural wind sag",
+                        "Pipes gently breathe and dip under heavy chords like a real organ bellows.",
                         wind_ctrl,
                         "wind sag pressure bellows breathing physics",
                     ),
                     r_sub(
                         k,
-                        "Spatial room engine",
-                        "3-D image-source early reflections + 8-channel unitary Hadamard FDN.",
+                        "Room acoustics",
+                        "Add realistic church reverb around drier organ recordings.",
                         room_select,
                         "reverb room church cathedral acoustic space",
                     ),
@@ -618,13 +589,13 @@ fn acoustics_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
             ),
         ],
         advanced: vec![Group::new(
-            "Convolution reverb (custom SRIR)",
+            "Custom room recording",
             vec![r_sub(
                 k,
-                "Custom stereo WAV impulse response",
-                "Uses the zero-alloc partitioned FFT convolver when set (reload organ to apply).",
+                "Room impulse response (WAV)",
+                "Use your own stereo church recording for room reverb.",
                 ir_ctrl,
-                "ir srir convolution wav impulse response church",
+                "ir srir convolution wav impulse response church reverb",
             )],
         )],
     }
@@ -633,7 +604,7 @@ fn acoustics_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
 fn general_page(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> Page {
     let auto_load = s.config.auto_load_last_organ;
     let auto_ctrl = Switch::new(auto_load)
-        .label("Load last organ on startup")
+        .label("Open last organ on startup")
         .hide_label()
         .on_toggle(move |s: &mut AppState| s.set_auto_load_last_organ(!auto_load))
         .build(k);
@@ -644,17 +615,17 @@ fn general_page(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> Page {
         .iter()
         .enumerate()
         .map(|(idx, dir)| {
-            let is_default_xdg = *dir == s.xdg.organs_dir();
+            let is_default = *dir == s.xdg.organs_dir();
             let shown = style::shorten_home(dir);
             let ctrl = row()
                 .gap(6.0)
                 .center_y()
-                .children(is_default_xdg.then(|| style::badge(k, "XDG Default", k.c.text_accent)))
-                .children((!is_default_xdg).then(|| {
+                .children(is_default.then(|| style::badge(k, "Default", k.c.text_muted)))
+                .children((!is_default).then(|| {
                     IconButton::new(&icons::TRASH)
                         .control_size(ControlSize::Small)
                         .variant(IconButtonVariant::GhostMuted)
-                        .help("Remove search folder")
+                        .help("Remove folder")
                         .on_press(move |s: &mut AppState| s.remove_search_dir(idx))
                         .build(k)
                 }));
@@ -664,11 +635,11 @@ fn general_page(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> Page {
 
     folder_rows.push(r_of(
         k,
-        "Organ library folders",
+        "Manage folders",
         row()
             .gap(8.0)
             .child(
-                Button::new("Rescan now")
+                Button::new("Rescan")
                     .variant(ButtonVariant::Ghost)
                     .on_press(|s: &mut AppState| s.rescan_library())
                     .build(k),
@@ -683,25 +654,26 @@ fn general_page(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> Page {
     ));
 
     Page {
+        notices: Vec::new(),
         groups: vec![
             Group::new(
                 "Startup",
                 vec![r_sub(
                     k,
-                    "Load last organ automatically",
-                    "Re-opens your most recently played organ when Schwellwerk starts.",
+                    "Open last organ automatically",
+                    "Reload the organ you played last time when Schwellwerk opens.",
                     auto_ctrl,
                     "startup auto load last organ",
                 )],
             ),
-            Group::new("Organ search folders", folder_rows),
+            Group::new("Organ folders", folder_rows),
         ],
         advanced: vec![Group::new(
-            "XDG Base Directory locations",
+            "Files & folders",
             vec![
                 r_of(
                     k,
-                    "Config file ($XDG_CONFIG_HOME)",
+                    "Settings file",
                     text(style::shorten_home(&s.xdg.config_file()))
                         .font(k.ty.text_small)
                         .color(k.c.text_muted),
@@ -709,7 +681,7 @@ fn general_page(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> Page {
                 ),
                 r_of(
                     k,
-                    "Organs data ($XDG_DATA_HOME)",
+                    "Organs folder",
                     text(style::shorten_home(&s.xdg.organs_dir()))
                         .font(k.ty.text_small)
                         .color(k.c.text_muted),
@@ -717,15 +689,15 @@ fn general_page(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> Page {
                 ),
                 r_of(
                     k,
-                    "Impulse responses ($XDG_DATA_HOME)",
-                    text(style::shorten_home(&s.xdg.ir_dir()))
+                    "Saved presets folder",
+                    text(style::shorten_home(&s.xdg.registrations_dir()))
                         .font(k.ty.text_small)
                         .color(k.c.text_muted),
-                    "xdg ir impulse response path",
+                    "presets registrations combinations path",
                 ),
                 r_of(
                     k,
-                    "Cache ($XDG_CACHE_HOME)",
+                    "Cache folder",
                     text(style::shorten_home(&s.xdg.cache_dir))
                         .font(k.ty.text_small)
                         .color(k.c.text_muted),
@@ -936,6 +908,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     } else {
         let section = s.settings_section.clone();
         let page = build_page(s, k, &mut layer, &section);
+        for notice in page.notices {
+            body = body.child(notice);
+        }
         body = body.child(groups_view(k, page.groups));
         if !page.advanced.is_empty() {
             let open = s.settings_advanced_open.contains(&section);

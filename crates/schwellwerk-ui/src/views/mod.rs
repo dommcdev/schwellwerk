@@ -1,8 +1,9 @@
-//! Top-level views and native file dialog helpers for Schwellwerk.
+//! Top-level views, overlays (guided MIDI sheet), and plain-language file dialogs.
 
 pub mod console;
 pub mod diagnostics;
 pub mod library;
+pub mod midi_sheet;
 pub mod settings;
 pub mod stops;
 pub mod toolbar;
@@ -10,6 +11,7 @@ pub mod workspace_view;
 
 use crate::state::AppState;
 use crate::style;
+use crate::workspace::Tab;
 use rune::{Color, Cx, El, Tx, col, row, text};
 use std::path::PathBuf;
 
@@ -22,12 +24,12 @@ pub fn open_organ_dialog(s: &AppState, tx: &mut Tx) {
         .cloned()
         .or_else(|| Some(s.xdg.organs_dir()).filter(|d| d.is_dir()));
     let options = rune::FileDialogOptions {
-        title: "Open Hauptwerk Organ Definition".into(),
+        title: "Open Organ".into(),
         directory: dir,
         ..Default::default()
     }
     .filter(
-        "Hauptwerk Organ XML",
+        "Organ files",
         &["Organ_Hauptwerk_xml", "CustomOrgan_Hauptwerk_xml", "xml"],
     );
     tx.open_file(options, |s: &mut AppState, result, _tx| {
@@ -45,7 +47,7 @@ pub fn pick_organ_folder_dialog(s: &AppState, tx: &mut Tx) {
         .cloned()
         .filter(|d| d.is_dir());
     let options = rune::FileDialogOptions {
-        title: "Add Organ Library Folder".into(),
+        title: "Add Organ Folder".into(),
         directory: dir,
         ..Default::default()
     };
@@ -65,11 +67,11 @@ pub fn pick_ir_file_dialog(s: &AppState, tx: &mut Tx) {
         .filter(|d| d.is_dir())
         .or_else(|| Some(s.xdg.ir_dir()).filter(|d| d.is_dir()));
     let options = rune::FileDialogOptions {
-        title: "Choose Stereo Room Impulse Response (WAV)".into(),
+        title: "Choose Room Recording (WAV)".into(),
         directory: dir,
         ..Default::default()
     }
-    .filter("WAV Impulse Response", &["wav", "WAV"]);
+    .filter("WAV audio", &["wav", "WAV"]);
     tx.open_file(options, |s: &mut AppState, result, _tx| {
         if let Ok(Some(path)) = result {
             s.set_custom_ir_path(Some(path));
@@ -84,6 +86,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let bar = toolbar::view(s, k, &mut layer);
     let dock = workspace_view::view(s, cx, &mut layer);
     let foot = status_footer(s, k);
+    midi_sheet::view(s, k, &mut layer);
 
     let root = col()
         .key("root")
@@ -104,13 +107,25 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         })
         .child(bar)
         .child(dock.grow(1.0).min_h(0.0))
-        .child(foot);
+        .children(foot);
 
     rune_kit::root(root, layer)
 }
 
-fn status_footer(s: &AppState, k: &rune_kit::Kit) -> El {
-    let mut left = row().gap(10.0).center_y().grow(1.0).min_w(0.0);
+/// Quiet, conditional status strip — stays completely out of the way while playing,
+/// appearing only when loading, showing a brief confirmation, or reporting a real issue.
+fn status_footer(s: &AppState, k: &rune_kit::Kit) -> Option<El> {
+    let has_dropouts = s.session.is_some()
+        && (s.telemetry.deadline_misses > 0 || s.telemetry.stream_underruns > 0);
+    if s.error_message.is_none()
+        && s.loading_label.is_none()
+        && s.status_message.is_none()
+        && !has_dropouts
+    {
+        return None;
+    }
+
+    let mut left = row().gap(8.0).center_y().grow(1.0).min_w(0.0);
     if let Some(err) = &s.error_message {
         left = left
             .child(style::dot(Color::srgb(style::BAD), 7.0))
@@ -136,62 +151,59 @@ fn status_footer(s: &AppState, k: &rune_kit::Kit) -> El {
                 .color(k.c.text_muted)
                 .truncate(),
         );
-    } else {
-        left = left.child(
-            text("Ready — Ctrl+O open organ · Ctrl+L library · Ctrl+, settings · A–K play · Space panic")
-                .font(k.ty.text_xsmall)
-                .color(k.c.text_faint)
-                .truncate(),
-        );
     }
 
-    let mut right = row().gap(14.0).center_y();
-    if let Some(sess) = &s.session {
-        let t = s.telemetry;
-        let voices = t.active_sustain_voices + t.active_release_voices;
-        let budget_us = if t.sample_rate > 0 {
-            (t.buffer_frames as f64 * 1_000_000.0 / t.sample_rate as f64) as u32
-        } else {
-            2666
-        };
-        let stat = |label: String, color: Color| {
-            text(label).font(k.ty.text_xsmall).color(color)
-        };
-        right = right
-            .child(stat(format!("{voices} voices"), k.c.text_muted))
-            .child(stat(format!("{} streams", t.active_stream_slots), k.c.text_muted))
-            .child(stat(
-                format!("{:.0} Pa", t.primary_chest_pressure_pa),
-                if s.config.wind_enabled {
-                    k.c.text_accent
-                } else {
-                    k.c.text_faint
-                },
-            ))
-            .child(stat(
-                format!("{} / {} µs", t.callback_last_us, budget_us),
-                if t.deadline_misses > 0 {
-                    Color::srgb(style::BAD)
-                } else {
-                    k.c.text_muted
-                },
-            ))
-            .child(stat(
-                format!("{:.0} MB RAM", s.resident_mb),
-                k.c.text_faint,
-            ))
-            .child(stat(sess.device_name.clone(), k.c.text_faint));
-    }
+    let right = has_dropouts.then(|| {
+        row()
+            .key("footer-dropout-warn")
+            .h(20.0)
+            .px(8.0)
+            .gap(6.0)
+            .center_y()
+            .radius(5.0)
+            .hover_fill(k.c.hover)
+            .role("button")
+            .focusable(true)
+            .help("Audio dropouts detected — open Audio settings to try a safer response speed")
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.open_settings("audio", tx))
+            .child(style::dot(k.c.text_accent, 6.0))
+            .child(
+                text("Audio dropouts — adjust speed")
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_accent),
+            )
+    });
 
-    row()
-        .key("status-footer")
-        .w_full()
-        .h(26.0)
-        .px(12.0)
-        .gap(12.0)
-        .center_y()
-        .fill(k.c.bg_deep)
-        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak)
-        .child(left)
-        .child(right)
+    let diag_btn = s.error_message.is_some().then(|| {
+        row()
+            .key("footer-open-diag")
+            .h(20.0)
+            .px(8.0)
+            .center_y()
+            .radius(5.0)
+            .hover_fill(k.c.hover)
+            .role("button")
+            .focusable(true)
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.open_tab(Tab::Diagnostics, tx))
+            .child(
+                text("Diagnostics")
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_muted),
+            )
+    });
+
+    Some(
+        row()
+            .key("status-footer")
+            .w_full()
+            .h(28.0)
+            .px(12.0)
+            .gap(12.0)
+            .center_y()
+            .fill(k.c.bg_deep)
+            .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak)
+            .child(left)
+            .children(right)
+            .children(diag_btn),
+    )
 }

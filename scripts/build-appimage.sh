@@ -36,5 +36,8 @@ export APPIMAGE_EXTRACT_AND_RUN=1
   --desktop-file "$appdir/usr/share/applications/$id.desktop" \
   --icon-file "$appdir/usr/share/icons/hicolor/scalable/apps/$id.svg"
 
+# appimagetool expects .DirIcon to point directly to a valid icon path inside AppDir.
+ln -sf "usr/share/icons/hicolor/scalable/apps/$id.svg" "$appdir/.DirIcon"
+
 ARCH=x86_64 "$tools/appimagetool" --no-appstream "$appdir" "$out/$name"
 echo "Built $out/$name"

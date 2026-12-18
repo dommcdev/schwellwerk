@@ -1,4 +1,4 @@
-//! Organ library tab (start page), matching grandorgue-rune's clean library list.
+//! Organ library tab (start page), following GNOME HIG empty states and boxed lists.
 
 use crate::config::{OrganLibraryEntry, now_epoch_secs};
 use crate::icons;
@@ -49,7 +49,7 @@ fn organ_row(
         .children((!usable).then(|| style::badge(k, "Missing", k.c.danger.icon)));
 
     let sub_text = if !entry.builder.is_empty() {
-        format!("{} · {}", entry.builder, style::shorten_home(&entry.path))
+        entry.builder.clone()
     } else {
         style::shorten_home(&entry.path)
     };
@@ -68,7 +68,7 @@ fn organ_row(
                 .truncate(),
         );
 
-    let load_btn = Button::new(if loaded { "Reload" } else { "Load" })
+    let load_btn = Button::new(if loaded { "Reload" } else { "Play" })
         .variant(if loaded {
             ButtonVariant::Ghost
         } else {
@@ -157,23 +157,17 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let buttons = row()
         .gap(8.0)
         .child(
-            Button::new("Rescan")
-                .variant(ButtonVariant::Ghost)
-                .on_press(|s: &mut AppState| s.rescan_library())
-                .build(k),
-        )
-        .child(
             Button::new("Add folder…")
                 .variant(ButtonVariant::Ghost)
                 .on_press(|s: &mut AppState, tx: &mut Tx| views::pick_organ_folder_dialog(s, tx))
                 .build(k),
         )
-        .child(
+        .children((n > 0).then(|| {
             Button::new("Open organ…")
                 .variant(ButtonVariant::Submit)
                 .on_press(|s: &mut AppState, tx: &mut Tx| views::open_organ_dialog(s, tx))
-                .build(k),
-        );
+                .build(k)
+        }));
 
     let header = row()
         .w_full()
@@ -238,27 +232,36 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         body = body.child(
             col()
                 .w_full()
-                .py(56.0)
-                .gap(10.0)
+                .py(64.0)
+                .px(24.0)
+                .gap(12.0)
                 .items_center()
                 .radius(10.0)
                 .fill(k.c.surface_raised_base)
-                .child(style::glyph(&icons::ORGAN, 36.0, k.c.icon_faint))
+                .child(style::glyph(&icons::ORGAN, 40.0, k.c.icon_faint))
                 .child(
-                    text("No Hauptwerk organs found yet")
+                    text("No organs in your library yet")
                         .font(k.ty.body_medium)
                         .color(k.c.text_base),
                 )
-                .child(style::dim_text(
-                    k,
-                    format!(
-                        "Place unencrypted Hauptwerk sample sets in {}, add a folder, or drop an .Organ_Hauptwerk_xml file here.",
-                        style::shorten_home(&s.xdg.organs_dir())
-                    ),
-                )),
+                .child(
+                    style::dim_text(
+                        k,
+                        "Open an organ file, add a folder where you keep your organs, or drop an organ file onto this window.",
+                    )
+                    .align(rune::Align::Center)
+                    .max_w(440.0),
+                )
+                .child(el().h(4.0))
+                .child(
+                    Button::new("Open organ…")
+                        .variant(ButtonVariant::Submit)
+                        .on_press(|s: &mut AppState, tx: &mut Tx| views::open_organ_dialog(s, tx))
+                        .build(k),
+                ),
         );
     } else if matching.is_empty() {
-        body = body.child(style::dim_text(k, "No organs match your filter."));
+        body = body.child(style::dim_text(k, "No organs match your search."));
     } else {
         let mlen = matching.len();
         let rows: Vec<El> = matching
@@ -268,15 +271,6 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .collect();
         body = body.child(style::rows_box(k, rows));
     }
-
-    body = body.child(style::hint(
-        k,
-        format!(
-            "XDG organ library folder: {} · Config: {}",
-            style::shorten_home(&s.xdg.organs_dir()),
-            style::shorten_home(&s.xdg.config_file()),
-        ),
-    ));
 
     col()
         .key("library")

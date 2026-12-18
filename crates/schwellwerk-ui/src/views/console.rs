@@ -1,11 +1,16 @@
-//! Interactive organ console tab: combination pistons, two-path swell enclosures,
-//! causal mechanical tremulants, multi-perspective mixer, division stops/couplers,
-//! and docked QWERTY/mouse playable keyboard.
+//! Interactive organ console tab:
+//! - Presets bar (Set mode with clear guidance banner, 1–10 numbered presets, Clear all)
+//! - Expression pedals (with one-click "Assign pedal…") & Tremulants & Listening position
+//! - Division stop/coupler cards (with inline "Assign…" keyboard button per manual)
+//! - Clean collapsible On-screen keyboard dock.
 
-use crate::state::AppState;
+use crate::icons;
+use crate::state::{AppState, MidiLearnTarget};
 use crate::style;
 use rune::{Color, Cx, El, ScrollSpec, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Slider};
+use rune_kit::{
+    Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Kit, Slider,
+};
 use schwellwerk_core::OrganDefinition;
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
@@ -19,18 +24,18 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .gap(8.0)
             .child(style::dim_text(
                 k,
-                "No organ loaded. Open one from the Organs tab.",
+                "No organ loaded. Choose an organ from the Organs tab.",
             ));
     };
 
     let mut content = col().w_full().px(24.0).py(20.0).gap(18.0);
 
-    // 1. Combination pistons bar: User Generals (Set / Prev / Next / G1..G10 / GC) + Organ XML presets
+    // 1. Presets bar (user-saved 1–10 + Set + Clear all + optional organ presets)
     {
         let mut user_row = row().gap(6.0).flex_wrap().center_y();
         user_row = user_row
             .child(
-                text("Generals")
+                text("Presets")
                     .font(k.ty.text_small_medium)
                     .color(k.c.text_muted)
                     .pr(4.0),
@@ -55,7 +60,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                     .control_size(ControlSize::Small)
                     .on_press(|s: &mut AppState| s.step_general(-1))
                     .build(k)
-                    .key("gen-prev"),
+                    .key("gen-prev")
+                    .help("Previous saved preset"),
             )
             .child(
                 Button::new("›")
@@ -63,7 +69,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                     .control_size(ControlSize::Small)
                     .on_press(|s: &mut AppState| s.step_general(1))
                     .build(k)
-                    .key("gen-next"),
+                    .key("gen-next")
+                    .help("Next saved preset"),
             );
 
         for slot in 0..crate::config::USER_GENERAL_SLOTS {
@@ -73,11 +80,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 .get(slot)
                 .is_some_and(|c| c.is_some());
             let active = s.active_general_slot == Some(slot);
-            let label = if filled {
-                format!("G{}·", slot + 1)
-            } else {
-                format!("G{}", slot + 1)
-            };
+            let label = format!("{}", slot + 1);
             user_row = user_row.child(
                 Button::new(label)
                     .variant(if active {
@@ -94,23 +97,58 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             );
         }
 
-        user_row = user_row.child(
-            Button::new("GC")
-                .variant(ButtonVariant::Danger)
+        user_row = user_row
+            .child(el().grow(1.0))
+            .child(
+                Button::new("Clear all")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| s.general_cancel())
+                    .build(k)
+                    .key("gen-cancel")
+                    .help("Turn off all stops and couplers"),
+            )
+            .child(
+                Button::new(if s.show_screen_keyboard {
+                    "Hide keyboard"
+                } else {
+                    "On-screen keyboard"
+                })
+                .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press(|s: &mut AppState| s.general_cancel())
+                .on_press(|s: &mut AppState| {
+                    s.show_screen_keyboard = !s.show_screen_keyboard;
+                })
                 .build(k)
-                .key("gen-cancel"),
-        );
+                .key("toggle-screen-kb"),
+            );
 
         let mut card = col()
             .w_full()
             .px(14.0)
             .py(10.0)
-            .gap(8.0)
+            .gap(10.0)
             .radius(10.0)
             .fill(k.c.surface_raised_base)
             .child(user_row);
+
+        if s.combination_set_mode {
+            card = card.child(
+                Callout::info()
+                    .title("Save preset")
+                    .description(
+                        "Click a preset number (1–10) above to save your current stops and couplers.",
+                    )
+                    .action(
+                        Button::new("Cancel")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut AppState| s.combination_set_mode = false)
+                            .build(k),
+                    )
+                    .build(k),
+            );
+        }
 
         if !organ.combinations.is_empty() {
             let mut p_row = row().gap(6.0).flex_wrap().center_y();
@@ -123,7 +161,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             for combo in organ.combinations.iter().take(12) {
                 let cid = combo.id;
                 let variant = if combo.is_general_cancel {
-                    ButtonVariant::Danger
+                    ButtonVariant::Outline
                 } else {
                     ButtonVariant::Ghost
                 };
@@ -141,7 +179,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         content = content.child(card);
     }
 
-    // 2. Expression row: Enclosures (Dal Moro two-path swell boxes) + Causal Tremulants + Multi-Perspective Mixer
+    // 2. Expression pedals, Tremulants, and Listening position
     let has_enclosures = !organ.enclosures.is_empty();
     let has_tremulants = !organ.tremulants.is_empty();
     let has_perspectives = organ.perspective_names.len() > 1;
@@ -152,6 +190,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             let mut enc_rows = col().gap(10.0);
             for enc in &organ.enclosures {
                 let id = enc.id;
+                let enc_name = enc.name.clone();
                 let val = s.enclosure_value(id);
                 enc_rows = enc_rows.child(
                     row()
@@ -162,14 +201,14 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                             text(enc.name.clone())
                                 .font(k.ty.ui)
                                 .color(k.c.text_base)
-                                .min_w(90.0)
+                                .min_w(86.0)
                                 .truncate(),
                         )
                         .child(
                             Slider::new(format!("enc-sl-{id}"), val)
                                 .range(0.0..=1.0)
                                 .step(0.01)
-                                .width(150.0)
+                                .width(144.0)
                                 .on_change(move |s: &mut AppState, v: f32, _committed: bool| {
                                     s.set_enclosure(id, v)
                                 })
@@ -179,7 +218,20 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                             text(format!("{:.0}%", val * 100.0))
                                 .font(k.ty.text_xsmall)
                                 .color(k.c.text_muted)
-                                .min_w(36.0),
+                                .min_w(34.0),
+                        )
+                        .child(
+                            IconButton::new(&icons::MIDI)
+                                .control_size(ControlSize::Small)
+                                .variant(IconButtonVariant::GhostMuted)
+                                .help(format!("Assign expression pedal to {enc_name}"))
+                                .on_press(move |s: &mut AppState| {
+                                    s.open_midi_sheet(
+                                        MidiLearnTarget::Enclosure(id),
+                                        enc_name.clone(),
+                                    )
+                                })
+                                .build(k),
                         ),
                 );
             }
@@ -191,7 +243,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                     .radius(10.0)
                     .fill(k.c.surface_raised_base)
                     .child(
-                        text("Enclosures (two-path swell box)")
+                        text("Expression")
                             .font(k.ty.text_small_medium)
                             .color(k.c.text_muted),
                     )
@@ -301,7 +353,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                     .radius(10.0)
                     .fill(k.c.surface_raised_base)
                     .child(
-                        text("Perspective Mixer")
+                        text("Listening position")
                             .font(k.ty.text_small_medium)
                             .color(k.c.text_muted),
                     )
@@ -316,6 +368,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let mut divisions = row().w_full().gap(14.0).items_start().flex_wrap();
     for manual in &organ.manuals {
         let mid = manual.id;
+        let mname = manual.name.clone();
         let stops: Vec<_> = organ
             .stops
             .iter()
@@ -330,7 +383,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             continue;
         }
 
-        let is_active = s.active_manual == mid;
+        let is_active = s.show_screen_keyboard && s.active_manual == mid;
         let mut items = col().gap(4.0);
         for st in stops {
             let sid = st.id;
@@ -360,7 +413,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         divisions = divisions.child(
             col()
                 .key(format!("c-div-{mid}"))
-                .w(232.0)
+                .w(238.0)
                 .px(12.0)
                 .py(12.0)
                 .gap(8.0)
@@ -379,9 +432,6 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                         .w_full()
                         .center_y()
                         .gap(6.0)
-                        .role("button")
-                        .focusable(true)
-                        .on_press(move |s: &mut AppState| s.active_manual = mid)
                         .child(
                             text(manual.name.clone())
                                 .font(k.ty.ui_medium)
@@ -391,9 +441,20 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                                     k.c.text_base
                                 })
                                 .grow(1.0)
-                                .truncate(),
+                                .truncate()
+                                .role("button")
+                                .on_press(move |s: &mut AppState| s.active_manual = mid),
                         )
-                        .children(is_active.then(|| style::badge(k, "Keys", k.c.text_accent))),
+                        .child(
+                            IconButton::new(&icons::MIDI)
+                                .control_size(ControlSize::Small)
+                                .variant(IconButtonVariant::GhostMuted)
+                                .help(format!("Assign keyboard to {mname}"))
+                                .on_press(move |s: &mut AppState| {
+                                    s.open_midi_sheet(MidiLearnTarget::Manual(mid), mname.clone())
+                                })
+                                .build(k),
+                        ),
                 )
                 .child(items),
         );
@@ -414,7 +475,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 .scroll(ScrollSpec::default())
                 .child(content),
         )
-        .child(keyboard_dock(s, k, organ))
+        .children(s.show_screen_keyboard.then(|| keyboard_dock(s, k, organ)))
 }
 
 fn switch_chip(
@@ -568,12 +629,12 @@ fn keyboard_dock(s: &AppState, k: &Kit, organ: &OrganDefinition) -> El {
                 .child(manual_tabs)
                 .child(el().grow(1.0))
                 .child(
-                    text(format!("Octave C{} · A–K toggle · Z/X shift", s.keyboard_octave))
+                    text(format!("Octave {} · Press A–K to play", s.keyboard_octave))
                         .font(k.ty.text_xsmall)
                         .color(k.c.text_muted),
                 )
                 .child(
-                    Button::new("− Oct")
+                    Button::new("Lower")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press(|s: &mut AppState| {
@@ -582,7 +643,7 @@ fn keyboard_dock(s: &AppState, k: &Kit, organ: &OrganDefinition) -> El {
                         .build(k),
                 )
                 .child(
-                    Button::new("+ Oct")
+                    Button::new("Higher")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press(|s: &mut AppState| {

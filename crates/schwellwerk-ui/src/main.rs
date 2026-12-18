@@ -49,6 +49,25 @@ fn qwerty_semitone(c: char) -> Option<u8> {
 }
 
 fn on_key(s: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if event.key == Key::Escape {
+        if s.midi_sheet.is_some() {
+            s.close_midi_sheet();
+            return true;
+        }
+        if s.combination_set_mode {
+            s.combination_set_mode = false;
+            return true;
+        }
+        if s.session.is_some() {
+            s.panic_all_notes_off();
+            return true;
+        }
+    }
+
+    if s.midi_sheet.is_some() {
+        return false;
+    }
+
     if event.mods.cmd || event.mods.ctrl {
         if event.is_command('o') {
             views::open_organ_dialog(s, tx);
