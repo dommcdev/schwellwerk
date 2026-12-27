@@ -1339,6 +1339,7 @@ impl AppState {
         self.config.room_early_level = controls.early_level.clamp(0.0, 1.5);
         self.config.room_decay_scale = controls.decay_scale.clamp(0.4, 1.8);
         self.config.room_warmth = controls.warmth.clamp(0.0, 1.0);
+        self.config.room_pre_delay_ms = controls.pre_delay_ms.clamp(0.0, 80.0);
         if let Some(sess) = &self.session {
             sess.controller.set_room_controls(self.config.room_controls());
         }
@@ -1363,6 +1364,17 @@ impl AppState {
         if let Some(sess) = &self.session {
             sess.controller
                 .set_touch_sensitivity(self.config.touch_sensitivity);
+        }
+        if persist {
+            self.save_config();
+        }
+    }
+
+    pub fn set_temperature_delta_c(&mut self, delta_c: f32, persist: bool) {
+        self.config.temperature_delta_c = delta_c.clamp(-10.0, 10.0);
+        if let Some(sess) = &self.session {
+            sess.controller
+                .set_temperature_delta_c(self.config.temperature_delta_c);
         }
         if persist {
             self.save_config();
@@ -1660,6 +1672,7 @@ fn load_organ_worker(path: &Path, cfg: &AppConfig) -> Result<LoadedOrganResult, 
             master_gain_db: cfg.master_gain_db,
             natural_variation: cfg.natural_variation,
             touch_sensitivity: cfg.touch_sensitivity,
+            temperature_delta_c: cfg.temperature_delta_c,
             ..Default::default()
         },
     );

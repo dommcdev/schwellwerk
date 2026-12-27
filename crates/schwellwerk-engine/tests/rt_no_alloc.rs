@@ -268,6 +268,7 @@ fn audio_callback_zero_alloc_and_hybrid_streaming_matches_resident() {
         early_level: 0.9,
         decay_scale: 1.2,
         warmth: 0.65,
+        pre_delay_ms: 18.0,
     });
     for _ in 0..20 {
         rt_eng.render_block(&mut l64, &mut r64);

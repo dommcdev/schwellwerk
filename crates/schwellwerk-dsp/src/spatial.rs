@@ -487,6 +487,8 @@ pub struct RoomControls {
     pub decay_scale: f32,
     /// High-frequency warmth/absorption (`0.0` = bright stone, `0.5` = natural, `1.0` = warm wood).
     pub warmth: f32,
+    /// Extra pre-delay before late reverberation onset (`0.0..=80.0` ms, default `0.0`).
+    pub pre_delay_ms: f32,
 }
 
 impl Default for RoomControls {
@@ -496,15 +498,19 @@ impl Default for RoomControls {
             early_level: 1.0,
             decay_scale: 1.0,
             warmth: 0.5,
+            pre_delay_ms: 0.0,
         }
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 struct EarlyTap {
-    delay_samples: usize,
+    delay_l: usize,
+    delay_r: usize,
     gain_l: f32,
     gain_r: f32,
+    /// Input stereo channel preference (`0.0` = left facade, `0.5` = center/stereo, `1.0` = right facade).
+    src_pan: f32,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -575,24 +581,35 @@ impl SpatialRoomEngine {
 
         // 6 first-order mirror images (left/right walls, front/back walls, floor/ceiling)
         // plus 2 second-order gallery side reflections for rich 10–50 ms early energy.
-        let images: [([f32; 3], f32); 8] = [
-            ([-w - sx, sy, sz], 0.78),      // Left wall
-            ([w - sx, sy, sz], 0.78),       // Right wall
-            ([sx, -l - sy, sz], 0.74),      // Rear organ wall
-            ([sx, l - sy, sz], 0.70),       // Distant nave wall
-            ([sx, sy, -sz], 0.72),          // Floor
-            ([sx, sy, 2.0 * h - sz], 0.76), // Vault ceiling
-            ([-w - sx, -l - sy, sz], 0.56), // Rear-left corner
-            ([w - sx, -l - sy, sz], 0.56),  // Rear-right corner
+        // Ear spacing ±0.09 m computes authentic binaural ITD (0..0.52 ms) per reflection!
+        const EAR_HALF_M: f32 = 0.09;
+        let dist_to = |ax: f32, ay: f32, az: f32, ear_dx: f32| {
+            ((ax - (lx + ear_dx)).powi(2) + (ay - ly).powi(2) + (az - lz).powi(2))
+                .sqrt()
+                .max(0.5)
+        };
+        let images: [([f32; 3], f32, f32); 8] = [
+            ([-w - sx, sy, sz], 0.78, 0.15),      // Left wall (fed primarily by left facade)
+            ([w - sx, sy, sz], 0.78, 0.85),       // Right wall (fed primarily by right facade)
+            ([sx, -l - sy, sz], 0.74, 0.50),      // Rear organ wall
+            ([sx, l - sy, sz], 0.70, 0.50),       // Distant nave wall
+            ([sx, sy, -sz], 0.72, 0.50),          // Floor
+            ([sx, sy, 2.0 * h - sz], 0.76, 0.50), // Vault ceiling
+            ([-w - sx, -l - sy, sz], 0.56, 0.25), // Rear-left corner
+            ([w - sx, -l - sy, sz], 0.56, 0.75),  // Rear-right corner
         ];
 
         let mut er_taps = Vec::with_capacity(images.len());
-        let mut max_delay = 64usize;
-        for ([ix, iy, iz], refl) in images {
+        // Reserve room for up to 80 ms extra pre-delay in the early-reflection ring buffer!
+        let max_predelay = (0.085 * sr).ceil() as usize;
+        let mut max_delay = 64usize + max_predelay;
+        for ([ix, iy, iz], refl, src_pan) in images {
             let d = dist(ix, iy, iz);
-            let rel_delay_s = ((d - d_direct).max(0.002)) / SOUND_SPEED_M_S;
-            let delay_samples = (rel_delay_s * sr).round() as usize;
-            max_delay = max_delay.max(delay_samples + 4);
+            let dl = dist_to(ix, iy, iz, -EAR_HALF_M);
+            let dr = dist_to(ix, iy, iz, EAR_HALF_M);
+            let delay_l = (((dl - d_direct).max(0.002)) / SOUND_SPEED_M_S * sr).round() as usize;
+            let delay_r = (((dr - d_direct).max(0.002)) / SOUND_SPEED_M_S * sr).round() as usize;
+            max_delay = max_delay.max(delay_l.max(delay_r) + max_predelay + 8);
 
             // Inverse-distance spreading relative to direct sound + wall reflection factor.
             let atten = refl * (d_direct / d).clamp(0.12, 0.95);
@@ -604,9 +621,11 @@ impl SpatialRoomEngine {
             let gain_l = atten * angle.cos();
             let gain_r = atten * angle.sin();
             er_taps.push(EarlyTap {
-                delay_samples,
+                delay_l,
+                delay_r,
                 gain_l,
                 gain_r,
+                src_pan,
             });
         }
 
@@ -677,6 +696,7 @@ impl SpatialRoomEngine {
         controls.early_level = controls.early_level.clamp(0.0, 1.5);
         controls.decay_scale = controls.decay_scale.clamp(0.4, 1.8);
         controls.warmth = controls.warmth.clamp(0.0, 1.0);
+        controls.pre_delay_ms = controls.pre_delay_ms.clamp(0.0, 80.0);
         self.controls = controls;
 
         // Recompute FDN decay gains & HF damping in-place (0 alloc).
@@ -730,6 +750,9 @@ impl SpatialRoomEngine {
             .min(out_l.len())
             .min(out_r.len());
         let er_mask = self.er_buf_l.len() - 1;
+        let pre_delay_samples = ((self.controls.pre_delay_ms.clamp(0.0, 80.0) * 0.001)
+            * self.sample_rate)
+            .round() as usize;
         let dc_a = (-TAU * 18.0 / self.sample_rate).exp();
 
         for i in 0..n {
@@ -744,13 +767,20 @@ impl SpatialRoomEngine {
             self.er_buf_l[self.er_write] = er_in_l;
             self.er_buf_r[self.er_write] = er_in_r;
 
+            // Binaural ITD early reflections preserving left/right pipe-facade separation!
             let mut er_out_l = 0.0_f32;
             let mut er_out_r = 0.0_f32;
             for tap in &self.er_taps {
-                let r_idx = (self.er_write + self.er_buf_l.len() - tap.delay_samples) & er_mask;
-                let mono = 0.5 * (self.er_buf_l[r_idx] + self.er_buf_r[r_idx]);
-                er_out_l += mono * tap.gain_l;
-                er_out_r += mono * tap.gain_r;
+                let r_l = (self.er_write + self.er_buf_l.len() - (tap.delay_l + pre_delay_samples))
+                    & er_mask;
+                let r_r = (self.er_write + self.er_buf_r.len() - (tap.delay_r + pre_delay_samples))
+                    & er_mask;
+                let w_r = tap.src_pan;
+                let w_l = 1.0 - w_r;
+                let src_l = w_l * self.er_buf_l[r_l] + w_r * self.er_buf_r[r_l];
+                let src_r = w_l * self.er_buf_l[r_r] + w_r * self.er_buf_r[r_r];
+                er_out_l += src_l * tap.gain_l;
+                er_out_r += src_r * tap.gain_r;
             }
             self.er_write = (self.er_write + 1) & er_mask;
 

@@ -652,8 +652,16 @@ impl OrganEngine {
             let r1 = ((self.next_rng() >> 11) as f64 / ((1u64 << 53) as f64)) * 2.0 - 1.0;
             let r2 = ((self.next_rng() >> 11) as f64 / ((1u64 << 53) as f64)) * 2.0 - 1.0;
             let r3 = (self.next_rng() >> 11) as f64 / ((1u64 << 53) as f64);
+            // Deterministic per-physical-pipe hand-tuning offset (±0.5 c * var) so multi-stop
+            // choruses (8' + 4' + 2' + Mixture) shimmer naturally instead of phase-cancelling.
+            let pipe_hash = ((pipe_id.rank as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ (pipe_id.index as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                .wrapping_mul(0x94D0_49BB_1331_11EB);
+            let static_hand_tune = (((pipe_hash >> 11) as f64 / ((1u64 << 53) as f64)) * 2.0 - 1.0)
+                * 0.50
+                * var_amt as f64;
             let p_cents = if allow_pitch_var {
-                r1 * 0.40 * var_amt as f64
+                r1 * 0.35 * var_amt as f64 + static_hand_tune
             } else {
                 0.0
             };

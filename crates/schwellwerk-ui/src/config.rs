@@ -144,6 +144,7 @@ pub struct AppConfig {
     pub allow_wet_wind_pitch_mod: bool,
     pub natural_variation: f32,
     pub touch_sensitivity: f32,
+    pub temperature_delta_c: f32,
     pub eq_low_db: f32,
     pub eq_mid_db: f32,
     pub eq_high_db: f32,
@@ -154,6 +155,7 @@ pub struct AppConfig {
     pub room_early_level: f32,
     pub room_decay_scale: f32,
     pub room_warmth: f32,
+    pub room_pre_delay_ms: f32,
     pub custom_ir_path: Option<PathBuf>,
     pub temperament: String,
     pub reference_a4_hz: f64,
@@ -179,6 +181,7 @@ impl Default for AppConfig {
             allow_wet_wind_pitch_mod: false,
             natural_variation: 0.35,
             touch_sensitivity: 0.0,
+            temperature_delta_c: 0.0,
             eq_low_db: 0.0,
             eq_mid_db: 0.0,
             eq_high_db: 0.0,
@@ -187,6 +190,7 @@ impl Default for AppConfig {
             room_early_level: 1.0,
             room_decay_scale: 1.0,
             room_warmth: 0.5,
+            room_pre_delay_ms: 0.0,
             custom_ir_path: None,
             temperament: "original".into(),
             reference_a4_hz: 440.0,
@@ -205,6 +209,7 @@ impl AppConfig {
             early_level: self.room_early_level,
             decay_scale: self.room_decay_scale,
             warmth: self.room_warmth,
+            pre_delay_ms: self.room_pre_delay_ms,
         }
     }
 

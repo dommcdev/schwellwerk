@@ -882,6 +882,27 @@ fn acoustics_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
                                         .color(k.c.text_base)
                                         .min_w(44.0),
                                 );
+                            let predelay_ctrl = row()
+                                .gap(8.0)
+                                .center_y()
+                                .child(
+                                    Slider::new("room-predelay", rc.pre_delay_ms)
+                                        .range(0.0..=80.0)
+                                        .step(2.0)
+                                        .width(150.0)
+                                        .on_change(|s: &mut AppState, v: f32, committed: bool| {
+                                            let mut c = s.config.room_controls();
+                                            c.pre_delay_ms = v;
+                                            s.set_room_controls(c, committed);
+                                        })
+                                        .build(k),
+                                )
+                                .child(
+                                    text(format!("{:.0} ms", rc.pre_delay_ms))
+                                        .font(k.ty.ui_medium)
+                                        .color(k.c.text_base)
+                                        .min_w(48.0),
+                                );
                             rows.push(r_of(
                                 k,
                                 "Reverb length",
@@ -899,6 +920,12 @@ fn acoustics_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
                                 "Early reflections",
                                 early_ctrl,
                                 "early reflections clarity presence",
+                            ));
+                            rows.push(r_of(
+                                k,
+                                "Pre-delay",
+                                predelay_ctrl,
+                                "reverb pre-delay clarity speech attack",
                             ));
                         }
                     }
@@ -972,6 +999,31 @@ fn acoustics_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
                         .min_w(52.0),
                 );
 
+            let temp_c = s.config.temperature_delta_c;
+            let temp_c_ctrl = row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    Slider::new("room-temp-c", temp_c)
+                        .range(-5.0..=5.0)
+                        .step(0.5)
+                        .width(150.0)
+                        .on_change(|s: &mut AppState, v: f32, committed: bool| {
+                            s.set_temperature_delta_c(v, committed)
+                        })
+                        .build(k),
+                )
+                .child(
+                    text(if temp_c.abs() < 0.05 {
+                        "Reference".to_owned()
+                    } else {
+                        format!("{:+.1} °C", temp_c)
+                    })
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base)
+                    .min_w(64.0),
+                );
+
             vec![
                 Group::new(
                     "Room & speaker EQ",
@@ -979,6 +1031,13 @@ fn acoustics_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
                         r_of(k, "Pedal bass (85 Hz)", eq_low_ctrl, "eq bass low 16 32 pedal"),
                         r_of(k, "Chorus presence (900 Hz)", eq_mid_ctrl, "eq mid presence"),
                         r_of(k, "Brilliance (4.2 kHz)", eq_high_ctrl, "eq high treble brilliance"),
+                        r_sub(
+                            k,
+                            "Church temperature drift",
+                            "Models real flue (+3 c/°C) vs. reed (+0.3 c/°C) thermal pitch drift.",
+                            temp_c_ctrl,
+                            "temperature celsius winter summer drift flue reed pitch",
+                        ),
                     ],
                 ),
                 Group::new(

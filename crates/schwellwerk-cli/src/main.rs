@@ -14,6 +14,7 @@ use schwellwerk_engine::{
     list_midi_input_ports,
 };
 use schwellwerk_formats::import_organ;
+use schwellwerk_formats::midi::{MidiTrackMsg, parse_midi_file};
 use schwellwerk_formats::wav::{read_wav, write_wav_pcm24};
 use serde::Serialize;
 use std::env;
@@ -28,9 +29,10 @@ fn usage() {
   schwellwerk-cli bench-wind
   schwellwerk-cli bench-swell
   schwellwerk-cli bench-room
-  schwellwerk-cli bench-stream <organ.Organ_Hauptwerk_xml> [block_frames]
-  schwellwerk-cli render-demo <organ.Organ_Hauptwerk_xml> <output.wav>
-  schwellwerk-cli ab-kit <organ.Organ_Hauptwerk_xml> <out_dir> [seed]
+  schwellwerk-cli bench-stream <organ.Organ_Hauptwerk_xml|organ.organ> [block_frames]
+  schwellwerk-cli render-demo <organ.Organ_Hauptwerk_xml|organ.organ> <output.wav>
+  schwellwerk-cli render-midi <organ.Organ_Hauptwerk_xml|organ.organ> <song.mid> <output.wav>
+  schwellwerk-cli ab-kit <organ.Organ_Hauptwerk_xml|organ.organ> <out_dir> [seed]
   schwellwerk-cli devices"
     );
 }
@@ -1036,6 +1038,130 @@ fn cmd_ab_kit(
     Ok(())
 }
 
+fn cmd_render_midi(
+    odf_path: &Path,
+    midi_path: &Path,
+    out_wav: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let t0 = Instant::now();
+    let (organ, _) = import_organ(odf_path)?;
+    let song = parse_midi_file(midi_path)?;
+    let mut bank = SampleBank::with_policy(LoadPolicy::HybridStream {
+        attack_preload_ms: 400,
+        release_preload_ms: 300,
+    });
+    bank.load_all_ranks(&organ)?;
+    let load_s = t0.elapsed().as_secs_f64();
+
+    let sr = 48_000u32;
+    let mut engine = OrganEngine::new(
+        organ.clone(),
+        bank,
+        EngineConfig {
+            sample_rate: sr,
+            sync_streaming: true,
+            enable_wind_model: true,
+            ..Default::default()
+        },
+    );
+
+    // Engage a balanced default registration if none are engaged by default.
+    if !organ.stops.iter().any(|s| s.default_engaged) {
+        for m in &organ.manuals {
+            for st in organ
+                .stops
+                .iter()
+                .filter(|s| s.manual_id == m.id && !s.mappings.is_empty())
+                .take(3)
+            {
+                engine.set_stop(st.id, true);
+            }
+        }
+    }
+
+    // Build sequential MIDI channel -> manual map.
+    let mut ch_to_manual = [1u16; 16];
+    let mut ordered: Vec<u16> = organ
+        .manuals
+        .iter()
+        .map(|m| m.id)
+        .filter(|&id| id != 0)
+        .collect();
+    if organ.manuals.iter().any(|m| m.id == 0) {
+        ordered.push(0);
+    }
+    if !ordered.is_empty() {
+        for (ch, slot) in ch_to_manual.iter_mut().enumerate() {
+            *slot = ordered.get(ch).copied().unwrap_or(ordered[0]);
+        }
+    }
+
+    let total_secs = song.duration_secs + 4.0;
+    let total_frames = (total_secs * sr as f64).ceil() as usize;
+    let block = 128usize;
+    let mut out = Vec::with_capacity(total_frames * 2);
+    let mut bl = vec![0.0_f32; block];
+    let mut br = vec![0.0_f32; block];
+
+    let render_t0 = Instant::now();
+    let mut ev_idx = 0usize;
+    let mut frame_pos = 0usize;
+    while frame_pos < total_frames {
+        let cur_secs = frame_pos as f64 / sr as f64;
+        while ev_idx < song.events.len() && song.events[ev_idx].time_secs <= cur_secs {
+            match song.events[ev_idx].msg {
+                MidiTrackMsg::NoteOn {
+                    channel,
+                    note,
+                    velocity,
+                } => {
+                    let mid = ch_to_manual[(channel as usize) & 15];
+                    engine.key_down(1, mid, note, velocity);
+                }
+                MidiTrackMsg::NoteOff { channel, note } => {
+                    let mid = ch_to_manual[(channel as usize) & 15];
+                    engine.key_up(1, mid, note);
+                }
+                MidiTrackMsg::ControlChange { cc: 7 | 11, value, .. } => {
+                    if let Some(enc) = organ.enclosures.first() {
+                        engine.set_enclosure(1, enc.id, value as f32 / 127.0);
+                    }
+                }
+                _ => {}
+            }
+            ev_idx += 1;
+        }
+        let n = (total_frames - frame_pos).min(block);
+        engine.render_block(&mut bl[..n], &mut br[..n]);
+        for i in 0..n {
+            out.push(bl[i]);
+            out.push(br[i]);
+        }
+        frame_pos += n;
+    }
+    let render_s = render_t0.elapsed().as_secs_f64();
+    write_wav_pcm24(out_wav, sr, 2, &out)?;
+
+    println!(
+        "Rendered '{}' on {} ({:.1} s audio) in {:.2} s ({:.1}x RT, load {:.2} s) -> {}",
+        song.name,
+        organ.metadata.name,
+        total_secs,
+        render_s,
+        total_secs / render_s.max(1e-6),
+        load_s,
+        out_wav.display()
+    );
+    println!(
+        "Peak: {:.4} | Peak voices: {} | Mean release NCC: {:.4} | Underruns: {}",
+        engine.metrics.peak_output_abs,
+        engine.metrics.peak_voices,
+        engine.metrics.mean_release_ncc(),
+        engine.metrics.stream_underruns
+    );
+    Ok(())
+}
+
 fn cmd_devices() {
     println!("=== Audio Output Devices ===");
     for (i, d) in list_audio_output_devices().iter().enumerate() {
@@ -1087,6 +1213,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         "render-demo" if args.len() >= 4 => {
             cmd_render_demo(Path::new(&args[2]), Path::new(&args[3]))
+        }
+        "render-midi" if args.len() >= 5 => {
+            cmd_render_midi(Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4]))
         }
         "ab-kit" if args.len() >= 4 => {
             let seed = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(42);
