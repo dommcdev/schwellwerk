@@ -31,7 +31,7 @@ fn usage() {
   schwellwerk-cli bench-room
   schwellwerk-cli bench-stream <organ.Organ_Hauptwerk_xml|organ.organ> [block_frames]
   schwellwerk-cli render-demo <organ.Organ_Hauptwerk_xml|organ.organ> <output.wav>
-  schwellwerk-cli render-midi <organ.Organ_Hauptwerk_xml|organ.organ> <song.mid> <output.wav>
+  schwellwerk-cli render-midi <organ.Organ_Hauptwerk_xml|organ.organ> <song.mid> <output.wav> [--stops id1,id2,...] [--pedal-first]
   schwellwerk-cli ab-kit <organ.Organ_Hauptwerk_xml|organ.organ> <out_dir> [seed]
   schwellwerk-cli devices"
     );
@@ -1042,6 +1042,8 @@ fn cmd_render_midi(
     odf_path: &Path,
     midi_path: &Path,
     out_wav: &Path,
+    stop_filter: Option<&[String]>,
+    pedal_first: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
     let (organ, _) = import_organ(odf_path)?;
@@ -1065,8 +1067,38 @@ fn cmd_render_midi(
         },
     );
 
-    // Engage a balanced default registration if none are engaged by default.
-    if !organ.stops.iter().any(|s| s.default_engaged) {
+    if let Some(filters) = stop_filter {
+        // Disengage all first, then engage matching stops (by numeric ID or substring).
+        for st in &organ.stops {
+            engine.set_stop(st.id, false);
+        }
+        let mut engaged = Vec::new();
+        for f in filters {
+            let fl = f.trim().to_lowercase();
+            if fl.is_empty() {
+                continue;
+            }
+            if let Ok(id) = fl.parse::<u16>() {
+                if let Some(st) = organ.stops.iter().find(|s| s.id == id) {
+                    engine.set_stop(st.id, true);
+                    engaged.push(format!("[{}] {}", st.id, st.name));
+                    continue;
+                }
+            }
+            if let Some(st) = organ
+                .stops
+                .iter()
+                .find(|s| s.name.to_lowercase().contains(&fl))
+            {
+                engine.set_stop(st.id, true);
+                engaged.push(format!("[{}] {}", st.id, st.name));
+            } else {
+                eprintln!("Warning: stop filter '{f}' matched no stop");
+            }
+        }
+        println!("Engaged {} stops: {}", engaged.len(), engaged.join(", "));
+    } else if !organ.stops.iter().any(|s| s.default_engaged) {
+        // Engage a balanced default registration if none are engaged by default.
         for m in &organ.manuals {
             for st in organ
                 .stops
@@ -1081,13 +1113,12 @@ fn cmd_render_midi(
 
     // Build sequential MIDI channel -> manual map.
     let mut ch_to_manual = [1u16; 16];
-    let mut ordered: Vec<u16> = organ
-        .manuals
-        .iter()
-        .map(|m| m.id)
-        .filter(|&id| id != 0)
-        .collect();
-    if organ.manuals.iter().any(|m| m.id == 0) {
+    let mut ordered: Vec<u16> = Vec::new();
+    if pedal_first && organ.manuals.iter().any(|m| m.id == 0) {
+        ordered.push(0);
+    }
+    ordered.extend(organ.manuals.iter().map(|m| m.id).filter(|&id| id != 0));
+    if !pedal_first && organ.manuals.iter().any(|m| m.id == 0) {
         ordered.push(0);
     }
     if !ordered.is_empty() {
@@ -1096,7 +1127,7 @@ fn cmd_render_midi(
         }
     }
 
-    let total_secs = song.duration_secs + 4.0;
+    let total_secs = song.duration_secs + 5.5;
     let total_frames = (total_secs * sr as f64).ceil() as usize;
     let block = 128usize;
     let mut out = Vec::with_capacity(total_frames * 2);
@@ -1215,7 +1246,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cmd_render_demo(Path::new(&args[2]), Path::new(&args[3]))
         }
         "render-midi" if args.len() >= 5 => {
-            cmd_render_midi(Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4]))
+            let mut stop_filter: Option<Vec<String>> = None;
+            let mut pedal_first = false;
+            let mut i = 5;
+            while i < args.len() {
+                if args[i] == "--stops" && i + 1 < args.len() {
+                    stop_filter = Some(args[i + 1].split(',').map(|s| s.to_string()).collect());
+                    i += 2;
+                } else if args[i] == "--pedal-first" {
+                    pedal_first = true;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            cmd_render_midi(
+                Path::new(&args[2]),
+                Path::new(&args[3]),
+                Path::new(&args[4]),
+                stop_filter.as_deref(),
+                pedal_first,
+            )
         }
         "ab-kit" if args.len() >= 4 => {
             let seed = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(42);
