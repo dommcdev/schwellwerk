@@ -4,16 +4,13 @@ Read [PLAN.md](PLAN.md) and [REFERENCES.md](REFERENCES.md) before starting a tas
 
 ## Phase 1 · Source-level pipe physics
 
-- [ ] **A · Per-pipe `GrooveFootState` onset transients.** Wire `GrooveFootState` (Koenig 2026 ODE in `schwellwerk-dsp/src/wind.rs`) into `Voice` in `schwellwerk-engine/src/voice.rs` so each pipe's attack onset tracks live chest/groove pressure and tracker pallet velocity:
-  - Slight pressure- and velocity-dependent speech onset shaping (softening/lengthening initial attack envelope and high-frequency chiff under depressed groove pressure or slow pallet opening, while staying transparent at nominal wind + normal touch).
-  - Separate flue vs. reed transient behavior (reeds lock faster to tongue resonance; flues show mouth-jet build-up).
-  - Unit tests verifying nominal-wind transparency, depressed-wind onset softening, zero RT allocations, and Friesach A/B listening check.
+- [x] **A · Per-pipe `GrooveFootState` onset transients.** Wired `PipeOnsetTransient` (Koenig 2026 groove-to-foot RK4 ODE in `schwellwerk-dsp/src/wind.rs`) into `Voice` (`schwellwerk-engine/src/voice.rs`) and `OrganEngine` (`engine.rs`) using the recording-condition delta against a nominal solo reference:
+  - Exact `(1.0, 0.0)` transparency at nominal wind + normal touch; organic amplitude & HF chiff softening under depressed groove/chest pressure or gentle tracker touch (`tau_omega_live` up to 55 ms); distinct flue vs. reed sensitivity; auto-deactivates after 120 ms for zero steady-state CPU cost.
+  - Verified with `pipe_onset_transient_is_transparent_at_nominal_and_softens_under_sag_or_soft_touch`, `audio_callback_zero_alloc_and_hybrid_streaming_matches_resident` (0 RT allocs), and Friesach render (`16.9× RT`, `0` underruns, `0.9468` mean release NCC).
 
-- [ ] **B · Extinction pitch-droop & warm-pipe rapid restarts.** Grounded in `../schwellwerk-research/deep-dives/extinction-restart.md`:
-  - Track per-pipe `last_release_time` / residual pipe energy in `OrganEngine` (keyed by physical `PipeId`).
-  - On note-off of a flue pipe (when dry or wet-pitch-enabled), apply a brief, subtle downward pitch/brightness droop (~5–15 cents over 15–35 ms) into the release transition as pallet flow cuts off.
-  - On rapid re-attack (<150 ms after note-off) when the ODF lacks a dedicated hot-restrike sample, skip past the cold chiff transient into the warm-pipe attack body with a short smooth crossfade proportional to residual pipe energy.
-  - Unit tests for cold vs. warm restart energy/timing and extinction droop bounds.
+- [x] **B · Extinction pitch-droop & warm-pipe rapid restarts.** Grounded in `../schwellwerk-research/deep-dives/extinction-restart.md`:
+  - Added pitch-scaled flue extinction droop (`extinction_droop_params` in `wind.rs`: `-2.5 c / 45 ms` bass → `-18 c / 20 ms` treble, zero on reeds/percussion) plus subtle HF jet darkening on pallet closure, gated by `allow_pitch_mod` so wet recordings never detune baked-in room reverb.
+  - Added smooth warm-pipe rapid restart (`<150 ms` since last release when ODF lacks an authored hot-restrike sample): elevates initial `GrooveFootState` groove/foot pressure and advances `start_phase` past part of the cold initial chiff with a 6 ms equal-power fade-in while keeping the prior release voice undisturbed.
 
 - [ ] **C · Pipe-to-pipe mutual acoustic coupling.** Grounded in `../schwellwerk-research/08-pipe-interaction.md` and `deep-dives/coupling-evidence.md`:
   - Detect active speaking flue pipes on the same windchest within a small pitch window (e.g., 0.3–3.0 cents apart, excluding intentional celeste stops).

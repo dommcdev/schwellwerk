@@ -25,7 +25,8 @@ use schwellwerk_dsp::spatial::{PartitionedConvolver, RoomControls, RoomPreset, S
 use schwellwerk_dsp::temperament::Temperament;
 use schwellwerk_dsp::tremulant::{TremulantParams, TremulantState};
 use schwellwerk_dsp::wind::{
-    WindBranchParams, WindDeltaTracker, pipe_wind_response, slider_groove_rel_delta,
+    NOMINAL_PALLET_TAU_S, PipeOnsetTransient, WindBranchParams, WindDeltaTracker,
+    extinction_droop_params, pipe_wind_response, slider_groove_rel_delta,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -683,13 +684,13 @@ impl OrganEngine {
             + 0.40 * ((self.next_rng() >> 11) as f64 / ((1u64 << 53) as f64)))
             * std::f64::consts::TAU;
         let touch = self.config.touch_sensitivity.clamp(0.0, 1.0);
-        let onset_ramp_frames = if touch > 1e-3 && pipe_family == PipeFamily::Flue && velocity < 110
-        {
-            let softness = ((110 - velocity) as f32 / 110.0) * touch;
-            let ramp_ms = 8.0 + softness * 38.0;
-            ((ramp_ms * 0.001) * self.config.sample_rate as f32).round() as u32
+        // Live pallet opening time `tau_omega_live_s` for Koenig (2026) GrooveFootState:
+        // nominal ~15 ms at standard touch, smoothly lengthened up to ~55 ms on gentle key presses.
+        let tau_omega_live_s = if touch > 1e-3 && pipe_family == PipeFamily::Flue && velocity < 110 {
+            let softness = ((110 - velocity) as f64 / 110.0) * touch as f64;
+            NOMINAL_PALLET_TAU_S + softness * 0.040
         } else {
-            0
+            NOMINAL_PALLET_TAU_S
         };
         let var_amt = self.config.natural_variation.clamp(0.0, 1.0);
         let allow_pitch_var = self.organ.metadata.acoustics != AcousticsKind::Wet
@@ -726,9 +727,9 @@ impl OrganEngine {
 
         // Collect per-layer start parameters into a fixed stack array (max 8 Hauptwerk perspectives)
         // -> ZERO heap allocation!
-        // (layer_idx, attack_id, base_ratio, gain, needs_stream, res_end, total_frames, start_phase, rec_detune, loop_idx)
-        let mut to_start: [(u8, SampleId, f64, f32, bool, usize, usize, f64, f64, usize); 8] =
-            [(0, SampleId(0), 1.0, 1.0, false, 0, 0, 0.0, 0.0, 0); 8];
+        // (layer_idx, attack_id, base_ratio, gain, needs_stream, res_end, total_frames, start_phase, rec_detune, loop_idx, warm_fade_frames, warmth)
+        let mut to_start: [(u8, SampleId, f64, f32, bool, usize, usize, f64, f64, usize, usize, f32); 8] =
+            [(0, SampleId(0), 1.0, 1.0, false, 0, 0, 0.0, 0.0, 0, 0, 0.0); 8];
         let mut count = 0usize;
 
         if let Some(loaded) = self.samples.get(pipe_id) {
@@ -763,6 +764,39 @@ impl OrganEngine {
                 } else {
                     loop_seed % attack.loops.len()
                 };
+
+                // Warm-pipe rapid restart (`extinction-restart.md`):
+                // If this pipe was released < 150 ms ago and the ODF did NOT provide a dedicated
+                // hot-restrike sample, residual groove/pipe energy softens & skips part of the cold chiff.
+                let has_authored_hot = attack.max_time_since_last_release_ms.is_some();
+                let warmth = if !has_authored_hot && pipe_family == PipeFamily::Flue {
+                    ms_since_release
+                        .filter(|&ms| ms < 150)
+                        .map(|ms| (1.0 - ms as f32 / 150.0).clamp(0.0, 1.0))
+                        .unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                let mut start_phase = attack.attack_start_frame as f64;
+                let mut warm_fade_frames = 0usize;
+                if warmth > 0.05 {
+                    if let Some(lp) = attack.loops.get(loop_idx) {
+                        let pre_loop = (lp.start as usize).saturating_sub(attack.attack_start_frame);
+                        if pre_loop > 1024 {
+                            let max_skip = ((0.022 * attack.sample_rate as f64) as usize)
+                                .min((pre_loop as f64 * 0.35) as usize)
+                                .min(pre_loop.saturating_sub(512));
+                            let skip = (max_skip as f32 * warmth).round() as usize;
+                            if skip > 32 {
+                                start_phase += skip as f64;
+                                warm_fade_frames =
+                                    ((0.006 * self.config.sample_rate as f32).round() as usize)
+                                        .max(32);
+                            }
+                        }
+                    }
+                }
+
                 to_start[count] = (
                     layer.layer_index,
                     attack_id,
@@ -771,9 +805,11 @@ impl OrganEngine {
                     needs_stream,
                     attack.resident_end_frame(),
                     attack.total_frames,
-                    attack.attack_start_frame as f64,
+                    start_phase,
                     rec_detune,
                     loop_idx,
+                    warm_fade_frames,
+                    warmth,
                 );
                 count += 1;
             }
@@ -790,6 +826,8 @@ impl OrganEngine {
             start_phase,
             rec_detune,
             loop_idx,
+            warm_fade_frames,
+            warmth,
         ) in &to_start[..count]
         {
             let stream = if needs_stream {
@@ -801,6 +839,13 @@ impl OrganEngine {
             } else {
                 None
             };
+            let onset_transient = PipeOnsetTransient::new(
+                pipe_midi,
+                pipe_family == PipeFamily::Reed,
+                pipe_family == PipeFamily::Percussion,
+                tau_omega_live_s,
+                warmth,
+            );
             let slot = self.allocate_voice_slot();
             self.voices[slot].start_sustain(
                 pipe_id,
@@ -814,7 +859,8 @@ impl OrganEngine {
                 rec_detune,
                 loop_idx,
                 delay_frames,
-                onset_ramp_frames,
+                onset_transient,
+                warm_fade_frames,
                 wander_phase,
                 wander_rate_rad_s,
                 attack_id,
@@ -963,6 +1009,11 @@ impl OrganEngine {
 
             self.voices[sus_idx].begin_fade_out(xfade_frames, alignment.linear_fade_blend);
 
+            let (droop_cents, droop_tau_s) = extinction_droop_params(
+                pipe_midi,
+                pipe_family == PipeFamily::Reed,
+                pipe_family == PipeFamily::Percussion,
+            );
             let rel_slot = self.allocate_voice_slot();
             let start_phase = (cue + alignment.offset_frames) as f64;
             self.voices[rel_slot].start_release(
@@ -983,6 +1034,8 @@ impl OrganEngine {
                 pan_r,
                 xfade_frames,
                 alignment.linear_fade_blend,
+                droop_cents,
+                droop_tau_s,
             );
         }
     }
@@ -1126,8 +1179,8 @@ impl OrganEngine {
                     continue;
                 }
 
-                // Physically-grounded per-pipe wind response: separate Flue vs Reed vs Percussion
-                // and include slider-chest shared-groove restriction when multiple stops share a key!
+                // Physically-grounded per-pipe wind response: separate Flue vs Reed vs Percussion,
+                // slider-chest shared-groove restriction, and Koenig (2026) GrooveFootState onset!
                 let (wind_pitch_cents, wind_amp, wind_bright_db) = if self.config.enable_wind_model
                     && v.kind == VoiceKind::Sustain
                 {
@@ -1135,13 +1188,34 @@ impl OrganEngine {
                     let groove_dp = slider_groove_rel_delta(total_g_key, v.pipe_conductance);
                     let total_rel_dp =
                         (chest_rel_dp + groove_dp) * self.config.wind_strength.clamp(0.0, 2.5) as f64;
-                    pipe_wind_response(
+                    let (p_c, a_m, b_db) = pipe_wind_response(
                         v.pipe_family == PipeFamily::Reed,
                         v.pipe_family == PipeFamily::Percussion,
                         total_rel_dp,
-                    )
+                    );
+                    let (onset_a, onset_b) = if v.onset_transient.active {
+                        v.onset_transient.step_block(block_dt, total_rel_dp)
+                    } else {
+                        (1.0, 0.0)
+                    };
+                    (p_c, a_m * onset_a, b_db + onset_b)
                 } else {
                     (0.0, 1.0, 0.0)
+                };
+
+                // Flue-pipe extinction droop on pallet closure (`extinction-restart.md`):
+                // gated by `allow_pitch_mod` so wet recordings never detune their room reverb!
+                let (ext_droop_cents, ext_bright_db) = if v.kind == VoiceKind::Release
+                    && allow_pitch_mod
+                    && v.extinction_tau_s > 0.0
+                    && v.extinction_droop_cents < -0.1
+                {
+                    v.extinction_elapsed_s += block_dt as f32;
+                    let frac = (1.0 - (-v.extinction_elapsed_s / v.extinction_tau_s).exp())
+                        .clamp(0.0, 1.0);
+                    (v.extinction_droop_cents as f64 * frac as f64, -1.5 * frac)
+                } else {
+                    (0.0, 0.0)
                 };
 
                 // Live per-rank & per-pipe voicing override (gain, tuning, brightness tilt).
@@ -1173,7 +1247,7 @@ impl OrganEngine {
                     };
                 }
                 if allow_pitch_mod {
-                    total_cents += wind_pitch_cents;
+                    total_cents += wind_pitch_cents + ext_droop_cents;
                     if v.kind == VoiceKind::Sustain && self.config.natural_variation > 1e-4 {
                         v.wander_phase =
                             (v.wander_phase + v.wander_rate_rad_s * block_dt) % std::f64::consts::TAU;
@@ -1200,7 +1274,7 @@ impl OrganEngine {
                 };
 
                 let total_amp = wind_amp * wc_trem_amp * persp_g * rv_gain;
-                let total_brightness_db = wind_bright_db + rv.brightness_db;
+                let total_brightness_db = wind_bright_db + ext_bright_db + rv.brightness_db;
 
                 let apply_spatial_pan =
                     use_room || self.organ.metadata.acoustics != AcousticsKind::Wet;

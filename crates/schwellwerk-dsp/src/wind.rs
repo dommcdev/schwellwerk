@@ -610,6 +610,181 @@ pub fn validate_against_koenig_2026(sigma: f64, tau_omega_ms: f64) -> KoenigVali
     }
 }
 
+/// Nominal reference pallet opening time `tau_omega_ref` (s) corresponding to
+/// how a typical solo pipe sample was recorded (Woolley 2006 / Koenig 2026).
+pub const NOMINAL_PALLET_TAU_S: f64 = 0.015;
+
+/// Per-voice Koenig (2026) groove-and-foot onset transient tracker.
+///
+/// Follows the recording-condition delta principle (`00-first-experiment.md`):
+/// compares a live `GrooveFootState` (driven by live pallet opening time `tau_omega_live`,
+/// optional warm-pipe residual pressure, and live chest/groove pressure `P_live`)
+/// against a nominal solo-recording reference `GrooveFootState`.
+///
+/// - At nominal wind (`chest_rel_dp == 0`), normal touch (`tau_live == NOMINAL_PALLET_TAU_S`),
+///   and cold start (`warmth == 0`), the live and reference trajectories are identical,
+///   returning `(1.0, 0.0)` with zero coloration.
+/// - Under depressed wind pressure or soft tracker touch (`tau_live > tau_ref`),
+///   `pf_live(t)` lags behind `pf_ref(t)` during the first ~15–70 ms, organically softening
+///   initial chiff amplitude and high-frequency bite before converging back to `(1.0, 0.0)`.
+/// - Automatically deactivates after 120 ms so steady sustain costs zero CPU.
+#[derive(Debug, Clone, Copy)]
+pub struct PipeOnsetTransient {
+    pub active: bool,
+    live: GrooveFootState,
+    reference: GrooveFootState,
+    elapsed_s: f64,
+    is_reed: bool,
+    is_percussion: bool,
+}
+
+impl Default for PipeOnsetTransient {
+    fn default() -> Self {
+        let p = GrooveFootParams::identify_from_measurements(
+            850.0,
+            800.0,
+            520.0,
+            0.010,
+            2.5e-4,
+            0.6e-4,
+            0.85,
+            NOMINAL_PALLET_TAU_S,
+        );
+        Self {
+            active: false,
+            live: GrooveFootState::new(p),
+            reference: GrooveFootState::new(p),
+            elapsed_s: 0.0,
+            is_reed: false,
+            is_percussion: false,
+        }
+    }
+}
+
+impl PipeOnsetTransient {
+    /// Construct a per-pipe onset transient calibrated to `pipe_midi` using Koenig (2026)
+    /// geometric cavity volumes (`GrooveFootParams::koenig_volumes_m3`).
+    pub fn new(
+        pipe_midi: u8,
+        is_reed: bool,
+        is_percussion: bool,
+        tau_omega_live_s: f64,
+        initial_warmth: f32,
+    ) -> Self {
+        if is_percussion {
+            return Self {
+                active: false,
+                is_percussion: true,
+                ..Self::default()
+            };
+        }
+        let f1_hz = 440.0 * 2.0_f64.powf((pipe_midi as f64 - 69.0) / 12.0);
+        let (vg_m3, vf_m3) = GrooveFootParams::koenig_volumes_m3(f1_hz);
+        // Pitch-scaled groove rise time (~6 ms treble -> ~18 ms bass) from Koenig Table 1.
+        let prt_g_s = (0.011 * (440.0 / f1_hz.clamp(32.0, 4200.0)).powf(0.18)).clamp(0.005, 0.022);
+        let tau_live = tau_omega_live_s.clamp(0.003, 0.075);
+
+        let ref_params = GrooveFootParams::identify_from_measurements(
+            850.0,
+            800.0,
+            520.0,
+            prt_g_s,
+            vg_m3,
+            vf_m3,
+            0.85,
+            NOMINAL_PALLET_TAU_S,
+        );
+        let mut live_params = ref_params;
+        live_params.tau_omega_s = tau_live;
+
+        let mut live = GrooveFootState::new(live_params);
+        let warmth = initial_warmth.clamp(0.0, 1.0) as f64;
+        if warmth > 1e-3 {
+            // Residual groove & pipe-foot pressure from a recent note-off (<150 ms).
+            live.pg_bar = 0.45 * warmth;
+            live.pf_bar = 0.35 * warmth;
+        }
+
+        Self {
+            active: true,
+            live,
+            reference: GrooveFootState::new(ref_params),
+            elapsed_s: 0.0,
+            is_reed,
+            is_percussion,
+        }
+    }
+
+    /// Advance the onset ODE by `block_dt_s` seconds and return `(amp_mul, brightness_db)`
+    /// relative to the nominal solo-recorded attack.
+    #[inline]
+    pub fn step_block(&mut self, block_dt_s: f64, chest_rel_dp: f64) -> (f32, f32) {
+        if !self.active || self.is_percussion {
+            return (1.0, 0.0);
+        }
+        // Sub-step RK4 at <= 0.5 ms so stiff treble foot cavities stay unconditionally stable.
+        let steps = ((block_dt_s / 0.0005).ceil() as usize).clamp(1, 32);
+        let sub_dt = block_dt_s / steps as f64;
+        let mut t = self.elapsed_s;
+        for _ in 0..steps {
+            self.live.step_rk4(sub_dt, t);
+            self.reference.step_rk4(sub_dt, t);
+            t += sub_dt;
+        }
+        self.elapsed_s = t;
+
+        // Deactivate cleanly after 120 ms (well past both groove and foot settling).
+        if self.elapsed_s >= 0.120 {
+            self.active = false;
+            return (1.0, 0.0);
+        }
+
+        // Scale live foot pressure by instantaneous chest/groove deviation (1 + rel_dp).
+        let p_scale = (1.0 + chest_rel_dp.clamp(-0.30, 0.25)).max(0.5);
+        let pf_live = self.live.pf_bar * p_scale;
+        let pf_ref = self.reference.pf_bar;
+
+        // Avoid dividing by near-zero in the first <1 ms before pressure starts rising.
+        if pf_ref < 0.02 && pf_live < 0.02 {
+            return (1.0, 0.0);
+        }
+        let ratio = ((pf_live + 0.015) / (pf_ref + 0.015)).clamp(0.15, 1.35);
+        let sqrt_r = ratio.sqrt() as f32;
+
+        // Smoothly taper transient delta to zero over 85..120 ms so handoff to steady-state
+        // wind response is C^1 continuous with no step.
+        let fade = if self.elapsed_s > 0.085 {
+            ((0.120 - self.elapsed_s) / 0.035).clamp(0.0, 1.0) as f32
+        } else {
+            1.0
+        };
+
+        // Reeds lock faster to tongue resonance, so their onset amplitude/brightness shifts
+        // are roughly half as sensitive to foot-pressure lag as labial flues.
+        let sens = if self.is_reed { 0.45 } else { 1.0 };
+        let amp_mul = (1.0 + (sqrt_r - 1.0) * sens * fade).clamp(0.35, 1.12);
+        let bright_db = ((sqrt_r - 1.0) * 7.5 * sens * fade).clamp(-4.5, 2.0);
+        (amp_mul, bright_db)
+    }
+}
+
+/// Physical flue-pipe extinction pitch droop `(max_droop_cents, drain_tau_s)` when
+/// a pallet closes and residual groove pressure drains (`extinction-restart.md`).
+///
+/// Small treble flues (<1 ft) drain faster and droop more than large bass pipes;
+/// reeds and percussion return `(0.0, 0.0)`.
+#[inline]
+pub fn extinction_droop_params(pipe_midi: u8, is_reed: bool, is_percussion: bool) -> (f32, f32) {
+    if is_reed || is_percussion {
+        return (0.0, 0.0);
+    }
+    // Normalized pitch register 0.0 (C2 / 36) -> 1.0 (C6 / 84+)
+    let reg = ((pipe_midi as f32 - 36.0) / 48.0).clamp(0.0, 1.25);
+    let max_droop_cents = -(2.5 + 14.0 * reg * reg).clamp(2.5, 22.0);
+    let drain_tau_s = (0.045 - 0.025 * reg.min(1.0)).clamp(0.018, 0.045);
+    (max_droop_cents, drain_tau_s)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -724,5 +899,49 @@ mod tests {
         assert_eq!(slider_groove_rel_delta(solo_g, solo_g), 0.0);
         let chord_groove = slider_groove_rel_delta(solo_g * 5.0, solo_g);
         assert!(chord_groove < -0.01 && chord_groove > -0.15);
+    }
+
+    #[test]
+    fn pipe_onset_transient_is_transparent_at_nominal_and_softens_under_sag_or_soft_touch() {
+        let block_dt = 128.0 / 48_000.0;
+
+        // 1. Nominal wind + normal pallet speed + cold start => exact unity (1.0, 0.0).
+        let mut nom = PipeOnsetTransient::new(60, false, false, NOMINAL_PALLET_TAU_S, 0.0);
+        for _ in 0..50 {
+            let (a, b) = nom.step_block(block_dt, 0.0);
+            assert!((a - 1.0).abs() < 1e-5, "nominal onset must be transparent, got amp={a}");
+            assert!(b.abs() < 1e-4, "nominal onset must be transparent, got bright={b}");
+        }
+        assert!(!nom.active, "onset transient should deactivate after 120 ms");
+
+        // 2. Soft tracker touch (slower pallet opening: 45 ms) softens initial attack & chiff.
+        let mut soft = PipeOnsetTransient::new(60, false, false, 0.045, 0.0);
+        let mut min_amp = 1.0_f32;
+        let mut min_bright = 0.0_f32;
+        for _ in 0..50 {
+            let (a, b) = soft.step_block(block_dt, 0.0);
+            min_amp = min_amp.min(a);
+            min_bright = min_bright.min(b);
+        }
+        assert!(min_amp < 0.85, "soft touch should soften onset amp, got {min_amp}");
+        assert!(min_bright < -1.0, "soft touch should soften initial chiff brightness, got {min_bright}");
+        assert!(!soft.active);
+
+        // 3. Depressed chest wind (-12%) during attack also softens onset.
+        let mut sag = PipeOnsetTransient::new(60, false, false, NOMINAL_PALLET_TAU_S, 0.0);
+        let (a_sag, b_sag) = sag.step_block(0.010, -0.12);
+        assert!(a_sag < 0.98 && b_sag < -0.15, "depressed wind should soften onset: a={a_sag}, b={b_sag}");
+
+        // 4. Warm-pipe rapid restart starts with elevated foot pressure (> 1.0 ratio initially).
+        let mut warm = PipeOnsetTransient::new(60, false, false, NOMINAL_PALLET_TAU_S, 0.8);
+        let (a_warm, _) = warm.step_block(0.004, 0.0);
+        assert!(a_warm > 1.01, "warm restart should build faster than cold ref: a={a_warm}");
+
+        // 5. Extinction droop scales with pipe length and is zero for reeds/percussion.
+        let (bass_c, bass_tau) = extinction_droop_params(36, false, false);
+        let (treble_c, treble_tau) = extinction_droop_params(84, false, false);
+        assert!(treble_c < bass_c && treble_tau < bass_tau);
+        assert_eq!(extinction_droop_params(60, true, false), (0.0, 0.0));
+        assert_eq!(extinction_droop_params(60, false, true), (0.0, 0.0));
     }
 }

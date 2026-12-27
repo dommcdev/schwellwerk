@@ -11,6 +11,7 @@ use schwellwerk_core::{PipeFamily, PipeId, WindchestId};
 use schwellwerk_dsp::flush_denormal;
 use schwellwerk_dsp::release_align::adaptive_crossfade_gains;
 use schwellwerk_dsp::resampler::{ResamplerQuality, SincResamplerBank};
+use schwellwerk_dsp::wind::PipeOnsetTransient;
 
 /// Number of recent rendered stereo frames retained by every sustain voice for
 /// instant multichannel cross-correlation release alignment at note-off.
@@ -56,9 +57,12 @@ pub struct Voice {
     pub loop_index: usize,
     /// Mechanical tracker/action onset delay countdown in output frames (shared across layers).
     pub delay_frames: u32,
-    /// Tracker-action velocity onset ramp length in frames (`0` = instant full attack;
-    /// `> 0` when touch sensitivity softens a gentle key press's pallet-opening transient).
-    pub onset_ramp_frames: u32,
+    /// Per-pipe Koenig (2026) groove-to-foot pneumatic onset transient ODE state.
+    pub onset_transient: PipeOnsetTransient,
+    /// Physical flue-pipe extinction droop on pallet closure (`extinction-restart.md`).
+    pub extinction_droop_cents: f32,
+    pub extinction_tau_s: f32,
+    pub extinction_elapsed_s: f32,
     /// Slow thermal/turbulence pitch wander phase & rate (rad/s), phase-locked across perspectives.
     pub wander_phase: f64,
     pub wander_rate_rad_s: f64,
@@ -111,7 +115,10 @@ impl Default for Voice {
             recorded_detune_cents: 0.0,
             loop_index: 0,
             delay_frames: 0,
-            onset_ramp_frames: 0,
+            onset_transient: PipeOnsetTransient::default(),
+            extinction_droop_cents: 0.0,
+            extinction_tau_s: 0.0,
+            extinction_elapsed_s: 0.0,
             wander_phase: 0.0,
             wander_rate_rad_s: 3.0,
             tilt_lp_l: 0.0,
@@ -152,7 +159,8 @@ impl Voice {
         recorded_detune_cents: f64,
         loop_index: usize,
         delay_frames: u32,
-        onset_ramp_frames: u32,
+        onset_transient: PipeOnsetTransient,
+        warm_fade_in_frames: usize,
         wander_phase: f64,
         wander_rate_rad_s: f64,
         sample_id: SampleId,
@@ -176,7 +184,10 @@ impl Voice {
         self.recorded_detune_cents = recorded_detune_cents;
         self.loop_index = loop_index;
         self.delay_frames = delay_frames;
-        self.onset_ramp_frames = onset_ramp_frames;
+        self.onset_transient = onset_transient;
+        self.extinction_droop_cents = 0.0;
+        self.extinction_tau_s = 0.0;
+        self.extinction_elapsed_s = 0.0;
         self.wander_phase = wander_phase;
         self.wander_rate_rad_s = wander_rate_rad_s;
         self.tilt_lp_l = 0.0;
@@ -192,9 +203,9 @@ impl Voice {
         self.pan_r = pan_r;
         self.age_frames = 0;
         self.fade_pos = 0;
-        self.fade_len = 0;
-        self.fade_in = false;
-        self.fade_linear_blend = 1.0;
+        self.fade_len = warm_fade_in_frames;
+        self.fade_in = warm_fade_in_frames > 0;
+        self.fade_linear_blend = 0.0;
         self.tail_ring.fill(0.0);
         self.tail_write_frame = 0;
         self.tail_valid_frames = 0;
@@ -220,6 +231,8 @@ impl Voice {
         pan_r: f32,
         crossfade_frames: usize,
         linear_fade_blend: f32,
+        extinction_droop_cents: f32,
+        extinction_tau_s: f32,
     ) {
         self.active = true;
         self.kind = VoiceKind::Release;
@@ -233,7 +246,10 @@ impl Voice {
         self.recorded_detune_cents = recorded_detune_cents;
         self.loop_index = 0;
         self.delay_frames = 0;
-        self.onset_ramp_frames = 0;
+        self.onset_transient.active = false;
+        self.extinction_droop_cents = extinction_droop_cents;
+        self.extinction_tau_s = extinction_tau_s;
+        self.extinction_elapsed_s = 0.0;
         self.tilt_lp_l = 0.0;
         self.tilt_lp_r = 0.0;
         self.prev_amp_mod = 1.0;
@@ -528,14 +544,6 @@ impl Voice {
                         break;
                     }
                 }
-            }
-
-            // Optional tracker-action touch-sensitive onset envelope (shapes pallet opening
-            // on soft key presses without altering steady-state sustain volume).
-            if self.onset_ramp_frames > 0 && self.age_frames < self.onset_ramp_frames as u64 {
-                let u = (self.age_frames as f32 / self.onset_ramp_frames as f32).clamp(0.0, 1.0);
-                // Smooth convex pallet opening curve starting at 0.30 -> 1.0
-                env *= 0.30 + 0.70 * (u * (2.0 - u));
             }
 
             // Optional release-tail shortening (allows drying out wet sample sets cleanly
