@@ -402,13 +402,18 @@ impl AppState {
                                 .controller
                                 .set_transpose_semitones(self.transpose_semitones);
 
-                            // Auto-connect saved keyboards, or all detected keyboards on first run.
+                            // Auto-connect saved keyboards, or all detected keyboards on first run
+                            // (persisting the initial list so disconnecting a port sticks).
                             if !self.config.midi_ports.is_empty() {
                                 for port in &self.config.midi_ports {
                                     let _ = session.connect_midi_port(Some(port));
                                 }
                             } else {
                                 let _ = session.connect_midi_port(None);
+                                let initial = session.connected_midi_ports();
+                                if !initial.is_empty() {
+                                    self.config.midi_ports = initial;
+                                }
                             }
                             self.connected_midi = session.connected_midi_ports();
                             self.show_screen_keyboard = self.connected_midi.is_empty();
@@ -427,6 +432,13 @@ impl AppState {
                                 &loaded.path,
                                 &loaded.organ.metadata.name,
                             );
+                            // Restore saved perspective mixer levels for this organ.
+                            self.perspective_gains = [1.0; 8];
+                            for (idx, &g) in self.user_memory.perspective_gains.iter().take(8).enumerate() {
+                                let clamped = g.clamp(0.0, 2.0);
+                                self.perspective_gains[idx] = clamped;
+                                session.controller.set_perspective_gain(idx as u8, clamped);
+                            }
 
                             self.config.touch_organ(
                                 &loaded.path,
@@ -628,15 +640,20 @@ impl AppState {
                         sheet.feedback = Some(format!(
                             "Detected pedal on {dev} (range {min_v}–{max_v}, now {last_v}). Press Done when finished."
                         ));
-                        self.upsert_enclosure_binding(MidiEnclosureBinding {
-                            enclosure_id: eid,
-                            device_name: Some(dev),
-                            channel: Some(ch),
-                            cc,
-                            min_cc: min_v,
-                            max_cc: max_v,
-                            reversed: existing_rev,
-                        });
+                        // Update live in memory during sweep; persisted once when sheet closes/stops
+                        // (avoids thrashing config.json at 30 Hz while rocking the pedal).
+                        self.upsert_enclosure_binding_live(
+                            MidiEnclosureBinding {
+                                enclosure_id: eid,
+                                device_name: Some(dev),
+                                channel: Some(ch),
+                                cc,
+                                min_cc: min_v,
+                                max_cc: max_v,
+                                reversed: existing_rev,
+                            },
+                            false,
+                        );
                     }
                 }
             }
@@ -646,6 +663,7 @@ impl AppState {
     // --- Console controls ---
 
     pub fn toggle_stop(&mut self, stop: StopId) {
+        self.active_general_slot = None;
         if let Some(sess) = &self.session {
             let on = sess.controller.is_stop_engaged(stop);
             sess.controller.set_stop(stop, !on);
@@ -659,6 +677,7 @@ impl AppState {
     }
 
     pub fn toggle_coupler(&mut self, coupler: CouplerId) {
+        self.active_general_slot = None;
         if let Some(sess) = &self.session {
             let on = sess.controller.is_coupler_engaged(coupler);
             sess.controller.set_coupler(coupler, !on);
@@ -699,14 +718,20 @@ impl AppState {
 
     pub fn set_perspective_gain(&mut self, layer: u8, gain: f32) {
         if (layer as usize) < self.perspective_gains.len() {
-            self.perspective_gains[layer as usize] = gain.clamp(0.0, 2.0);
+            let clamped = gain.clamp(0.0, 2.0);
+            self.perspective_gains[layer as usize] = clamped;
             if let Some(sess) = &self.session {
-                sess.controller.set_perspective_gain(layer, gain);
+                sess.controller.set_perspective_gain(layer, clamped);
+            }
+            self.user_memory.perspective_gains = self.perspective_gains.to_vec();
+            if let Some(path) = &self.organ_path {
+                let _ = self.user_memory.save_for_organ(&self.xdg, path);
             }
         }
     }
 
     pub fn recall_combination(&mut self, combo_id: u32) {
+        self.active_general_slot = None;
         if let Some(sess) = &self.session {
             sess.controller.recall_combination(combo_id);
         }
@@ -842,7 +867,14 @@ impl AppState {
     }
 
     pub fn close_midi_sheet(&mut self) {
+        let had_sweep = self
+            .midi_sheet
+            .as_ref()
+            .is_some_and(|s| matches!(s.mode, MidiLearnMode::PedalSweep { detected: Some(_), .. }));
         self.midi_sheet = None;
+        if had_sweep {
+            self.save_config();
+        }
     }
 
     pub fn start_sheet_any_key(&mut self) {
@@ -882,9 +914,16 @@ impl AppState {
     }
 
     pub fn cancel_sheet_listening(&mut self) {
+        let had_sweep = self
+            .midi_sheet
+            .as_ref()
+            .is_some_and(|s| matches!(s.mode, MidiLearnMode::PedalSweep { detected: Some(_), .. }));
         if let Some(sheet) = self.midi_sheet.as_mut() {
             sheet.mode = MidiLearnMode::Idle;
             sheet.feedback = None;
+        }
+        if had_sweep {
+            self.save_config();
         }
     }
 
@@ -901,6 +940,10 @@ impl AppState {
     }
 
     pub fn upsert_enclosure_binding(&mut self, binding: MidiEnclosureBinding) {
+        self.upsert_enclosure_binding_live(binding, true);
+    }
+
+    fn upsert_enclosure_binding_live(&mut self, binding: MidiEnclosureBinding, persist: bool) {
         self.config
             .midi_enclosure_bindings
             .retain(|b| b.enclosure_id != binding.enclosure_id);
@@ -909,7 +952,9 @@ impl AppState {
             sess.controller
                 .set_enclosure_bindings(self.config.midi_enclosure_bindings.clone());
         }
-        self.save_config();
+        if persist {
+            self.save_config();
+        }
     }
 
     pub fn clear_manual_binding(&mut self, manual_id: ManualId) {
@@ -990,10 +1035,43 @@ impl AppState {
     }
 
     pub fn set_custom_ir_path(&mut self, path: Option<PathBuf>) {
-        self.config.custom_ir_path = path;
+        self.config.custom_ir_path = path.clone();
         self.save_config();
-        if self.organ_path.is_some() {
-            self.audio_needs_apply = true;
+        let Some(sess) = &self.session else {
+            return;
+        };
+        match path {
+            Some(p) if p.is_file() => match schwellwerk_formats::wav::read_wav(&p) {
+                Ok(ir) if ir.num_frames() > 0 => {
+                    let ch = ir.channels.max(1) as usize;
+                    let n = ir.num_frames();
+                    let mut ir_l = Vec::with_capacity(n);
+                    let mut ir_r = Vec::with_capacity(n);
+                    for i in 0..n {
+                        ir_l.push(ir.samples[i * ch]);
+                        ir_r.push(if ch >= 2 { ir.samples[i * ch + 1] } else { ir.samples[i * ch] });
+                    }
+                    sess.controller.set_custom_ir(&ir_l, &ir_r);
+                    let label = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Custom IR")
+                        .to_owned();
+                    self.active_custom_ir_label = Some(label.clone());
+                    self.status_message = Some(format!("Loaded room recording: {label}"));
+                    self.error_message = None;
+                }
+                Ok(_) => {
+                    self.error_message = Some("Selected room recording WAV is empty.".into());
+                }
+                Err(e) => {
+                    self.error_message = Some(format!("Could not load room WAV: {e}"));
+                }
+            },
+            _ => {
+                self.active_custom_ir_label = None;
+                sess.controller.set_room_preset(self.config.room_preset);
+            }
         }
     }
 

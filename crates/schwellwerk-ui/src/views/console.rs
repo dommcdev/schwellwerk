@@ -158,7 +158,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                     .color(k.c.text_faint)
                     .pr(4.0),
             );
-            for combo in organ.combinations.iter().take(12) {
+            for combo in &organ.combinations {
                 let cid = combo.id;
                 let variant = if combo.is_general_cancel {
                     ButtonVariant::Outline

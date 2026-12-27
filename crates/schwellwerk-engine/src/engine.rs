@@ -113,11 +113,25 @@ pub struct OrganEngine {
     streams: StreamPool,
     resampler: Arc<SincResamplerBank>,
     voices: Vec<Voice>,
+    /// Compact list of active indices into `voices` (pre-allocated to `max_voices`, zero alloc).
+    active_voices: Vec<usize>,
     wind_branches: BTreeMap<WindchestId, WindDeltaTracker>,
+    /// Previous block's combined wind+tremulant amp multiplier per windchest (for click-free ramping).
+    prev_wc_amp_mod: Vec<f32>,
     enclosures: BTreeMap<EnclosureId, SwellBoxProcessor>,
     tremulants: BTreeMap<TremulantId, TremulantState>,
-    room: SpatialRoomEngine,
-    custom_convolver: Option<PartitionedConvolver>,
+    /// Pre-allocated per-pipe last release timestamp (output frames) for hot-restrike attack selection.
+    last_release_frame: std::collections::HashMap<PipeId, u64>,
+    total_rendered_frames: u64,
+    /// Deterministic xorshift64 PRNG for multi-loop selection (zero alloc, RT-safe).
+    rng_state: u64,
+    /// Pre-allocated room engines so switching presets on the RT thread is strictly zero-alloc.
+    /// Index 0 = St. Jakobus Ilmenau, Index 1 = Romantic Cathedral.
+    room_presets: [SpatialRoomEngine; 2],
+    active_room_preset: usize,
+    custom_convolver: Option<Box<PartitionedConvolver>>,
+    /// Half-width (metres) of the organ's 3-D pipe facade X-span for subtle spatial panning.
+    facade_half_width_m: f32,
     /// Per-perspective mixer gains (`0.0..=2.0`, indexed by `layer_index 0..8`).
     pub perspective_gains: [f32; 8],
     /// Reusable per-windchest scratch buffers (zero allocation in `render_block`).
@@ -138,6 +152,7 @@ impl OrganEngine {
         let console = ConsoleState::from_organ(&organ);
         let mut voices = Vec::with_capacity(config.max_voices);
         voices.resize_with(config.max_voices, Voice::default);
+        let active_voices = Vec::with_capacity(config.max_voices);
 
         let shared_samples: Arc<[Arc<crate::sample_bank::LoadedSample>]> =
             samples.all_samples().to_vec().into();
@@ -207,7 +222,23 @@ impl OrganEngine {
             tremulants.insert(tr.id, st);
         }
 
-        let room = SpatialRoomEngine::new(config.sample_rate as f32, RoomPreset::st_jakobus_ilmenau());
+        let room_presets = [
+            SpatialRoomEngine::new(config.sample_rate as f32, RoomPreset::st_jakobus_ilmenau()),
+            SpatialRoomEngine::new(config.sample_rate as f32, RoomPreset::romantic_cathedral()),
+        ];
+
+        let prev_wc_amp_mod = vec![1.0_f32; organ.windchests.len().max(1)];
+        let mut last_release_frame = std::collections::HashMap::new();
+        let mut max_abs_x = 0.0_f32;
+        for r in &organ.ranks {
+            for p in &r.pipes {
+                last_release_frame.insert(p.id, 0u64);
+                if let Some([x, _, _]) = p.position_m {
+                    max_abs_x = max_abs_x.max(x.abs());
+                }
+            }
+        }
+        let facade_half_width_m = if max_abs_x > 0.25 { max_abs_x } else { 4.0 };
 
         Self {
             organ,
@@ -222,11 +253,18 @@ impl OrganEngine {
             streams,
             resampler: Arc::new(SincResamplerBank::new()),
             voices,
+            active_voices,
             wind_branches,
+            prev_wc_amp_mod,
             enclosures,
             tremulants,
-            room,
+            last_release_frame,
+            total_rendered_frames: 0,
+            rng_state: 0x517C_C1B7_2722_0A95,
+            room_presets,
+            active_room_preset: 0,
             custom_convolver: None,
+            facade_half_width_m,
             perspective_gains: [1.0; 8],
             scratch_l: vec![0.0; 2048],
             scratch_r: vec![0.0; 2048],
@@ -267,14 +305,77 @@ impl OrganEngine {
         self.apply_actions(&actions);
     }
 
+    /// Reconfigure sample-rate-dependent DSP state (enclosures & room engines).
+    /// Must be called off the real-time audio thread (e.g. before starting a `cpal` stream).
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        if self.config.sample_rate == sample_rate {
+            return;
+        }
+        self.config.sample_rate = sample_rate;
+        for enc in &self.organ.enclosures {
+            let cur_pos = self
+                .enclosures
+                .get(&enc.id)
+                .map(|e| e.current_position())
+                .unwrap_or(enc.default_position);
+            let hf_db = enc.high_shelf_attenuation_db.unwrap_or(-20.0);
+            let hf_hz = enc.high_shelf_hz.unwrap_or(840.0);
+            self.enclosures.insert(
+                enc.id,
+                SwellBoxProcessor::new(
+                    sample_rate as f32,
+                    enc.min_amplitude.max(0.05),
+                    hf_db,
+                    hf_hz,
+                    cur_pos,
+                ),
+            );
+        }
+        self.room_presets = [
+            SpatialRoomEngine::new(sample_rate as f32, RoomPreset::st_jakobus_ilmenau()),
+            SpatialRoomEngine::new(sample_rate as f32, RoomPreset::romantic_cathedral()),
+        ];
+    }
+
     pub fn set_room_preset(&mut self, preset: RoomPreset) {
-        self.room = SpatialRoomEngine::new(self.config.sample_rate as f32, preset);
+        self.room_presets[self.active_room_preset] =
+            SpatialRoomEngine::new(self.config.sample_rate as f32, preset);
         self.custom_convolver = None;
+    }
+
+    /// Allocation-free RT-safe room preset selection:
+    /// `0` = Off (dry/organ's own recording), `1` = St. Jakobus Ilmenau, `2` = Romantic Cathedral.
+    #[inline]
+    pub fn select_room_preset(&mut self, idx: u8) {
+        match idx {
+            0 => self.config.enable_room_engine = false,
+            1 => {
+                self.active_room_preset = 0;
+                self.config.enable_room_engine = true;
+            }
+            _ => {
+                self.active_room_preset = 1;
+                self.config.enable_room_engine = true;
+            }
+        }
     }
 
     /// Load a custom stereo WAV room impulse response into the partitioned FFT convolver.
     pub fn set_custom_ir(&mut self, ir_left: &[f32], ir_right: &[f32]) {
-        self.custom_convolver = Some(PartitionedConvolver::from_stereo_ir(ir_left, ir_right, 256));
+        self.custom_convolver = Some(Box::new(PartitionedConvolver::from_stereo_ir(
+            ir_left, ir_right, 256,
+        )));
+    }
+
+    /// Swap a pre-built custom IR convolver on the RT thread (zero allocation; returns the
+    /// old convolver so the caller can drop it off the RT thread).
+    #[inline]
+    pub fn swap_custom_convolver(
+        &mut self,
+        next: Option<Box<PartitionedConvolver>>,
+    ) -> Option<Box<PartitionedConvolver>> {
+        self.config.enable_room_engine = next.is_some();
+        std::mem::replace(&mut self.custom_convolver, next)
     }
 
     pub fn key_down(&mut self, device: DeviceId, manual: ManualId, midi_note: u8, velocity: u8) {
@@ -299,13 +400,19 @@ impl OrganEngine {
         self.apply_actions(&actions);
     }
 
-    pub fn all_notes_off(&mut self) {
+    /// Allocation-free RT-safe panic: smoothly fades out all active voices without
+    /// touching `self.console` (used by the live audio thread where `ConsoleRouter` owns console state).
+    pub fn all_notes_off_voices(&mut self) {
         let fade = ((0.020 * self.config.sample_rate as f32) as usize).max(64);
         for v in &mut self.voices {
             if v.active && (v.fade_len == 0 || v.fade_in) {
                 v.begin_fade_out(fade, 0.5);
             }
         }
+    }
+
+    pub fn all_notes_off(&mut self) {
+        self.all_notes_off_voices();
         self.console = ConsoleState::from_organ(&self.organ);
     }
 
@@ -342,16 +449,27 @@ impl OrganEngine {
 
     fn allocate_voice_slot(&mut self) -> usize {
         if let Some(idx) = self.voices.iter().position(|v| !v.active) {
+            if !self.active_voices.contains(&idx) {
+                self.active_voices.push(idx);
+            }
             return idx;
         }
-        // Energy-aware stealing: steal the oldest release voice first, never a held note if avoidable.
+        // Energy-aware stealing: prefer already-fading voices, then oldest release voice,
+        // never a held sustain note if avoidable.
         self.metrics.voice_steals += 1;
         let victim = self
             .voices
             .iter()
             .enumerate()
-            .filter(|(_, v)| v.kind == VoiceKind::Release)
-            .max_by_key(|(_, v)| v.age_frames)
+            .filter(|(_, v)| v.fade_len > 0 && !v.fade_in)
+            .max_by_key(|(_, v)| v.fade_pos)
+            .or_else(|| {
+                self.voices
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| v.kind == VoiceKind::Release)
+                    .max_by_key(|(_, v)| v.age_frames)
+            })
             .or_else(|| {
                 self.voices
                     .iter()
@@ -361,7 +479,36 @@ impl OrganEngine {
             .map(|(i, _)| i)
             .unwrap_or(0);
         self.voices[victim].stop(&self.streams);
+        if !self.active_voices.contains(&victim) {
+            self.active_voices.push(victim);
+        }
         victim
+    }
+
+    #[inline]
+    fn next_rng(&mut self) -> u64 {
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = x;
+        x
+    }
+
+    #[inline]
+    fn is_wave_tremulant_active(&self, windchest_id: WindchestId) -> bool {
+        let Some(wc) = self.organ.windchest(windchest_id) else {
+            return false;
+        };
+        for &tid in &wc.tremulants {
+            if let Some(tdef) = self.organ.tremulants.iter().find(|t| t.id == tid)
+                && matches!(tdef.kind, TremulantKind::Wave)
+                && self.tremulants.get(&tid).is_some_and(|st| st.is_engaged())
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn trigger_pipe_on(&mut self, pipe_id: PipeId, velocity: u8) {
@@ -373,11 +520,43 @@ impl OrganEngine {
             .rank(pipe_id.rank)
             .map(|r| r.windchest_id)
             .unwrap_or(1);
+        let (pipe_midi, pipe_conductance, pipe_pitch_frac_override, pipe_pos_x) =
+            match self.organ.pipe(pipe_id) {
+                Some(p) => (
+                    p.midi_note,
+                    p.conductance.unwrap_or(2.1e-5),
+                    p.midi_pitch_fraction_override,
+                    p.position_m.map(|pos| pos[0]),
+                ),
+                None => (60, 2.1e-5, None, None),
+            };
+        // Subtle equal-power facade pan from 3-D pipe X coordinate (max ±35% width, preserves stereo).
+        let (pan_l, pan_r) = if let Some(x) = pipe_pos_x {
+            let norm = (x / self.facade_half_width_m).clamp(-1.0, 1.0) * 0.35;
+            let angle = (norm + 1.0) * std::f32::consts::FRAC_PI_4;
+            (angle.cos() * std::f32::consts::SQRT_2, angle.sin() * std::f32::consts::SQRT_2)
+        } else {
+            (1.0, 1.0)
+        };
+        let accepts_retuning = voicing.accepts_retuning;
+        let wave_trem_on = self.is_wave_tremulant_active(windchest_id);
+        let ms_since_release = self
+            .last_release_frame
+            .get(&pipe_id)
+            .copied()
+            .filter(|&last| last > 0 && self.total_rendered_frames >= last)
+            .map(|last| {
+                ((self.total_rendered_frames - last) * 1000 / self.config.sample_rate as u64) as u32
+            });
 
-        // Collect (layer_index, attack_id, sr, total_frames, res_end, needs_stream, layer_gain, layer_cents)
-        // into a fixed stack array (max 8 Hauptwerk perspectives) -> ZERO heap allocation!
-        let mut to_start: [(u8, SampleId, f64, f32, bool, usize, usize); 8] =
-            [(0, SampleId(0), 1.0, 1.0, false, 0, 0); 8];
+        // Deterministic per-attack loop index shared across all perspectives of this pipe.
+        let loop_seed = self.next_rng() as usize;
+
+        // Collect per-layer start parameters into a fixed stack array (max 8 Hauptwerk perspectives)
+        // -> ZERO heap allocation!
+        // (layer_idx, attack_id, base_ratio, gain, needs_stream, res_end, total_frames, start_phase, rec_detune, loop_idx)
+        let mut to_start: [(u8, SampleId, f64, f32, bool, usize, usize, f64, f64, usize); 8] =
+            [(0, SampleId(0), 1.0, 1.0, false, 0, 0, 0.0, 0.0, 0); 8];
         let mut count = 0usize;
 
         if let Some(loaded) = self.samples.get(pipe_id) {
@@ -385,29 +564,32 @@ impl OrganEngine {
                 if count >= 8 {
                     break;
                 }
-                let Some(attack_id) = select_attack(&self.samples, &layer.attacks, velocity, false)
-                else {
+                let Some(attack_id) = select_attack(
+                    &self.samples,
+                    &layer.attacks,
+                    velocity,
+                    wave_trem_on,
+                    ms_since_release,
+                ) else {
                     continue;
                 };
                 let Some(attack) = self.samples.sample(attack_id) else {
                     continue;
                 };
                 let sr_ratio = attack.sample_rate as f64 / self.config.sample_rate as f64;
-                let pipe_midi = self
-                    .organ
-                    .pipe(pipe_id)
-                    .map(|p| p.midi_note)
-                    .unwrap_or(60);
-                let temp_cents = self.config.temperament.retune_cents(
-                    pipe_midi,
-                    self.config.reference_a4_hz,
-                    self.config.organ_base_a4_hz,
-                );
-                let pitch_ratio =
-                    cents_to_ratio(voicing.total_pitch_cents() + layer.pitch_cents + temp_cents);
+                // Store base ratio WITHOUT temperament/A4 so live tuning updates held notes!
+                let pitch_ratio = cents_to_ratio(voicing.total_pitch_cents() + layer.pitch_cents);
                 let base_ratio = sr_ratio * pitch_ratio;
                 let gain = voicing.linear_gain() * layer.linear_gain;
                 let needs_stream = attack.needs_streaming(attack.total_frames);
+                let rec_detune = pipe_pitch_frac_override
+                    .or(attack.midi_pitch_fraction_cents)
+                    .unwrap_or(0.0);
+                let loop_idx = if attack.loops.is_empty() {
+                    0
+                } else {
+                    loop_seed % attack.loops.len()
+                };
                 to_start[count] = (
                     layer.layer_index,
                     attack_id,
@@ -416,13 +598,26 @@ impl OrganEngine {
                     needs_stream,
                     attack.resident_end_frame(),
                     attack.total_frames,
+                    attack.attack_start_frame as f64,
+                    rec_detune,
+                    loop_idx,
                 );
                 count += 1;
             }
         }
 
-        for &(layer_idx, attack_id, base_ratio, gain, needs_stream, res_end, total_frames) in
-            &to_start[..count]
+        for &(
+            layer_idx,
+            attack_id,
+            base_ratio,
+            gain,
+            needs_stream,
+            res_end,
+            total_frames,
+            start_phase,
+            rec_detune,
+            loop_idx,
+        ) in &to_start[..count]
         {
             let stream = if needs_stream {
                 let h = self.streams.open_stream(attack_id, res_end, total_frames);
@@ -438,10 +633,18 @@ impl OrganEngine {
                 pipe_id,
                 layer_idx,
                 windchest_id,
+                pipe_conductance,
+                pipe_midi,
+                accepts_retuning,
+                rec_detune,
+                loop_idx,
                 attack_id,
                 stream,
+                start_phase,
                 base_ratio,
                 gain,
+                pan_l,
+                pan_r,
             );
         }
     }
@@ -461,14 +664,23 @@ impl OrganEngine {
         if n_sus == 0 {
             return;
         }
+        if let Some(entry) = self.last_release_frame.get_mut(&pipe_id) {
+            *entry = self.total_rendered_frames.max(1);
+        }
 
         for &sus_idx in &sus_slots[..n_sus] {
             let held_ms =
                 (self.voices[sus_idx].age_frames * 1000 / self.config.sample_rate as u64) as u32;
             let base_ratio = self.voices[sus_idx].base_ratio;
             let gain = self.voices[sus_idx].gain;
+            let pan_l = self.voices[sus_idx].pan_l;
+            let pan_r = self.voices[sus_idx].pan_r;
             let windchest_id = self.voices[sus_idx].windchest_id;
             let layer_idx = self.voices[sus_idx].layer_index;
+            let pipe_midi = self.voices[sus_idx].pipe_midi;
+            let accepts_retuning = self.voices[sus_idx].accepts_retuning;
+            let recorded_detune_cents = self.voices[sus_idx].recorded_detune_cents;
+            let wave_trem_on = self.is_wave_tremulant_active(windchest_id);
 
             let mut tail_buf = [0.0_f32; TAIL_HISTORY_FRAMES * 2];
             let valid_tail = self.voices[sus_idx].copy_tail_history(&mut tail_buf);
@@ -477,12 +689,29 @@ impl OrganEngine {
                 lp.layers
                     .iter()
                     .find(|l| l.layer_index == layer_idx)
-                    .and_then(|l| select_release(&self.samples, &l.releases, held_ms, false))
+                    .and_then(|l| select_release(&self.samples, &l.releases, held_ms, wave_trem_on))
             });
 
             let Some(release_id) = release_id_opt else {
-                let fade_frames = ((0.030 * self.config.sample_rate as f32) as usize).max(64);
-                self.voices[sus_idx].begin_fade_out(fade_frames, 0.5);
+                // Embedded release support: if the attack sample has an embedded release tail
+                // past its loop end and `load_release` is true, exit the loop cleanly instead of cutting!
+                let has_embedded_release = self.voices[sus_idx]
+                    .sample_id
+                    .and_then(|sid| self.samples.sample(sid))
+                    .is_some_and(|s| {
+                        s.load_release
+                            && s.loops
+                                .get(self.voices[sus_idx].loop_index % s.loops.len().max(1))
+                                .is_some_and(|lp| {
+                                    s.release_end_frame > (lp.end_inclusive as usize + 64)
+                                })
+                    });
+                if has_embedded_release {
+                    self.voices[sus_idx].kind = VoiceKind::Release;
+                } else {
+                    let fade_frames = ((0.030 * self.config.sample_rate as f32) as usize).max(64);
+                    self.voices[sus_idx].begin_fade_out(fade_frames, 0.5);
+                }
                 continue;
             };
             let Some(release) = self.samples.sample(release_id) else {
@@ -543,11 +772,16 @@ impl OrganEngine {
                 pipe_id,
                 layer_idx,
                 windchest_id,
+                pipe_midi,
+                accepts_retuning,
+                recorded_detune_cents,
                 release_id,
                 stream,
                 start_phase,
                 base_ratio,
                 gain,
+                pan_l,
+                pan_r,
                 xfade_frames,
                 alignment.linear_fade_blend,
             );
@@ -593,15 +827,16 @@ impl OrganEngine {
             && (self.organ.metadata.acoustics != AcousticsKind::Wet
                 || self.config.allow_wet_wind_pitch_mod);
 
-        // Advance shared mechanical tremulant clocks once per block (synchronized per mechanism).
+        // Advance shared mechanical tremulant clocks once per block into a fixed stack table
+        // (synchronized per mechanism, scoped per windchest, zero allocation).
         let block_dt = n as f64 * dt;
-        let mut active_trem_amp = 1.0_f32;
-        let mut active_trem_cents = 0.0_f64;
-        for tr in self.tremulants.values_mut() {
-            if tr.is_active() {
+        let mut trem_results: [(TremulantId, f32, f64); 32] = [(0, 1.0, 0.0); 32];
+        let mut trem_count = 0usize;
+        for (&tid, tr) in self.tremulants.iter_mut() {
+            if tr.is_active() && trem_count < 32 {
                 let (a, c) = tr.step_block(block_dt);
-                active_trem_amp *= a;
-                active_trem_cents += c;
+                trem_results[trem_count] = (tid, a, c);
+                trem_count += 1;
             }
         }
 
@@ -619,22 +854,18 @@ impl OrganEngine {
 
             // Sum real physical pneumatic conductance ONLY for primary layer (`layer_index == 0`)
             // sustain voices so multi-perspective pipes charge the windchest ONCE and release
-            // tails never consume wind!
+            // tails never consume wind! Iterates only compact `active_voices` (O(active), zero lookups).
             let mut active_sustain_wc = 0usize;
             let mut g_pipes = 0.0_f64;
-            for v in &self.voices {
+            for &idx in &self.active_voices {
+                let v = &self.voices[idx];
                 if v.active
                     && v.windchest_id == wc_id
                     && v.kind == VoiceKind::Sustain
                     && v.layer_index == 0
                 {
                     active_sustain_wc += 1;
-                    let pipe_g = self
-                        .organ
-                        .pipe(v.pipe_id)
-                        .and_then(|p| p.conductance)
-                        .unwrap_or(2.1e-5);
-                    g_pipes += pipe_g;
+                    g_pipes += v.pipe_conductance;
                 }
             }
 
@@ -659,22 +890,41 @@ impl OrganEngine {
                     let cents = rel_dp * 15.0;
                     pitch_mod = cents_to_ratio(cents);
                 }
-                if self.organ.metadata.acoustics != AcousticsKind::Wet
-                    || self.config.allow_wet_wind_pitch_mod
-                {
-                    amp_mod = (1.0 + 0.5 * rel_dp as f32).clamp(0.7, 1.3);
+                // Amplitude sag from coupled chord demand is safe on both dry and wet sets
+                // (does not bend captured room tails, and is zero for solo notes via delta rule).
+                amp_mod = (1.0 + 0.5 * rel_dp as f32).clamp(0.7, 1.3);
+            }
+
+            // Apply ONLY mechanical tremulants attached to this windchest (or all if unlinked).
+            let wc_trems = self
+                .organ
+                .windchests
+                .get(wc_idx)
+                .map(|w| w.tremulants.as_slice())
+                .unwrap_or(&[]);
+            let mut wc_trem_amp = 1.0_f32;
+            let mut wc_trem_cents = 0.0_f64;
+            for &(tid, ta, tc) in &trem_results[..trem_count] {
+                if wc_trems.is_empty() || wc_trems.contains(&tid) {
+                    wc_trem_amp *= ta;
+                    wc_trem_cents += tc;
                 }
             }
-            // Apply active mechanical tremulant modulation (pitch gated on wet sets).
-            amp_mod *= active_trem_amp;
-            if allow_pitch_mod && active_trem_cents.abs() > 1e-4 {
-                pitch_mod *= cents_to_ratio(active_trem_cents);
+            amp_mod *= wc_trem_amp;
+            if allow_pitch_mod && wc_trem_cents.abs() > 1e-4 {
+                pitch_mod *= cents_to_ratio(wc_trem_cents);
+            }
+
+            let prev_amp = self.prev_wc_amp_mod.get(wc_idx).copied().unwrap_or(1.0);
+            if let Some(slot) = self.prev_wc_amp_mod.get_mut(wc_idx) {
+                *slot = amp_mod;
             }
 
             self.scratch_l[..n].fill(0.0);
             self.scratch_r[..n].fill(0.0);
 
-            for v in &mut self.voices {
+            for &idx in &self.active_voices {
+                let v = &mut self.voices[idx];
                 if !v.active || v.windchest_id != wc_id {
                     continue;
                 }
@@ -686,13 +936,35 @@ impl OrganEngine {
                 if persp_g <= 1e-4 {
                     continue;
                 }
+                // Live temperament & A4 retuning (updates held notes smoothly in real time).
+                let live_retune = if v.accepts_retuning {
+                    let mut c = self.config.temperament.retune_cents(
+                        v.pipe_midi,
+                        self.config.reference_a4_hz,
+                        self.config.organ_base_a4_hz,
+                    );
+                    if self.config.temperament != Temperament::Original {
+                        c -= v.recorded_detune_cents;
+                    }
+                    if c.abs() > 1e-6 {
+                        cents_to_ratio(c)
+                    } else {
+                        1.0
+                    }
+                } else {
+                    1.0
+                };
+                let apply_spatial_pan =
+                    use_room || self.organ.metadata.acoustics != AcousticsKind::Wet;
                 let underrun = v.render_add(
                     &self.samples,
                     &self.streams,
                     &self.resampler,
                     self.config.resampler_quality,
-                    pitch_mod,
+                    pitch_mod * live_retune,
+                    prev_amp * persp_g,
                     amp_mod * persp_g,
+                    apply_spatial_pan,
                     &mut self.scratch_l[..n],
                     &mut self.scratch_r[..n],
                 );
@@ -714,17 +986,23 @@ impl OrganEngine {
                 self.dif_l[..n].copy_from_slice(&self.scratch_l[..n]);
                 self.dif_r[..n].copy_from_slice(&self.scratch_r[..n]);
                 if let Some(wc) = self.organ.windchest(wc_id) {
-                    for &enc_id in &wc.enclosures {
+                    let n_enc = wc.enclosures.len();
+                    for (idx, &enc_id) in wc.enclosures.iter().enumerate() {
                         if let Some(enc) = self.enclosures.get_mut(&enc_id) {
-                            // Split direct vs diffuse sends so closing shutters lowers DRR / C80!
-                            enc.process_stereo_split(
-                                &self.scratch_l[..n],
-                                &self.scratch_r[..n],
-                                &mut self.dir_l[..n],
-                                &mut self.dir_r[..n],
-                                &mut self.dif_l[..n],
-                                &mut self.dif_r[..n],
-                            );
+                            if idx + 1 < n_enc {
+                                // Cascade upstream nested enclosures in-place before the final split.
+                                enc.process_stereo(&mut self.scratch_l[..n], &mut self.scratch_r[..n]);
+                            } else {
+                                // Split direct vs diffuse sends so closing shutters lowers DRR / C80!
+                                enc.process_stereo_split(
+                                    &self.scratch_l[..n],
+                                    &self.scratch_r[..n],
+                                    &mut self.dir_l[..n],
+                                    &mut self.dir_r[..n],
+                                    &mut self.dif_l[..n],
+                                    &mut self.dif_r[..n],
+                                );
+                            }
                         }
                     }
                 }
@@ -759,7 +1037,7 @@ impl OrganEngine {
                     right[i] = 0.55 * self.room_dir_r[i] + 0.55 * right[i];
                 }
             } else {
-                self.room.process_direct_diffuse(
+                self.room_presets[self.active_room_preset].process_direct_diffuse(
                     &self.room_dir_l[..n],
                     &self.room_dir_r[..n],
                     &self.room_dif_l[..n],
@@ -784,6 +1062,11 @@ impl OrganEngine {
             peak = peak.max(al).max(ar);
         }
 
+        // Compact finished voices out of `active_voices` in-place (zero allocation).
+        let voices_ref = &self.voices;
+        self.active_voices.retain(|&idx| voices_ref[idx].active);
+        self.total_rendered_frames += n as u64;
+
         self.metrics.active_sustain_voices = sustain_count;
         self.metrics.active_release_voices = release_count;
         self.metrics.active_stream_slots = self.streams.active_slots();
@@ -800,8 +1083,9 @@ fn select_attack(
     attacks: &[SampleId],
     velocity: u8,
     wave_trem_on: bool,
+    ms_since_release: Option<u32>,
 ) -> Option<SampleId> {
-    let mut best: Option<(u8, SampleId)> = None;
+    let mut best: Option<(u8, u32, SampleId)> = None;
     for &id in attacks {
         let Some(a) = bank.sample(id) else {
             continue;
@@ -814,11 +1098,25 @@ fn select_attack(
         if a.min_velocity > velocity {
             continue;
         }
-        if best.is_none_or(|(prev_v, _)| a.min_velocity > prev_v) {
-            best = Some((a.min_velocity, id));
+        // Hot-restrike criteria: if sample requires a rapid restrike window, honor it.
+        let restrike_specificity = match (a.max_time_since_last_release_ms, ms_since_release) {
+            (Some(limit), Some(elapsed)) if elapsed <= limit => u32::MAX - limit,
+            (Some(_), _) => continue,
+            (None, _) => 0,
+        };
+        let is_better = match best {
+            None => true,
+            Some((prev_v, prev_r, _)) => {
+                restrike_specificity > prev_r
+                    || (restrike_specificity == prev_r && a.min_velocity > prev_v)
+            }
+        };
+        if is_better {
+            best = Some((a.min_velocity, restrike_specificity, id));
         }
     }
-    best.map(|(_, id)| id).or_else(|| attacks.first().copied())
+    best.map(|(_, _, id)| id)
+        .or_else(|| attacks.first().copied())
 }
 
 /// Duration-aware release selection (matches GrandOrgue / Hauptwerk semantics):

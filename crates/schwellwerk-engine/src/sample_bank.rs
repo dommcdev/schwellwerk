@@ -18,7 +18,7 @@
 
 use schwellwerk_core::{LoopRegion, OrganDefinition, PipeId, RankId, SampleRef};
 use schwellwerk_formats::wav::{
-    WavError, WavHeader, read_wav, read_wav_header, read_wav_prefix,
+    WavError, WavHeader, read_wav, read_wav_header_and_prefix_with,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -86,13 +86,16 @@ pub struct LoadedSample {
     /// additional frames can be streamed asynchronously from disk.
     pub disk_source: Option<DiskSampleSource>,
     pub loops: Vec<LoopRegion>,
+    pub attack_start_frame: usize,
     pub cue_point_frame: usize,
     pub release_end_frame: usize,
     pub loop_crossfade_frames: usize,
     pub release_crossfade_ms: Option<f32>,
     pub max_key_press_time_ms: Option<u32>,
+    pub max_time_since_last_release_ms: Option<u32>,
     pub min_velocity: u8,
     pub is_tremulant: Option<bool>,
+    pub load_release: bool,
     pub midi_unity_note: Option<u8>,
     pub midi_pitch_fraction_cents: Option<f64>,
 }
@@ -219,8 +222,8 @@ impl SampleBank {
         if !phys.attacks.is_empty() || !phys.releases.is_empty() {
             let mut l0 = LoadedPipeLayer {
                 layer_index: 0,
-                linear_gain: 1.0,
-                pitch_cents: 0.0,
+                linear_gain: phys.layer0_voicing.linear_gain(),
+                pitch_cents: phys.layer0_voicing.total_pitch_cents(),
                 attacks: Vec::new(),
                 releases: Vec::new(),
             };
@@ -277,11 +280,149 @@ impl SampleBank {
         Ok(count)
     }
 
-    /// Load all ranks in the organ according to `self.policy`.
+    /// Load all ranks in the organ according to `self.policy`, decoding WAV files
+    /// in parallel across CPU cores with single-open header+prefix reads while
+    /// preserving 100% deterministic `SampleId` assignment.
     pub fn load_all_ranks(&mut self, organ: &OrganDefinition) -> Result<usize, SampleBankError> {
-        let mut count = 0;
+        // 1. Collect all unloaded physical pipes and their sample jobs in deterministic order.
+        struct PipePlan {
+            pipe_id: PipeId,
+            layers: Vec<LayerPlan>,
+        }
+        struct LayerPlan {
+            layer_index: u8,
+            linear_gain: f32,
+            pitch_cents: f64,
+            attack_jobs: Vec<usize>,
+            release_jobs: Vec<usize>,
+        }
+
+        let mut seen_pipes = std::collections::HashSet::new();
+        let mut pipe_plans: Vec<PipePlan> = Vec::new();
+        let mut jobs: Vec<(&SampleRef, bool)> = Vec::new();
+
         for rank in &organ.ranks {
-            count += self.load_rank(organ, rank.id, None)?;
+            for pipe in &rank.pipes {
+                let Some(phys) = organ.resolve_physical_pipe(pipe.id) else {
+                    continue;
+                };
+                if phys.is_dummy
+                    || self.pipes.contains_key(&phys.id)
+                    || !seen_pipes.insert(phys.id)
+                {
+                    continue;
+                }
+                let mut layers = Vec::new();
+                if !phys.attacks.is_empty() || !phys.releases.is_empty() {
+                    let mut attack_jobs = Vec::with_capacity(phys.attacks.len());
+                    for sref in &phys.attacks {
+                        attack_jobs.push(jobs.len());
+                        jobs.push((sref, false));
+                    }
+                    let mut release_jobs = Vec::with_capacity(phys.releases.len());
+                    for sref in &phys.releases {
+                        release_jobs.push(jobs.len());
+                        jobs.push((sref, true));
+                    }
+                    layers.push(LayerPlan {
+                        layer_index: 0,
+                        linear_gain: phys.layer0_voicing.linear_gain(),
+                        pitch_cents: phys.layer0_voicing.total_pitch_cents(),
+                        attack_jobs,
+                        release_jobs,
+                    });
+                }
+                for extra in &phys.extra_layers {
+                    if extra.attacks.is_empty() && extra.releases.is_empty() {
+                        continue;
+                    }
+                    let mut attack_jobs = Vec::with_capacity(extra.attacks.len());
+                    for sref in &extra.attacks {
+                        attack_jobs.push(jobs.len());
+                        jobs.push((sref, false));
+                    }
+                    let mut release_jobs = Vec::with_capacity(extra.releases.len());
+                    for sref in &extra.releases {
+                        release_jobs.push(jobs.len());
+                        jobs.push((sref, true));
+                    }
+                    layers.push(LayerPlan {
+                        layer_index: extra.layer_index.min(7),
+                        linear_gain: extra.voicing.linear_gain(),
+                        pitch_cents: extra.voicing.total_pitch_cents(),
+                        attack_jobs,
+                        release_jobs,
+                    });
+                }
+                pipe_plans.push(PipePlan {
+                    pipe_id: phys.id,
+                    layers,
+                });
+            }
+        }
+
+        if jobs.is_empty() {
+            return Ok(0);
+        }
+
+        // 2. Decode all samples in parallel across worker threads (zero external deps).
+        let base_id = self.samples.len() as u32;
+        let policy = self.policy;
+        let num_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(jobs.len());
+
+        let mut results: Vec<Option<Result<LoadedSample, SampleBankError>>> =
+            (0..jobs.len()).map(|_| None).collect();
+
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            // Partition results mutably via chunks or collect per-thread vecs to avoid unsafe.
+            let chunk_size = jobs.len().div_ceil(num_threads);
+            let mut handles = Vec::with_capacity(num_threads);
+            let _ = &next_idx;
+            for (t_idx, res_chunk) in results.chunks_mut(chunk_size).enumerate() {
+                let start = t_idx * chunk_size;
+                let jobs_slice = &jobs[start..start + res_chunk.len()];
+                handles.push(scope.spawn(move || {
+                    for (local_i, &(sref, is_release)) in jobs_slice.iter().enumerate() {
+                        let id = SampleId(base_id + (start + local_i) as u32);
+                        res_chunk[local_i] = Some(decode_sample_ref(id, sref, is_release, policy));
+                    }
+                }));
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+
+        // 3. Commit decoded samples in deterministic order.
+        let mut job_ids = Vec::with_capacity(jobs.len());
+        for res in results {
+            let sample = res.expect("all jobs completed")?;
+            let id = sample.id;
+            self.total_resident_bytes += sample.samples.len() * size_of::<f32>();
+            self.total_full_equivalent_bytes +=
+                sample.total_frames * sample.channels as usize * size_of::<f32>();
+            self.samples.push(Arc::new(sample));
+            job_ids.push(id);
+        }
+
+        let count = pipe_plans.len();
+        for plan in pipe_plans {
+            let mut loaded = LoadedPipeSamples::default();
+            for lp in plan.layers {
+                loaded.layers.push(LoadedPipeLayer {
+                    layer_index: lp.layer_index,
+                    linear_gain: lp.linear_gain,
+                    pitch_cents: lp.pitch_cents,
+                    attacks: lp.attack_jobs.into_iter().map(|j| job_ids[j]).collect(),
+                    releases: lp.release_jobs.into_iter().map(|j| job_ids[j]).collect(),
+                });
+            }
+            self.pipes.insert(plan.pipe_id, loaded);
         }
         Ok(count)
     }
@@ -292,62 +433,86 @@ impl SampleBank {
         is_release: bool,
     ) -> Result<SampleId, SampleBankError> {
         let id = SampleId(self.samples.len() as u32);
-        let sample = match self.policy {
-            LoadPolicy::FullResident => {
-                let wav = read_wav(&sref.path).map_err(|source| SampleBankError::Wav {
-                    path: sref.path.display().to_string(),
-                    source,
-                })?;
-                let total_frames = wav.num_frames();
-                let loops = if !sref.loop_overrides.is_empty() {
-                    sref.loop_overrides.clone()
-                } else {
-                    wav.loops
-                };
-                let cue_point_frame = sref
-                    .cue_point_frame
-                    .or_else(|| wav.cue_points.first().copied())
+        let sample = decode_sample_ref(id, sref, is_release, self.policy)?;
+        self.total_resident_bytes += sample.samples.len() * size_of::<f32>();
+        self.total_full_equivalent_bytes +=
+            sample.total_frames * sample.channels as usize * size_of::<f32>();
+        self.samples.push(Arc::new(sample));
+        Ok(id)
+    }
+}
+
+fn decode_sample_ref(
+    id: SampleId,
+    sref: &SampleRef,
+    is_release: bool,
+    policy: LoadPolicy,
+) -> Result<LoadedSample, SampleBankError> {
+    match policy {
+        LoadPolicy::FullResident => {
+            let wav = read_wav(&sref.path).map_err(|source| SampleBankError::Wav {
+                path: sref.path.display().to_string(),
+                source,
+            })?;
+            let total_frames = wav.num_frames();
+            let loops = if !sref.loop_overrides.is_empty() {
+                sref.loop_overrides.clone()
+            } else {
+                wav.loops
+            };
+            let cue_point_frame = sref
+                .cue_point_frame
+                .or_else(|| wav.cue_points.first().copied())
+                .unwrap_or(0)
+                .min(total_frames.saturating_sub(1) as u64) as usize;
+            let release_end_frame = sref
+                .release_end_frame
+                .map(|e| (e as usize).min(total_frames))
+                .unwrap_or(total_frames);
+            let loop_crossfade_frames =
+                ((sref.loop_crossfade_ms.max(0.0) * 0.001) * wav.sample_rate as f32).round()
+                    as usize;
+
+            Ok(LoadedSample {
+                id,
+                sample_rate: wav.sample_rate,
+                channels: wav.channels,
+                samples: wav.samples,
+                resident_start_frame: 0,
+                resident_frames: total_frames,
+                total_frames,
+                disk_source: None,
+                loops,
+                attack_start_frame: sref
+                    .attack_start_frame
                     .unwrap_or(0)
                     .min(total_frames.saturating_sub(1) as u64)
-                    as usize;
-                let release_end_frame = sref
-                    .release_end_frame
-                    .map(|e| (e as usize).min(total_frames))
-                    .unwrap_or(total_frames);
-                let loop_crossfade_frames =
-                    ((sref.loop_crossfade_ms.max(0.0) * 0.001) * wav.sample_rate as f32).round()
-                        as usize;
+                    as usize,
+                cue_point_frame,
+                release_end_frame,
+                loop_crossfade_frames,
+                release_crossfade_ms: sref.release_crossfade_ms,
+                max_key_press_time_ms: sref.max_key_press_time_ms,
+                max_time_since_last_release_ms: sref.max_time_since_last_release_ms,
+                min_velocity: sref.min_velocity,
+                is_tremulant: sref.is_tremulant,
+                load_release: sref.load_release,
+                midi_unity_note: wav.midi_unity_note,
+                midi_pitch_fraction_cents: wav.midi_pitch_fraction_cents,
+            })
+        }
+        LoadPolicy::HybridStream {
+            attack_preload_ms,
+            release_preload_ms,
+        } => {
+            // Single-open header scan + prefix decode (halves open/stat/close syscalls).
+            let mut computed_start = 0usize;
+            let mut computed_cue = 0usize;
+            let mut computed_rel_end = 0usize;
+            let mut computed_loops: Vec<LoopRegion> = Vec::new();
+            let mut computed_loop_xf = 0usize;
 
-                LoadedSample {
-                    id,
-                    sample_rate: wav.sample_rate,
-                    channels: wav.channels,
-                    samples: wav.samples,
-                    resident_start_frame: 0,
-                    resident_frames: total_frames,
-                    total_frames,
-                    disk_source: None,
-                    loops,
-                    cue_point_frame,
-                    release_end_frame,
-                    loop_crossfade_frames,
-                    release_crossfade_ms: sref.release_crossfade_ms,
-                    max_key_press_time_ms: sref.max_key_press_time_ms,
-                    min_velocity: sref.min_velocity,
-                    is_tremulant: sref.is_tremulant,
-                    midi_unity_note: wav.midi_unity_note,
-                    midi_pitch_fraction_cents: wav.midi_pitch_fraction_cents,
-                }
-            }
-            LoadPolicy::HybridStream {
-                attack_preload_ms,
-                release_preload_ms,
-            } => {
-                // Fast metadata scan first (never reads full PCM unnecessarily).
-                let hdr = read_wav_header(&sref.path).map_err(|source| SampleBankError::Wav {
-                    path: sref.path.display().to_string(),
-                    source,
-                })?;
+            let (hdr, samples) = read_wav_header_and_prefix_with(&sref.path, |hdr| {
                 let total_frames = hdr.num_frames;
                 let loops = if !sref.loop_overrides.is_empty() {
                     sref.loop_overrides.clone()
@@ -358,8 +523,7 @@ impl SampleBank {
                     .cue_point_frame
                     .or_else(|| hdr.cue_points.first().copied())
                     .unwrap_or(0)
-                    .min(total_frames.saturating_sub(1) as u64)
-                    as usize;
+                    .min(total_frames.saturating_sub(1) as u64) as usize;
                 let release_end_frame = sref
                     .release_end_frame
                     .map(|e| (e as usize).min(total_frames))
@@ -372,68 +536,83 @@ impl SampleBank {
                     let preload = ((release_preload_ms as f64 * 0.001) * hdr.sample_rate as f64)
                         .round() as usize;
                     // At least 4096 frames (~85 ms @ 48 kHz) so NCC alignment always has room.
-                    let want = preload.max(4096).min(release_end_frame.saturating_sub(cue_point_frame));
+                    let want = preload
+                        .max(4096)
+                        .min(release_end_frame.saturating_sub(cue_point_frame));
                     (cue_point_frame, want)
                 } else {
                     let preload = ((attack_preload_ms as f64 * 0.001) * hdr.sample_rate as f64)
                         .round() as usize;
                     // For looped attacks, pin through loop_end + 64 so sustained notes never hit disk.
                     let loop_need = loops
-                        .first()
+                        .iter()
                         .map(|lp| (lp.end_inclusive as usize + 64).min(total_frames))
+                        .max()
                         .unwrap_or(preload);
                     let want = loop_need.max(preload).min(total_frames);
                     (0usize, want)
                 };
 
-                let (hdr2, samples) = read_wav_prefix(&sref.path, start_frame, want_frames)
-                    .map_err(|source| SampleBankError::Wav {
-                        path: sref.path.display().to_string(),
-                        source,
-                    })?;
-                let ch = hdr2.channels.max(1) as usize;
-                let resident_frames = samples.len() / ch;
-                let target_end = if is_release {
-                    release_end_frame
-                } else {
-                    total_frames
-                };
-                let disk_source = if start_frame + resident_frames < target_end {
-                    Some(DiskSampleSource {
-                        path: sref.path.clone(),
-                        header: hdr2,
-                    })
-                } else {
-                    None
-                };
+                computed_start = start_frame;
+                computed_cue = cue_point_frame;
+                computed_rel_end = release_end_frame;
+                computed_loops = loops;
+                computed_loop_xf = loop_crossfade_frames;
+                (start_frame, want_frames)
+            })
+            .map_err(|source| SampleBankError::Wav {
+                path: sref.path.display().to_string(),
+                source,
+            })?;
 
-                LoadedSample {
-                    id,
-                    sample_rate: hdr.sample_rate,
-                    channels: hdr.channels,
-                    samples,
-                    resident_start_frame: start_frame,
-                    resident_frames,
-                    total_frames,
-                    disk_source,
-                    loops,
-                    cue_point_frame,
-                    release_end_frame,
-                    loop_crossfade_frames,
-                    release_crossfade_ms: sref.release_crossfade_ms,
-                    max_key_press_time_ms: sref.max_key_press_time_ms,
-                    min_velocity: sref.min_velocity,
-                    is_tremulant: sref.is_tremulant,
-                    midi_unity_note: hdr.midi_unity_note,
-                    midi_pitch_fraction_cents: hdr.midi_pitch_fraction_cents,
-                }
-            }
-        };
+            let total_frames = hdr.num_frames;
+            let ch = hdr.channels.max(1) as usize;
+            let resident_frames = samples.len() / ch;
+            let target_end = if is_release {
+                computed_rel_end
+            } else {
+                total_frames
+            };
+            let sample_rate = hdr.sample_rate;
+            let channels = hdr.channels;
+            let midi_unity_note = hdr.midi_unity_note;
+            let midi_pitch_fraction_cents = hdr.midi_pitch_fraction_cents;
+            let disk_source = if computed_start + resident_frames < target_end {
+                Some(DiskSampleSource {
+                    path: sref.path.clone(),
+                    header: hdr,
+                })
+            } else {
+                None
+            };
 
-        self.total_resident_bytes += sample.samples.len() * size_of::<f32>();
-        self.total_full_equivalent_bytes +=
-            sample.total_frames * sample.channels as usize * size_of::<f32>();
-        self.samples.push(Arc::new(sample));
-        Ok(id)
+            Ok(LoadedSample {
+                id,
+                sample_rate,
+                channels,
+                samples,
+                resident_start_frame: computed_start,
+                resident_frames,
+                total_frames,
+                disk_source,
+                loops: computed_loops,
+                attack_start_frame: sref
+                    .attack_start_frame
+                    .unwrap_or(0)
+                    .min(total_frames.saturating_sub(1) as u64)
+                    as usize,
+                cue_point_frame: computed_cue,
+                release_end_frame: computed_rel_end,
+                loop_crossfade_frames: computed_loop_xf,
+                release_crossfade_ms: sref.release_crossfade_ms,
+                max_key_press_time_ms: sref.max_key_press_time_ms,
+                max_time_since_last_release_ms: sref.max_time_since_last_release_ms,
+                min_velocity: sref.min_velocity,
+                is_tremulant: sref.is_tremulant,
+                load_release: sref.load_release,
+                midi_unity_note,
+                midi_pitch_fraction_cents,
+            })
+        }
     }
 }

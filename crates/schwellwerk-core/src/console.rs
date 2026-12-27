@@ -531,6 +531,7 @@ mod tests {
                 id: PipeId { rank: 1, index: i },
                 midi_note: 36 + i as u8,
                 voicing: VoicingParams::default(),
+                layer0_voicing: VoicingParams::default(),
                 midi_key_override: None,
                 midi_pitch_fraction_override: None,
                 attacks: vec![SampleRef::new(PathBuf::from(format!("pipe_{i}.wav")))],

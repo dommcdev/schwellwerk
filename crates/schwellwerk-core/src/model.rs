@@ -172,6 +172,10 @@ pub struct PipeDefinition {
     pub id: PipeId,
     pub midi_note: u8,
     pub voicing: VoicingParams,
+    /// Perspective-specific voicing for Layer 0 (kept separate from `voicing` so it
+    /// is never erroneously inherited by `extra_layers` 1..7).
+    #[serde(default)]
+    pub layer0_voicing: VoicingParams,
     /// Optional explicit ODF override of WAV `smpl` MIDI unity note.
     pub midi_key_override: Option<u8>,
     /// Optional explicit ODF override of WAV `smpl` pitch fraction (cents).

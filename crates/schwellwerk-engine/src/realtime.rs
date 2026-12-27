@@ -17,7 +17,7 @@ use schwellwerk_core::{
     OrganDefinition, PipeId, StopId, TremulantId,
 };
 use schwellwerk_dsp::resampler::ResamplerQuality;
-use schwellwerk_dsp::spatial::RoomPreset;
+use schwellwerk_dsp::spatial::PartitionedConvolver;
 use schwellwerk_dsp::temperament::Temperament;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -290,6 +290,10 @@ struct ConsoleRouter {
     organ: OrganDefinition,
     console: ConsoleState,
     cmd_tx: rtrb::Producer<AudioCommand>,
+    /// Lock-free channel to hot-swap pre-built custom IR convolvers into the RT thread.
+    ir_tx: rtrb::Producer<Option<Box<PartitionedConvolver>>>,
+    /// Retired convolvers returned from RT thread so they are dropped off-thread.
+    ir_drop_rx: rtrb::Consumer<Box<PartitionedConvolver>>,
     /// Fallback MIDI channel (0..15) -> ManualId mapping.
     channel_to_manual: [ManualId; 16],
     /// Registered MIDI device ID -> port name.
@@ -500,7 +504,26 @@ impl OrganController {
 
     pub fn set_room_preset(&self, preset_idx: u8) {
         if let Ok(mut g) = self.router.lock() {
+            while g.ir_drop_rx.pop().is_ok() {}
+            let _ = g.ir_tx.push(None);
             let _ = g.cmd_tx.push(AudioCommand::SetRoomPreset(preset_idx));
+        }
+    }
+
+    /// Hot-swap a custom stereo room IR on the live audio engine without reloading the organ
+    /// and with zero allocation or deallocation on the real-time audio thread.
+    pub fn set_custom_ir(&self, ir_left: &[f32], ir_right: &[f32]) {
+        let conv = Box::new(PartitionedConvolver::from_stereo_ir(ir_left, ir_right, 256));
+        if let Ok(mut g) = self.router.lock() {
+            while g.ir_drop_rx.pop().is_ok() {}
+            let _ = g.ir_tx.push(Some(conv));
+        }
+    }
+
+    pub fn clear_custom_ir(&self) {
+        if let Ok(mut g) = self.router.lock() {
+            while g.ir_drop_rx.pop().is_ok() {}
+            let _ = g.ir_tx.push(None);
         }
     }
 
@@ -775,7 +798,7 @@ impl LiveAudioSession {
             buffer_size,
         };
 
-        engine.config.sample_rate = sample_rate;
+        engine.set_sample_rate(sample_rate);
         let organ_clone = engine.organ.clone();
         let console_clone = engine.console.clone();
 
@@ -798,6 +821,8 @@ impl LiveAudioSession {
         }
 
         let (cmd_tx, mut cmd_rx) = rtrb::RingBuffer::<AudioCommand>::new(4096);
+        let (ir_tx, mut ir_rx) = rtrb::RingBuffer::<Option<Box<PartitionedConvolver>>>::new(8);
+        let (mut ir_drop_tx, ir_drop_rx) = rtrb::RingBuffer::<Box<PartitionedConvolver>>::new(8);
         let telemetry = Arc::new(AtomicTelemetry::new(
             sample_rate,
             requested_buffer_frames.unwrap_or(128),
@@ -808,6 +833,8 @@ impl LiveAudioSession {
             organ: organ_clone,
             console: console_clone,
             cmd_tx,
+            ir_tx,
+            ir_drop_rx,
             channel_to_manual,
             device_names: BTreeMap::new(),
             manual_bindings: Vec::new(),
@@ -823,8 +850,9 @@ impl LiveAudioSession {
         };
 
         // Pre-allocate callback stereo scratch buffers ONCE before starting the RT thread.
-        let mut buf_l = vec![0.0_f32; 4096];
-        let mut buf_r = vec![0.0_f32; 4096];
+        // Capped at 2048 frames to match OrganEngine's pre-allocated scratch buffers (zero resize).
+        let mut buf_l = vec![0.0_f32; 2048];
+        let mut buf_r = vec![0.0_f32; 2048];
         let ch_count = channels as usize;
 
         let err_fn = |err| {
@@ -837,7 +865,14 @@ impl LiveAudioSession {
                 move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
                     let t0 = Instant::now();
 
-                    // 1. Drain lock-free command queue (zero alloc, wait-free).
+                    // 1. Drain lock-free custom IR hot-swap queue (zero alloc/free on RT thread).
+                    while let Ok(next_ir) = ir_rx.pop() {
+                        if let Some(old) = engine.swap_custom_convolver(next_ir) {
+                            let _ = ir_drop_tx.push(old);
+                        }
+                    }
+
+                    // 2. Drain lock-free command queue (zero alloc, wait-free).
                     while let Ok(cmd) = cmd_rx.pop() {
                         match cmd {
                             AudioCommand::PipeOn { pipe, velocity } => {
@@ -865,17 +900,7 @@ impl LiveAudioSession {
                                 engine.config.enable_wind_model = on;
                             }
                             AudioCommand::SetRoomPreset(idx) => {
-                                match idx {
-                                    0 => engine.config.enable_room_engine = false,
-                                    1 => {
-                                        engine.set_room_preset(RoomPreset::st_jakobus_ilmenau());
-                                        engine.config.enable_room_engine = true;
-                                    }
-                                    _ => {
-                                        engine.set_room_preset(RoomPreset::romantic_cathedral());
-                                        engine.config.enable_room_engine = true;
-                                    }
-                                }
+                                engine.select_room_preset(idx);
                             }
                             AudioCommand::SetTemperament(t) => {
                                 engine.config.temperament = t;
@@ -890,7 +915,7 @@ impl LiveAudioSession {
                                 engine.set_perspective_gain(layer, gain);
                             }
                             AudioCommand::AllNotesOff => {
-                                engine.all_notes_off();
+                                engine.all_notes_off_voices();
                             }
                         }
                     }
@@ -1059,10 +1084,14 @@ mod tests {
         });
 
         let (cmd_tx, mut cmd_rx) = rtrb::RingBuffer::<AudioCommand>::new(64);
+        let (ir_tx, _ir_rx) = rtrb::RingBuffer::new(4);
+        let (_ir_drop_tx, ir_drop_rx) = rtrb::RingBuffer::new(4);
         let router = Arc::new(Mutex::new(ConsoleRouter {
             console: ConsoleState::from_organ(&organ),
             organ,
             cmd_tx,
+            ir_tx,
+            ir_drop_rx,
             channel_to_manual: [1; 16],
             device_names: BTreeMap::new(),
             manual_bindings: Vec::new(),

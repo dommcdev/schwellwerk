@@ -106,6 +106,43 @@ impl StreamSlot {
         }
     }
 
+    /// Snapshot the current published window `(read_frame, write_frame, is_eof)` with a single
+    /// Acquire load so the caller can bulk-copy a whole block without per-sample atomics.
+    #[inline]
+    pub fn window_bounds(&self) -> (usize, usize, bool) {
+        let w = self.write_frame.load(Ordering::Acquire);
+        let r = self.read_frame.load(Ordering::Relaxed);
+        let eof = self.eof.load(Ordering::Acquire);
+        (r, w, eof)
+    }
+
+    /// Copy `count` stereo frames starting at `start_frame` into `dst` (`dst.len() >= count * 2`),
+    /// assuming the caller already verified `r <= start_frame` and `start_frame + count <= w`.
+    /// Audio-thread only.
+    #[inline]
+    pub fn copy_published_stereo_unchecked(
+        &self,
+        start_frame: usize,
+        count: usize,
+        dst: &mut [f32],
+    ) {
+        if count == 0 {
+            return;
+        }
+        let ring_start = start_frame & STREAM_RING_MASK;
+        let first = count.min(STREAM_RING_FRAMES - ring_start);
+        // SAFETY: Caller verified `[start_frame .. start_frame + count)` lies in `[r .. w)`.
+        unsafe {
+            let ring = &*self.buf.get();
+            dst[..first * 2]
+                .copy_from_slice(&ring[ring_start * 2..(ring_start + first) * 2]);
+            if first < count {
+                let rem = count - first;
+                dst[first * 2..count * 2].copy_from_slice(&ring[..rem * 2]);
+            }
+        }
+    }
+
     /// Advance the audio consumer's read cursor so the worker can refill freed space.
     #[inline]
     pub fn advance_read_frame(&self, new_read_frame: usize) {

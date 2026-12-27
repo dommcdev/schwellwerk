@@ -124,6 +124,7 @@ fn build_synthetic_organ(atk_path: &std::path::Path, rel_path: &std::path::Path)
             id: PipeId { rank: 1, index: 0 },
             midi_note: 60,
             voicing: VoicingParams::default(),
+            layer0_voicing: VoicingParams::default(),
             midi_key_override: None,
             midi_pitch_fraction_override: None,
             attacks: vec![atk_ref],
@@ -260,6 +261,15 @@ fn audio_callback_zero_alloc_and_hybrid_streaming_matches_resident() {
     for _ in 0..50 {
         rt_eng.render_block(&mut l64, &mut r64);
     }
+    rt_eng.select_room_preset(1);
+    for _ in 0..20 {
+        rt_eng.render_block(&mut l64, &mut r64);
+    }
+    rt_eng.select_room_preset(2);
+    for _ in 0..20 {
+        rt_eng.render_block(&mut l64, &mut r64);
+    }
+    rt_eng.select_room_preset(0);
     rt_eng.apply_action(&ConsoleAction::EnclosureChanged {
         enclosure: 1,
         value: 0.25,
@@ -269,6 +279,10 @@ fn audio_callback_zero_alloc_and_hybrid_streaming_matches_resident() {
     }
     rt_eng.apply_action(&ConsoleAction::PipeOff { pipe });
     for _ in 0..100 {
+        rt_eng.render_block(&mut l64, &mut r64);
+    }
+    rt_eng.all_notes_off_voices();
+    for _ in 0..30 {
         rt_eng.render_block(&mut l64, &mut r64);
     }
 

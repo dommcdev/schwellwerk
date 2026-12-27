@@ -18,7 +18,10 @@ pub const TAIL_HISTORY_FRAMES: usize = 64;
 /// Stack window radius around `phase` when sampling across resident -> streamed
 /// ring buffer boundaries (must exceed half of 32-tap sinc kernel = 16).
 const STREAM_WINDOW_RADIUS: usize = 20;
-const STREAM_WINDOW_LEN: usize = STREAM_WINDOW_RADIUS * 2 + 4; // 44 frames
+/// Block-level staging buffer for streaming voices (512 stereo frames = 4 KB on stack).
+/// Allows staging an entire chunk once with a single atomic Acquire load instead of
+/// 88 atomic loads per sample.
+const STREAM_STAGE_FRAMES: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VoiceKind {
@@ -34,6 +37,18 @@ pub struct Voice {
     /// Microphone perspective index (`0..8`). Only `layer_index == 0` charges the wind chest!
     pub layer_index: u8,
     pub windchest_id: WindchestId,
+    /// Cached physical pipe conductance `G` (m³ / (s·√Pa)) so the RT render loop never
+    /// performs a linear rank/pipe lookup on `OrganDefinition`.
+    pub pipe_conductance: f64,
+    /// Pipe's nominal MIDI note (for live temperament retuning).
+    pub pipe_midi: u8,
+    /// Whether this pipe accepts live temperament & A4 retuning.
+    pub accepts_retuning: bool,
+    /// Recorded sample pitch deviation from 12-TET in cents (from WAV `smpl` chunk),
+    /// subtracted when retuning into a historical temperament so temperaments never stack.
+    pub recorded_detune_cents: f64,
+    /// Selected loop index into `sample.loops` (varied per attack for multi-loop samples).
+    pub loop_index: usize,
     pub sample_id: Option<SampleId>,
     pub stream: Option<StreamHandle>,
     /// Continuous absolute source frame position (`f64` eliminates 13-bit quantization).
@@ -42,6 +57,10 @@ pub struct Voice {
     pub base_ratio: f64,
     /// Linear voice gain from 4-level voicing inheritance.
     pub gain: f32,
+    /// Subtle 3-D facade stereo balance `(pan_l, pan_r)` derived from `PipeDefinition::position_m`
+    /// when room spatialization is active (`(1.0, 1.0)` when bypassed / wet-native).
+    pub pan_l: f32,
+    pub pan_r: f32,
     /// Elapsed output frames since voice started (used for release duration class).
     pub age_frames: u64,
     /// Active crossfade progress: if `fade_len > 0`, voice is fading in or out.
@@ -64,11 +83,18 @@ impl Default for Voice {
             pipe_id: PipeId { rank: 0, index: 0 },
             layer_index: 0,
             windchest_id: 1,
+            pipe_conductance: 2.1e-5,
+            pipe_midi: 60,
+            accepts_retuning: true,
+            recorded_detune_cents: 0.0,
+            loop_index: 0,
             sample_id: None,
             stream: None,
             phase: 0.0,
             base_ratio: 1.0,
             gain: 1.0,
+            pan_l: 1.0,
+            pan_r: 1.0,
             age_frames: 0,
             fade_pos: 0,
             fade_len: 0,
@@ -88,21 +114,36 @@ impl Voice {
         pipe_id: PipeId,
         layer_index: u8,
         windchest_id: WindchestId,
+        pipe_conductance: f64,
+        pipe_midi: u8,
+        accepts_retuning: bool,
+        recorded_detune_cents: f64,
+        loop_index: usize,
         sample_id: SampleId,
         stream: Option<StreamHandle>,
+        start_phase: f64,
         base_ratio: f64,
         gain: f32,
+        pan_l: f32,
+        pan_r: f32,
     ) {
         self.active = true;
         self.kind = VoiceKind::Sustain;
         self.pipe_id = pipe_id;
         self.layer_index = layer_index;
         self.windchest_id = windchest_id;
+        self.pipe_conductance = pipe_conductance;
+        self.pipe_midi = pipe_midi;
+        self.accepts_retuning = accepts_retuning;
+        self.recorded_detune_cents = recorded_detune_cents;
+        self.loop_index = loop_index;
         self.sample_id = Some(sample_id);
         self.stream = stream;
-        self.phase = 0.0;
+        self.phase = start_phase;
         self.base_ratio = base_ratio;
         self.gain = gain;
+        self.pan_l = pan_l;
+        self.pan_r = pan_r;
         self.age_frames = 0;
         self.fade_pos = 0;
         self.fade_len = 0;
@@ -119,11 +160,16 @@ impl Voice {
         pipe_id: PipeId,
         layer_index: u8,
         windchest_id: WindchestId,
+        pipe_midi: u8,
+        accepts_retuning: bool,
+        recorded_detune_cents: f64,
         sample_id: SampleId,
         stream: Option<StreamHandle>,
         start_phase: f64,
         base_ratio: f64,
         gain: f32,
+        pan_l: f32,
+        pan_r: f32,
         crossfade_frames: usize,
         linear_fade_blend: f32,
     ) {
@@ -132,11 +178,17 @@ impl Voice {
         self.pipe_id = pipe_id;
         self.layer_index = layer_index;
         self.windchest_id = windchest_id;
+        self.pipe_midi = pipe_midi;
+        self.accepts_retuning = accepts_retuning;
+        self.recorded_detune_cents = recorded_detune_cents;
+        self.loop_index = 0;
         self.sample_id = Some(sample_id);
         self.stream = stream;
         self.phase = start_phase;
         self.base_ratio = base_ratio;
         self.gain = gain;
+        self.pan_l = pan_l;
+        self.pan_r = pan_r;
         self.age_frames = 0;
         self.fade_pos = 0;
         self.fade_len = crossfade_frames;
@@ -191,7 +243,9 @@ impl Voice {
         resampler: &SincResamplerBank,
         quality: ResamplerQuality,
         pitch_mod_ratio: f64,
-        amp_mod: f32,
+        amp_mod_start: f32,
+        amp_mod_end: f32,
+        apply_spatial_pan: bool,
         out_l: &mut [f32],
         out_r: &mut [f32],
     ) -> bool {
@@ -215,8 +269,11 @@ impl Voice {
         } else {
             quality
         };
-        let loop_reg = if self.kind == VoiceKind::Sustain {
-            sample.loops.first().copied()
+        let loop_reg = if self.kind == VoiceKind::Sustain && !sample.loops.is_empty() {
+            sample
+                .loops
+                .get(self.loop_index % sample.loops.len())
+                .copied()
         } else {
             None
         };
@@ -226,10 +283,23 @@ impl Voice {
             sample.total_frames
         };
 
+        let amp_step = if n > 0 {
+            (amp_mod_end - amp_mod_start) / n as f32
+        } else {
+            0.0
+        };
+        let mut amp_cur = amp_mod_start;
+
         let res_start = sample.resident_start_frame;
         let res_end = sample.resident_end_frame();
+        let safe_res_hi = res_end.saturating_sub(18) as f64;
         let mut had_underrun = false;
-        let mut window_buf = [0.0_f32; STREAM_WINDOW_LEN * 2];
+
+        // Staging cache for streamed chunks (filled once per chunk instead of once per sample!).
+        let mut stage_buf = [0.0_f32; STREAM_STAGE_FRAMES * 2];
+        let mut stage_start: usize = 0;
+        let mut stage_len: usize = 0;
+        let mut max_center_read: usize = 0;
 
         for i in 0..n {
             // Check end-of-sample or wrap active loop seamlessly.
@@ -245,38 +315,67 @@ impl Voice {
             }
 
             // Fast path: phase is safely inside the resident RAM window.
-            let safe_res_hi = res_end.saturating_sub(18) as f64;
             let (mut sl, mut sr) = if self.phase >= res_start as f64 && self.phase < safe_res_hi {
                 let local_phase = self.phase - res_start as f64;
                 eval_resident_stereo(sample, resampler, local_phase, ratio, eff_quality)
             } else if let Some(handle) = self.stream {
-                // Hybrid / streamed region: assemble tiny stack window across resident + ring slot.
+                // Hybrid / streamed region: stage a whole contiguous chunk once per block/chunk.
                 let center = self.phase.floor().max(0.0) as usize;
-                let win_start = center.saturating_sub(STREAM_WINDOW_RADIUS);
-                if let Some(slot) = streams.slot(handle) {
+                let need_lo = center.saturating_sub(STREAM_WINDOW_RADIUS);
+                let need_hi = center + STREAM_WINDOW_RADIUS + 2;
+                if stage_len == 0 || need_lo < stage_start || need_hi > stage_start + stage_len {
+                    let Some(slot) = streams.slot(handle) else {
+                        self.stop(streams);
+                        break;
+                    };
+                    let remaining_out = n - i;
+                    let est_span = ((remaining_out as f64) * ratio).ceil() as usize
+                        + STREAM_WINDOW_RADIUS * 2
+                        + 4;
+                    let fill_len = est_span.min(STREAM_STAGE_FRAMES);
+                    let s0 = need_lo;
+                    let (r_bound, w_bound, is_eof) = slot.window_bounds();
                     let mut missing = false;
-                    for k in 0..STREAM_WINDOW_LEN {
-                        let abs_f = win_start + k;
-                        let (fl, fr) = if abs_f >= res_start && abs_f < res_end {
-                            read_resident_frame(sample, abs_f)
+
+                    // Fill [s0 .. s0 + fill_len) from (1) resident prefix, (2) ring bulk copy, (3) zero/EOF.
+                    let mut k = 0usize;
+                    while k < fill_len {
+                        let abs_f = s0 + k;
+                        if abs_f >= res_start && abs_f < res_end {
+                            let avail = (res_end - abs_f).min(fill_len - k);
+                            for j in 0..avail {
+                                let (fl, fr) = read_resident_frame(sample, abs_f + j);
+                                stage_buf[(k + j) * 2] = fl;
+                                stage_buf[(k + j) * 2 + 1] = fr;
+                            }
+                            k += avail;
                         } else if abs_f >= end_frame {
-                            (0.0, 0.0)
-                        } else if let Some(pair) = slot.get_stereo_frame(abs_f) {
-                            pair
-                        } else if slot.is_eof() {
-                            (0.0, 0.0)
+                            let avail = fill_len - k;
+                            stage_buf[k * 2..(k + avail) * 2].fill(0.0);
+                            k += avail;
+                        } else if abs_f >= r_bound && abs_f < w_bound {
+                            let avail = (w_bound - abs_f).min(end_frame - abs_f).min(fill_len - k);
+                            slot.copy_published_stereo_unchecked(
+                                abs_f,
+                                avail,
+                                &mut stage_buf[k * 2..(k + avail) * 2],
+                            );
+                            k += avail;
+                        } else if is_eof {
+                            let avail = fill_len - k;
+                            stage_buf[k * 2..(k + avail) * 2].fill(0.0);
+                            k += avail;
                         } else {
                             missing = true;
-                            (0.0, 0.0)
-                        };
-                        window_buf[k * 2] = fl;
-                        window_buf[k * 2 + 1] = fr;
+                            stage_buf[k * 2] = 0.0;
+                            stage_buf[k * 2 + 1] = 0.0;
+                            k += 1;
+                        }
                     }
-                    // Free consumed frames behind the resampler tail for the I/O worker.
-                    let release_behind = center.saturating_sub(STREAM_WINDOW_RADIUS + 8);
-                    if release_behind > res_end {
-                        slot.advance_read_frame(release_behind);
-                    }
+
+                    stage_start = s0;
+                    stage_len = fill_len;
+
                     if missing && !had_underrun {
                         had_underrun = true;
                         // Smooth 4 ms fade-out on disk underrun instead of a hard click.
@@ -284,18 +383,12 @@ impl Voice {
                             self.begin_fade_out(192, 0.5);
                         }
                     }
-                    let local_phase = self.phase - win_start as f64;
-                    resampler.sample_stereo(
-                        &window_buf,
-                        STREAM_WINDOW_LEN,
-                        local_phase,
-                        ratio,
-                        eff_quality,
-                    )
-                } else {
-                    self.stop(streams);
-                    break;
                 }
+                if center > max_center_read {
+                    max_center_read = center;
+                }
+                let local_phase = self.phase - stage_start as f64;
+                resampler.sample_stereo(&stage_buf, stage_len, local_phase, ratio, eff_quality)
             } else {
                 // Fully resident sample near its end: clamp cleanly inside resident slice.
                 let local_phase = (self.phase - res_start as f64)
@@ -349,12 +442,29 @@ impl Voice {
                 }
             }
 
-            let g = self.gain * amp_mod * env;
-            out_l[i] += sl * g;
-            out_r[i] += sr * g;
+            let g = self.gain * amp_cur * env;
+            if apply_spatial_pan {
+                out_l[i] += sl * g * self.pan_l;
+                out_r[i] += sr * g * self.pan_r;
+            } else {
+                out_l[i] += sl * g;
+                out_r[i] += sr * g;
+            }
 
+            amp_cur += amp_step;
             self.phase += ratio;
             self.age_frames += 1;
+        }
+
+        // Advance the streaming ring read cursor ONCE per block instead of once per sample.
+        if max_center_read > 0
+            && let Some(handle) = self.stream
+            && let Some(slot) = streams.slot(handle)
+        {
+            let release_behind = max_center_read.saturating_sub(STREAM_WINDOW_RADIUS + 8);
+            if release_behind > res_end {
+                slot.advance_read_frame(release_behind);
+            }
         }
 
         had_underrun

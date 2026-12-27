@@ -47,73 +47,117 @@ impl Complex {
     }
 }
 
-/// In-place iterative Cooley-Tukey radix-2 FFT (`n` must be a power of 2).
-/// Zero heap allocations.
-fn fft_inplace(buf: &mut [Complex], inverse: bool) {
-    let n = buf.len();
-    debug_assert!(n.is_power_of_two());
+/// Precomputed radix-2 FFT plan (bit-reversal indices + forward/inverse twiddle factors)
+/// so real-time convolution executes ZERO `sin`/`cos` calls and ZERO allocations.
+#[derive(Debug, Clone)]
+struct FftPlan {
+    n: usize,
+    bit_rev: Vec<usize>,
+    /// Stage twiddles packed sequentially for `len = 2, 4, 8, ..., n` (total `n - 1` entries).
+    twiddles_fwd: Vec<Complex>,
+    twiddles_inv: Vec<Complex>,
+}
 
-    // Bit-reversal permutation
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            buf.swap(i, j);
-        }
-    }
-
-    let sign = if inverse { 1.0_f32 } else { -1.0_f32 };
-    let mut len = 2usize;
-    while len <= n {
-        let ang = sign * TAU / len as f32;
-        let wlen = Complex {
-            re: ang.cos(),
-            im: ang.sin(),
-        };
-        let half = len / 2;
-        let mut i = 0usize;
-        while i < n {
-            let mut w = Complex { re: 1.0, im: 0.0 };
-            for k in 0..half {
-                let u = buf[i + k];
-                let v = buf[i + k + half].mul(w);
-                buf[i + k] = u.add(v);
-                buf[i + k + half] = u.sub(v);
-                w = w.mul(wlen);
+impl FftPlan {
+    fn new(n: usize) -> Self {
+        assert!(n.is_power_of_two() && n >= 2);
+        let mut bit_rev = vec![0usize; n];
+        let mut j = 0usize;
+        for i in 1..n {
+            let mut bit = n >> 1;
+            while j & bit != 0 {
+                j ^= bit;
+                bit >>= 1;
             }
-            i += len;
+            j ^= bit;
+            bit_rev[i] = j;
         }
-        len <<= 1;
+
+        let mut twiddles_fwd = Vec::with_capacity(n);
+        let mut twiddles_inv = Vec::with_capacity(n);
+        let mut len = 2usize;
+        while len <= n {
+            let half = len / 2;
+            for k in 0..half {
+                let ang = TAU * (k as f32) / (len as f32);
+                let c = ang.cos();
+                let s = ang.sin();
+                twiddles_fwd.push(Complex { re: c, im: -s });
+                twiddles_inv.push(Complex { re: c, im: s });
+            }
+            len <<= 1;
+        }
+
+        Self {
+            n,
+            bit_rev,
+            twiddles_fwd,
+            twiddles_inv,
+        }
     }
 
-    if inverse {
-        let inv_n = 1.0 / n as f32;
-        for c in buf.iter_mut() {
-            c.re *= inv_n;
-            c.im *= inv_n;
+    /// In-place iterative Cooley-Tukey radix-2 FFT using precomputed tables.
+    fn execute(&self, buf: &mut [Complex], inverse: bool) {
+        let n = self.n;
+        debug_assert_eq!(buf.len(), n);
+        for i in 0..n {
+            let j = self.bit_rev[i];
+            if i < j {
+                buf.swap(i, j);
+            }
+        }
+
+        let twiddles = if inverse {
+            &self.twiddles_inv
+        } else {
+            &self.twiddles_fwd
+        };
+        let mut tw_off = 0usize;
+        let mut len = 2usize;
+        while len <= n {
+            let half = len / 2;
+            let stage_tw = &twiddles[tw_off..tw_off + half];
+            let mut i = 0usize;
+            while i < n {
+                for k in 0..half {
+                    let u = buf[i + k];
+                    let v = buf[i + k + half].mul(stage_tw[k]);
+                    buf[i + k] = u.add(v);
+                    buf[i + k + half] = u.sub(v);
+                }
+                i += len;
+            }
+            tw_off += half;
+            len <<= 1;
+        }
+
+        if inverse {
+            let inv_n = 1.0 / n as f32;
+            for c in buf.iter_mut() {
+                c.re *= inv_n;
+                c.im *= inv_n;
+            }
         }
     }
 }
 
 /// Uniformly partitioned overlap-save stereo FFT convolver for real SRIRs.
 ///
-/// Latency is `0` extra blocks when driven at `block_size` (or bounded by
-/// `part_size` when fed arbitrary smaller chunks). All memory is pre-allocated
-/// on construction so `process_stereo` is strictly allocation-free.
+/// Uses complex-packed stereo FFT (`L + i·R` -> 1 forward FFT + 1 inverse FFT per partition),
+/// half-spectrum (`N/2 + 1`) conjugate-symmetric MAC, and precomputed twiddle tables for
+/// ~3–4× lower CPU cost than naive dual-channel complex convolution.
+/// All memory is pre-allocated on construction so `process_stereo` is strictly allocation-free.
 #[derive(Debug, Clone)]
 pub struct PartitionedConvolver {
     part_size: usize,
     fft_size: usize,
+    half_bins: usize,
     num_parts: usize,
-    /// Pre-transformed IR partitions `[part * fft_size .. (part+1) * fft_size]`.
+    plan: FftPlan,
+    /// Pre-transformed half-spectrum IR partitions `[part * half_bins .. (part+1) * half_bins]`.
     ir_l: Vec<Complex>,
     ir_r: Vec<Complex>,
-    /// Frequency-domain delay line of past input block spectra.
+    /// Frequency-domain delay line of past input block half-spectra.
     fdl_l: Vec<Complex>,
     fdl_r: Vec<Complex>,
     fdl_pos: usize,
@@ -137,36 +181,53 @@ impl PartitionedConvolver {
     pub fn from_stereo_ir(ir_left: &[f32], ir_right: &[f32], part_size: usize) -> Self {
         let part_size = part_size.max(64).next_power_of_two();
         let fft_size = part_size * 2;
+        let half_bins = fft_size / 2 + 1;
         let ir_len = ir_left.len().max(ir_right.len()).max(1);
         let num_parts = ir_len.div_ceil(part_size);
+        let plan = FftPlan::new(fft_size);
 
-        let mut ir_l = vec![Complex::default(); num_parts * fft_size];
-        let mut ir_r = vec![Complex::default(); num_parts * fft_size];
+        let mut ir_l = vec![Complex::default(); num_parts * half_bins];
+        let mut ir_r = vec![Complex::default(); num_parts * half_bins];
+        let mut tmp = vec![Complex::default(); fft_size];
 
         for p in 0..num_parts {
             let start = p * part_size;
-            let dst_l = &mut ir_l[p * fft_size..(p + 1) * fft_size];
-            let dst_r = &mut ir_r[p * fft_size..(p + 1) * fft_size];
+            tmp.fill(Complex::default());
             for k in 0..part_size {
                 if start + k < ir_left.len() {
-                    dst_l[k].re = ir_left[start + k];
+                    tmp[k].re = ir_left[start + k];
                 }
                 if start + k < ir_right.len() {
-                    dst_r[k].re = ir_right[start + k];
+                    tmp[k].im = ir_right[start + k];
                 }
             }
-            fft_inplace(dst_l, false);
-            fft_inplace(dst_r, false);
+            plan.execute(&mut tmp, false);
+            let dst_l = &mut ir_l[p * half_bins..(p + 1) * half_bins];
+            let dst_r = &mut ir_r[p * half_bins..(p + 1) * half_bins];
+            for k in 0..half_bins {
+                let z = tmp[k];
+                let zn = tmp[(fft_size - k) & (fft_size - 1)];
+                dst_l[k] = Complex {
+                    re: 0.5 * (z.re + zn.re),
+                    im: 0.5 * (z.im - zn.im),
+                };
+                dst_r[k] = Complex {
+                    re: 0.5 * (z.im + zn.im),
+                    im: 0.5 * (zn.re - z.re),
+                };
+            }
         }
 
         Self {
             part_size,
             fft_size,
+            half_bins,
             num_parts,
+            plan,
             ir_l,
             ir_r,
-            fdl_l: vec![Complex::default(); num_parts * fft_size],
-            fdl_r: vec![Complex::default(); num_parts * fft_size],
+            fdl_l: vec![Complex::default(); num_parts * half_bins],
+            fdl_r: vec![Complex::default(); num_parts * half_bins],
             fdl_pos: 0,
             in_buf_l: vec![0.0; fft_size],
             in_buf_r: vec![0.0; fft_size],
@@ -175,8 +236,8 @@ impl PartitionedConvolver {
             out_buf_r: vec![0.0; part_size],
             out_read: 0,
             fft_tmp: vec![Complex::default(); fft_size],
-            acc_l: vec![Complex::default(); fft_size],
-            acc_r: vec![Complex::default(); fft_size],
+            acc_l: vec![Complex::default(); half_bins],
+            acc_r: vec![Complex::default(); half_bins],
         }
     }
 
@@ -204,31 +265,40 @@ impl PartitionedConvolver {
     fn process_partition(&mut self) {
         let p_sz = self.part_size;
         let n = self.fft_size;
+        let hb = self.half_bins;
 
-        // FFT left input `[prev_block | curr_block]` into FDL slot `fdl_pos`.
-        let slot_off = self.fdl_pos * n;
+        // Pack L + i*R into a single forward FFT and unpack half-spectra into FDL slot.
         for i in 0..n {
-            self.fdl_l[slot_off + i] = Complex {
+            self.fft_tmp[i] = Complex {
                 re: self.in_buf_l[i],
-                im: 0.0,
-            };
-            self.fdl_r[slot_off + i] = Complex {
-                re: self.in_buf_r[i],
-                im: 0.0,
+                im: self.in_buf_r[i],
             };
         }
-        fft_inplace(&mut self.fdl_l[slot_off..slot_off + n], false);
-        fft_inplace(&mut self.fdl_r[slot_off..slot_off + n], false);
+        self.plan.execute(&mut self.fft_tmp, false);
+
+        let slot_off = self.fdl_pos * hb;
+        for k in 0..hb {
+            let z = self.fft_tmp[k];
+            let zn = self.fft_tmp[(n - k) & (n - 1)];
+            self.fdl_l[slot_off + k] = Complex {
+                re: 0.5 * (z.re + zn.re),
+                im: 0.5 * (z.im - zn.im),
+            };
+            self.fdl_r[slot_off + k] = Complex {
+                re: 0.5 * (z.im + zn.im),
+                im: 0.5 * (zn.re - z.re),
+            };
+        }
 
         self.acc_l.fill(Complex::default());
         self.acc_r.fill(Complex::default());
 
-        // Multiply-accumulate all IR partitions with matching FDL slots.
+        // Half-spectrum multiply-accumulate across all IR partitions (2x fewer MACs!).
         for p in 0..self.num_parts {
             let fdl_idx = (self.fdl_pos + self.num_parts - p) % self.num_parts;
-            let f_off = fdl_idx * n;
-            let h_off = p * n;
-            for k in 0..n {
+            let f_off = fdl_idx * hb;
+            let h_off = p * hb;
+            for k in 0..hb {
                 let prod_l = self.fdl_l[f_off + k].mul(self.ir_l[h_off + k]);
                 let prod_r = self.fdl_r[f_off + k].mul(self.ir_r[h_off + k]);
                 self.acc_l[k] = self.acc_l[k].add(prod_l);
@@ -236,17 +306,33 @@ impl PartitionedConvolver {
             }
         }
 
-        // IFFT left & right; valid overlap-save samples are in `[p_sz .. 2*p_sz)`.
-        self.fft_tmp.copy_from_slice(&self.acc_l);
-        fft_inplace(&mut self.fft_tmp, true);
-        for i in 0..p_sz {
-            self.out_buf_l[i] = flush_denormal(self.fft_tmp[p_sz + i].re);
+        // Reconstruct packed complex spectrum `Y_L + i*Y_R` using conjugate symmetry for 1 IFFT!
+        let half = n / 2;
+        self.fft_tmp[0] = Complex {
+            re: self.acc_l[0].re - self.acc_r[0].im,
+            im: self.acc_l[0].im + self.acc_r[0].re,
+        };
+        self.fft_tmp[half] = Complex {
+            re: self.acc_l[half].re - self.acc_r[half].im,
+            im: self.acc_l[half].im + self.acc_r[half].re,
+        };
+        for k in 1..half {
+            let yl = self.acc_l[k];
+            let yr = self.acc_r[k];
+            self.fft_tmp[k] = Complex {
+                re: yl.re - yr.im,
+                im: yl.im + yr.re,
+            };
+            self.fft_tmp[n - k] = Complex {
+                re: yl.re + yr.im,
+                im: -yl.im + yr.re,
+            };
         }
-
-        self.fft_tmp.copy_from_slice(&self.acc_r);
-        fft_inplace(&mut self.fft_tmp, true);
+        self.plan.execute(&mut self.fft_tmp, true);
         for i in 0..p_sz {
-            self.out_buf_r[i] = flush_denormal(self.fft_tmp[p_sz + i].re);
+            let c = self.fft_tmp[p_sz + i];
+            self.out_buf_l[i] = flush_denormal(c.re);
+            self.out_buf_r[i] = flush_denormal(c.im);
         }
 
         // Shift current input block into the previous-block half for next partition.

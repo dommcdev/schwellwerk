@@ -472,10 +472,7 @@ fn enclosure_sheet_body(
     let bar_w = 280.0_f32;
     let fill_w = (bar_w * live_val.clamp(0.0, 1.0)).max(0.0);
     let rev = existing.as_ref().is_some_and(|b| b.reversed);
-    let b_rev = existing.clone().unwrap_or(MidiEnclosureBinding {
-        enclosure_id,
-        ..Default::default()
-    });
+    let existing_for_rev = existing.clone();
     let live_bar = row()
         .gap(10.0)
         .center_y()
@@ -514,10 +511,12 @@ fn enclosure_sheet_body(
                 Switch::new(rev)
                     .label("Reverse direction")
                     .hide_label()
+                    .disabled(existing_for_rev.is_none())
                     .on_toggle(move |s: &mut AppState| {
-                        let mut next = b_rev.clone();
-                        next.reversed = !rev;
-                        s.upsert_enclosure_binding(next);
+                        if let Some(mut next) = existing_for_rev.clone() {
+                            next.reversed = !rev;
+                            s.upsert_enclosure_binding(next);
+                        }
                     })
                     .build(k),
             ),

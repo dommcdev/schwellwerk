@@ -616,7 +616,8 @@ fn build_full_or_compact_organ(
         }
     }
 
-    // 5. Tremulants
+    // 5. Tremulants (and remember optional WindCompartmentID linkage)
+    let mut trem_windchests: Vec<(u16, Option<u16>)> = Vec::new();
     for row in tables.get("Tremulant").into_iter().flatten() {
         if let Some(tid) = parse_u32(row, "TremulantID") {
             let name = row
@@ -624,6 +625,8 @@ fn build_full_or_compact_organ(
                 .cloned()
                 .unwrap_or_else(|| format!("Tremulant {tid}"));
             let freq_hz = parse_f64(row, "FrequencyWhenEngagedHz", 4.5).max(0.5) as f32;
+            let wc_link = parse_u32(row, "WindCompartmentID").map(|w| w as u16);
+            trem_windchests.push((tid as u16, wc_link));
             organ.tremulants.push(TremulantDefinition {
                 id: tid as u16,
                 name,
@@ -774,6 +777,23 @@ fn build_full_or_compact_organ(
             physics: None,
         });
         report.windchests_imported = 1;
+    }
+
+    // Attach tremulants to their target windchest (or all windchests if unlinked/general).
+    for (tid, wc_link) in trem_windchests {
+        if let Some(wc_id) = wc_link
+            && let Some(&wc_idx) = windchest_map.get(&wc_id)
+        {
+            if !organ.windchests[wc_idx].tremulants.contains(&tid) {
+                organ.windchests[wc_idx].tremulants.push(tid);
+            }
+        } else {
+            for wc in &mut organ.windchests {
+                if !wc.tremulants.contains(&tid) {
+                    wc.tremulants.push(tid);
+                }
+            }
+        }
     }
 
     // 7. Divisions & Primary Playable Keyboards (cleanly deduplicating CustPg* helper keyboards!)
@@ -1045,9 +1065,10 @@ fn build_full_or_compact_organ(
             let mut voicing = VoicingParams::default();
             voicing.pitch_tuning_cents =
                 parse_f64(prow, "Pitch_Tempered_BaseTuningDeviation", 0.0);
+            let mut layer0_voicing = VoicingParams::default();
             if let Some(&(lg, ld)) = layer_by_pipe.get(&(pid, 0)) {
-                voicing.gain_db += lg;
-                voicing.pitch_tuning_cents += ld;
+                layer0_voicing.gain_db = lg;
+                layer0_voicing.pitch_tuning_cents = ld;
             }
 
             // 3D position (Z optional -> default 2.0 m if X/Y present, as in Lemmer!).
@@ -1120,6 +1141,7 @@ fn build_full_or_compact_organ(
                 },
                 midi_note,
                 voicing,
+                layer0_voicing,
                 midi_key_override: None,
                 midi_pitch_fraction_override: None,
                 attacks,
@@ -1505,6 +1527,7 @@ fn build_codm_organ(
                 },
                 midi_note: midi,
                 voicing,
+                layer0_voicing: VoicingParams::default(),
                 midi_key_override: None,
                 midi_pitch_fraction_override: None,
                 attacks: vec![SampleRef::new(resolved)],

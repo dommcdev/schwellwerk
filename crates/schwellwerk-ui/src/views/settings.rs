@@ -224,7 +224,12 @@ fn audio_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
         })
         .build(k, layer);
 
-    let latency_ms = s.config.buffer_frames as f64 / 48.0;
+    let sr_khz = if s.telemetry.sample_rate > 0 {
+        s.telemetry.sample_rate as f64 / 1000.0
+    } else {
+        48.0
+    };
+    let latency_ms = s.config.buffer_frames as f64 / sr_khz;
     let speed_hint = format!(
         "About {:.1} ms delay. If you hear crackles or dropouts, choose a slower setting.",
         latency_ms

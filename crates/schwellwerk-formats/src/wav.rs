@@ -390,15 +390,18 @@ pub fn read_wav_frame_range(
     Ok(decoded / ch)
 }
 
-/// Read a WAV header plus only the prefix frames `[start_frame .. start_frame + max_frames]`
-/// (for hybrid attack-resident / release-prefix loading).
-pub fn read_wav_prefix(
+/// Read a WAV header plus a prefix range computed from the parsed header, in a
+/// single `File::open` (halves filesystem syscalls during parallel organ loading).
+pub fn read_wav_header_and_prefix_with<F>(
     path: impl AsRef<Path>,
-    start_frame: usize,
-    max_frames: usize,
-) -> Result<(WavHeader, Vec<f32>), WavError> {
+    compute_range: F,
+) -> Result<(WavHeader, Vec<f32>), WavError>
+where
+    F: FnOnce(&WavHeader) -> (usize, usize),
+{
     let mut file = File::open(path)?;
     let header = read_wav_header_from_file(&mut file)?;
+    let (start_frame, max_frames) = compute_range(&header);
     let ch = header.channels as usize;
     let actual_start = start_frame.min(header.num_frames);
     let to_read = max_frames.min(header.num_frames.saturating_sub(actual_start));
@@ -408,6 +411,16 @@ pub fn read_wav_prefix(
         read_wav_frame_range(&mut file, &header, actual_start, to_read, &mut raw, &mut out)?;
     out.truncate(read_frames * ch);
     Ok((header, out))
+}
+
+/// Read a WAV header plus only the prefix frames `[start_frame .. start_frame + max_frames]`
+/// (for hybrid attack-resident / release-prefix loading).
+pub fn read_wav_prefix(
+    path: impl AsRef<Path>,
+    start_frame: usize,
+    max_frames: usize,
+) -> Result<(WavHeader, Vec<f32>), WavError> {
+    read_wav_header_and_prefix_with(path, |_| (start_frame, max_frames))
 }
 
 /// Read an entire WAV file from disk, validating all chunk boundaries and extracting

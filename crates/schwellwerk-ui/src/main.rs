@@ -83,11 +83,11 @@ fn on_key(s: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
 
-    // Do not intercept plain letter keys when the user is typing in Settings/Library search.
-    let typing_search = s.ws.visible_tabs().contains(&Tab::Settings)
-        && !s.settings_filter.text.is_empty()
-        || s.ws.visible_tabs().contains(&Tab::Library) && !s.library_filter.text.is_empty();
-    if typing_search {
+    // Do not intercept plain letter keys when Settings or Library is open (prevents
+    // swallowing the first character typed into an empty search box).
+    let visible = s.ws.visible_tabs();
+    let in_text_tab = visible.contains(&Tab::Settings) || visible.contains(&Tab::Library);
+    if in_text_tab {
         return false;
     }
 

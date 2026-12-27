@@ -263,11 +263,21 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     } else if matching.is_empty() {
         body = body.child(style::dim_text(k, "No organs match your search."));
     } else {
+        let filtered = !s.library_filter.text.trim().is_empty();
         let mlen = matching.len();
         let rows: Vec<El> = matching
             .into_iter()
             .enumerate()
-            .map(|(pos, (idx, entry))| organ_row(s, k, idx, entry, pos == 0, pos + 1 == mlen))
+            .map(|(pos, (idx, entry))| {
+                organ_row(
+                    s,
+                    k,
+                    idx,
+                    entry,
+                    filtered || pos == 0,
+                    filtered || pos + 1 == mlen,
+                )
+            })
             .collect();
         body = body.child(style::rows_box(k, rows));
     }

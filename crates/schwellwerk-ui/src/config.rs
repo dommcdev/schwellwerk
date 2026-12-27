@@ -370,6 +370,9 @@ pub const USER_GENERAL_SLOTS: usize = 10;
 pub struct OrganUserMemory {
     pub organ_name: String,
     pub generals: Vec<Option<CombinationDefinition>>,
+    /// Persisted per-organ microphone perspective gains (`layer_index 0..8`).
+    #[serde(default)]
+    pub perspective_gains: Vec<f32>,
 }
 
 impl Default for OrganUserMemory {
@@ -377,6 +380,7 @@ impl Default for OrganUserMemory {
         Self {
             organ_name: String::new(),
             generals: vec![None; USER_GENERAL_SLOTS],
+            perspective_gains: Vec::new(),
         }
     }
 }
