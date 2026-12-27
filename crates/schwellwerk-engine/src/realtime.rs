@@ -63,6 +63,8 @@ pub enum AudioCommand {
     SetNaturalVariation(f32),
     SetTouchSensitivity(f32),
     SetTemperatureDeltaC(f32),
+    SetReleaseTailScale(f32),
+    SetStereoWidth(f32),
     SetRankVoicing { rank_id: RankId, voicing: RankVoicingOverride },
     AllNotesOff,
 }
@@ -348,6 +350,8 @@ struct ConsoleRouter {
     prev_cc_values: BTreeMap<(DeviceId, u8, u8), u8>,
     /// Pending UI-level actions (e.g. GeneralPiston / StepperNext / StepperPrev) drained by UI.
     pending_ui_actions: Vec<MidiControlAction>,
+    /// Latest MIDI Crescendo pedal position (`enclosure_id == 0`) to be applied by UI.
+    pending_crescendo: Option<f32>,
     /// Lock-free 24-bit stereo WAV live audio recorder.
     recorder: LiveRecorder,
     /// Monotonic sequence counter & most recent MIDI event for MIDI Learn.
@@ -717,6 +721,29 @@ impl OrganController {
         }
     }
 
+    pub fn set_release_tail_scale(&self, scale: f32) {
+        if let Ok(mut g) = self.router.lock() {
+            let _ = g
+                .cmd_tx
+                .push(AudioCommand::SetReleaseTailScale(scale.clamp(0.15, 1.0)));
+        }
+    }
+
+    pub fn set_stereo_width(&self, width: f32) {
+        if let Ok(mut g) = self.router.lock() {
+            let _ = g
+                .cmd_tx
+                .push(AudioCommand::SetStereoWidth(width.clamp(0.0, 1.5)));
+        }
+    }
+
+    pub fn take_pending_crescendo(&self) -> Option<f32> {
+        self.router
+            .lock()
+            .ok()
+            .and_then(|mut r| r.pending_crescendo.take())
+    }
+
     pub fn start_recording(&self, path: std::path::PathBuf) -> Result<(), String> {
         self.router
             .lock()
@@ -776,6 +803,18 @@ impl OrganController {
             .lock()
             .ok()
             .map(|r| r.console.capture_combination(&r.organ, combo_id, name))
+    }
+
+    pub fn capture_divisional(
+        &self,
+        manual_id: ManualId,
+        combo_id: u32,
+        name: String,
+    ) -> Option<CombinationDefinition> {
+        self.router
+            .lock()
+            .ok()
+            .map(|r| r.console.capture_divisional(&r.organ, manual_id, combo_id, name))
     }
 
     pub fn general_cancel(&self) {
@@ -931,6 +970,25 @@ impl OrganController {
                             let actions = r.console.disconnect_device(&r.organ, device);
                             r.push_actions(&actions);
                         }
+                        64 | 66 => {
+                            let down = val >= 64;
+                            let manual = r
+                                .manual_bindings
+                                .iter()
+                                .find(|b| {
+                                    (b.device_name.is_none()
+                                        || b.device_name.as_deref() == dev_name.as_deref())
+                                        && (b.channel.is_none() || b.channel == Some(ch))
+                                })
+                                .map(|b| b.manual_id)
+                                .unwrap_or(r.channel_to_manual[ch as usize]);
+                            let actions = if cc == 64 {
+                                r.console.set_sustain(&r.organ, device, manual, down)
+                            } else {
+                                r.console.set_sostenuto(&r.organ, device, manual, down)
+                            };
+                            r.push_actions(&actions);
+                        }
                         _ => {
                             r.record_midi(
                                 dev_name.clone().unwrap_or_else(|| format!("Device {device}")),
@@ -954,8 +1012,12 @@ impl OrganController {
                             if let Some((enc_id, norm)) =
                                 r.resolve_enclosure(dev_name.as_deref(), ch, cc, val)
                             {
-                                let actions = r.console.set_enclosure(device, enc_id, norm);
-                                r.push_actions(&actions);
+                                if enc_id == 0 {
+                                    r.pending_crescendo = Some(norm);
+                                } else {
+                                    let actions = r.console.set_enclosure(device, enc_id, norm);
+                                    r.push_actions(&actions);
+                                }
                             }
                         }
                     }
@@ -1110,6 +1172,7 @@ impl LiveAudioSession {
             control_bindings: Vec::new(),
             prev_cc_values: BTreeMap::new(),
             pending_ui_actions: Vec::new(),
+            pending_crescendo: None,
             recorder,
             midi_seq: 0,
             last_midi_event: None,
@@ -1215,6 +1278,12 @@ impl LiveAudioSession {
                             }
                             AudioCommand::SetTemperatureDeltaC(dt) => {
                                 engine.config.temperature_delta_c = dt.clamp(-10.0, 10.0);
+                            }
+                            AudioCommand::SetReleaseTailScale(sc) => {
+                                engine.config.release_tail_scale = sc.clamp(0.15, 1.0);
+                            }
+                            AudioCommand::SetStereoWidth(w) => {
+                                engine.config.stereo_width = w.clamp(0.0, 1.5);
                             }
                             AudioCommand::SetRankVoicing { rank_id, voicing } => {
                                 engine.set_rank_voicing(rank_id, voicing);
@@ -1453,6 +1522,7 @@ mod tests {
             control_bindings: Vec::new(),
             prev_cc_values: BTreeMap::new(),
             pending_ui_actions: Vec::new(),
+            pending_crescendo: None,
             recorder,
             midi_seq: 0,
             last_midi_event: None,

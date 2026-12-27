@@ -70,6 +70,11 @@ pub struct EngineConfig {
     /// Physics: flue pipes shift `+3.0 cents / °C` (speed of sound `c ∝ sqrt(T)`), while
     /// lingual reeds stay nearly fixed (`+0.3 cents / °C`), modeling authentic seasonal drift!
     pub temperature_delta_c: f32,
+    /// Recorded release tail length scale (`0.15..=1.0`; `1.0` = unaltered full recording,
+    /// `< 1.0` smoothly shortens wet release tails to prevent double reverb in custom rooms).
+    pub release_tail_scale: f32,
+    /// Mid/Side stereo image width (`0.0` = mono, `1.0` = natural recording, `1.5` = wide gallery).
+    pub stereo_width: f32,
 }
 
 impl Default for EngineConfig {
@@ -92,6 +97,8 @@ impl Default for EngineConfig {
             natural_variation: 0.35,
             touch_sensitivity: 0.0,
             temperature_delta_c: 0.0,
+            release_tail_scale: 1.0,
+            stereo_width: 1.0,
         }
     }
 }
@@ -1151,6 +1158,13 @@ impl OrganEngine {
 
                 let apply_spatial_pan =
                     use_room || self.organ.metadata.acoustics != AcousticsKind::Wet;
+                let rel_scale = self.config.release_tail_scale.clamp(0.15, 1.0);
+                let rel_decay_mul = if rel_scale >= 0.99 {
+                    1.0_f32
+                } else {
+                    let tau_s = 0.06 + 1.80 * rel_scale * rel_scale;
+                    (-1.0 / (tau_s * self.config.sample_rate as f32)).exp()
+                };
                 let underrun = v.render_add(
                     &self.samples,
                     &self.streams,
@@ -1159,6 +1173,7 @@ impl OrganEngine {
                     voice_pitch_mod,
                     total_amp,
                     total_brightness_db,
+                    rel_decay_mul,
                     apply_spatial_pan,
                     &mut self.scratch_l[..n],
                     &mut self.scratch_r[..n],
@@ -1241,6 +1256,17 @@ impl OrganEngine {
                     &mut left[..n],
                     &mut right[..n],
                 );
+            }
+        }
+
+        // Mid/Side stereo image width (exact bypass at 1.0).
+        let width = self.config.stereo_width.clamp(0.0, 1.5);
+        if (width - 1.0).abs() > 0.005 {
+            for i in 0..n {
+                let m = 0.5 * (left[i] + right[i]);
+                let s = 0.5 * (left[i] - right[i]) * width;
+                left[i] = m + s;
+                right[i] = m - s;
             }
         }
 

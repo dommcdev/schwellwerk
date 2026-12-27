@@ -628,8 +628,13 @@ impl AppState {
                 }
             }
 
+            let pending_cresc = sess.controller.take_pending_crescendo();
             let pending_actions = sess.controller.take_pending_control_actions();
-            if let Some(ev) = sess.controller.last_midi_event() {
+            let last_ev = sess.controller.last_midi_event();
+            if let Some(cresc) = pending_cresc {
+                self.set_crescendo(cresc);
+            }
+            if let Some(ev) = last_ev {
                 self.poll_midi_sheet_event(&ev);
                 self.poll_control_learn_event(&ev);
             }
@@ -1370,11 +1375,77 @@ impl AppState {
         }
     }
 
+    pub fn press_divisional(&mut self, manual_id: ManualId, slot: usize) {
+        if slot >= crate::config::USER_DIVISIONAL_SLOTS {
+            return;
+        }
+        let Some(sess) = &self.session else {
+            return;
+        };
+        if self.combination_set_mode {
+            let name = format!("Div {} · {}", manual_id, slot + 1);
+            if let Some(combo) = sess.controller.capture_divisional(
+                manual_id,
+                2000 + (manual_id as u32) * 16 + slot as u32,
+                name.clone(),
+            ) {
+                let slots = self
+                    .user_memory
+                    .divisionals
+                    .entry(manual_id)
+                    .or_insert_with(|| vec![None; crate::config::USER_DIVISIONAL_SLOTS]);
+                if slots.len() < crate::config::USER_DIVISIONAL_SLOTS {
+                    slots.resize(crate::config::USER_DIVISIONAL_SLOTS, None);
+                }
+                slots[slot] = Some(combo);
+                self.combination_set_mode = false;
+                if let Some(path) = &self.organ_path {
+                    let _ = self.user_memory.save_for_organ(&self.xdg, path);
+                }
+                self.status_message = Some(format!("Saved divisional preset {name}."));
+            }
+        } else if let Some(Some(combo)) = self
+            .user_memory
+            .divisionals
+            .get(&manual_id)
+            .and_then(|v| v.get(slot))
+        {
+            sess.controller.apply_combination(combo);
+        } else {
+            self.status_message = Some(format!(
+                "Divisional {} is empty — click Set, then click {} to save this division's stops.",
+                slot + 1,
+                slot + 1
+            ));
+        }
+    }
+
     pub fn set_temperature_delta_c(&mut self, delta_c: f32, persist: bool) {
         self.config.temperature_delta_c = delta_c.clamp(-10.0, 10.0);
         if let Some(sess) = &self.session {
             sess.controller
                 .set_temperature_delta_c(self.config.temperature_delta_c);
+        }
+        if persist {
+            self.save_config();
+        }
+    }
+
+    pub fn set_release_tail_scale(&mut self, scale: f32, persist: bool) {
+        self.config.release_tail_scale = scale.clamp(0.15, 1.0);
+        if let Some(sess) = &self.session {
+            sess.controller
+                .set_release_tail_scale(self.config.release_tail_scale);
+        }
+        if persist {
+            self.save_config();
+        }
+    }
+
+    pub fn set_stereo_width(&mut self, width: f32, persist: bool) {
+        self.config.stereo_width = width.clamp(0.0, 1.5);
+        if let Some(sess) = &self.session {
+            sess.controller.set_stereo_width(self.config.stereo_width);
         }
         if persist {
             self.save_config();
@@ -1673,6 +1744,8 @@ fn load_organ_worker(path: &Path, cfg: &AppConfig) -> Result<LoadedOrganResult, 
             natural_variation: cfg.natural_variation,
             touch_sensitivity: cfg.touch_sensitivity,
             temperature_delta_c: cfg.temperature_delta_c,
+            release_tail_scale: cfg.release_tail_scale,
+            stereo_width: cfg.stereo_width,
             ..Default::default()
         },
     );

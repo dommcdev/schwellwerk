@@ -145,6 +145,8 @@ pub struct AppConfig {
     pub natural_variation: f32,
     pub touch_sensitivity: f32,
     pub temperature_delta_c: f32,
+    pub release_tail_scale: f32,
+    pub stereo_width: f32,
     pub eq_low_db: f32,
     pub eq_mid_db: f32,
     pub eq_high_db: f32,
@@ -182,6 +184,8 @@ impl Default for AppConfig {
             natural_variation: 0.35,
             touch_sensitivity: 0.0,
             temperature_delta_c: 0.0,
+            release_tail_scale: 1.0,
+            stereo_width: 1.0,
             eq_low_db: 0.0,
             eq_mid_db: 0.0,
             eq_high_db: 0.0,
@@ -416,12 +420,18 @@ pub fn now_epoch_secs() -> i64 {
 /// Number of user-capturable General piston slots persisted per organ.
 pub const USER_GENERAL_SLOTS: usize = 10;
 
+/// Number of user-capturable Divisional piston slots per manual.
+pub const USER_DIVISIONAL_SLOTS: usize = 5;
+
 /// Per-organ user combination memory persisted in `$XDG_DATA_HOME/schwellwerk/registrations/`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OrganUserMemory {
     pub organ_name: String,
     pub generals: Vec<Option<CombinationDefinition>>,
+    /// Per-manual divisional pistons (`ManualId -> Vec<Option<CombinationDefinition>>`).
+    #[serde(default)]
+    pub divisionals: HashMap<u16, Vec<Option<CombinationDefinition>>>,
     /// Unlimited recital sequencer steps (persisted per organ, stepped by Prev/Next & MIDI footswitch).
     #[serde(default)]
     pub sequencer: Vec<CombinationDefinition>,
@@ -438,6 +448,7 @@ impl Default for OrganUserMemory {
         Self {
             organ_name: String::new(),
             generals: vec![None; USER_GENERAL_SLOTS],
+            divisionals: HashMap::new(),
             sequencer: Vec::new(),
             perspective_gains: Vec::new(),
             rank_voicing: HashMap::new(),

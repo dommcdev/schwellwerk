@@ -505,6 +505,28 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             ));
         }
 
+        let mut div_pistons = row().gap(4.0).center_y();
+        for slot in 0..crate::config::USER_DIVISIONAL_SLOTS {
+            let filled = s
+                .user_memory
+                .divisionals
+                .get(&mid)
+                .and_then(|v| v.get(slot))
+                .is_some_and(|c| c.is_some());
+            div_pistons = div_pistons.child(
+                Button::new(format!("D{}", slot + 1))
+                    .variant(if filled {
+                        ButtonVariant::Outline
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut AppState| s.press_divisional(mid, slot))
+                    .build(k)
+                    .key(format!("div-{mid}-p-{slot}")),
+            );
+        }
+
         divisions = divisions.child(
             col()
                 .key(format!("c-div-{mid}"))
@@ -551,6 +573,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                                 .build(k),
                         ),
                 )
+                .child(div_pistons)
                 .child(items),
         );
     }

@@ -67,6 +67,8 @@ pub struct Voice {
     tilt_lp_r: f32,
     /// Smoothly tracked per-voice amplitude modulation for click-free per-sample ramping.
     prev_amp_mod: f32,
+    /// Optional release-tail shortening envelope (`1.0` -> `0.0` when user tightens wet releases).
+    rel_env: f32,
     pub sample_id: Option<SampleId>,
     pub stream: Option<StreamHandle>,
     /// Continuous absolute source frame position (`f64` eliminates 13-bit quantization).
@@ -115,6 +117,7 @@ impl Default for Voice {
             tilt_lp_l: 0.0,
             tilt_lp_r: 0.0,
             prev_amp_mod: 1.0,
+            rel_env: 1.0,
             sample_id: None,
             stream: None,
             phase: 0.0,
@@ -179,6 +182,7 @@ impl Voice {
         self.tilt_lp_l = 0.0;
         self.tilt_lp_r = 0.0;
         self.prev_amp_mod = 1.0;
+        self.rel_env = 1.0;
         self.sample_id = Some(sample_id);
         self.stream = stream;
         self.phase = start_phase;
@@ -233,6 +237,7 @@ impl Voice {
         self.tilt_lp_l = 0.0;
         self.tilt_lp_r = 0.0;
         self.prev_amp_mod = 1.0;
+        self.rel_env = 1.0;
         self.sample_id = Some(sample_id);
         self.stream = stream;
         self.phase = start_phase;
@@ -296,6 +301,7 @@ impl Voice {
         pitch_mod_ratio: f64,
         amp_mod_target: f32,
         brightness_db: f32,
+        release_decay_mul: f32,
         apply_spatial_pan: bool,
         out_l: &mut [f32],
         out_r: &mut [f32],
@@ -530,6 +536,17 @@ impl Voice {
                 let u = (self.age_frames as f32 / self.onset_ramp_frames as f32).clamp(0.0, 1.0);
                 // Smooth convex pallet opening curve starting at 0.30 -> 1.0
                 env *= 0.30 + 0.70 * (u * (2.0 - u));
+            }
+
+            // Optional release-tail shortening (allows drying out wet sample sets cleanly
+            // before applying a different room preset or custom IR, and frees voices early!).
+            if self.kind == VoiceKind::Release && release_decay_mul < 0.999_999 {
+                self.rel_env = flush_denormal(self.rel_env * release_decay_mul);
+                env *= self.rel_env;
+                if self.rel_env < 1e-4 {
+                    self.stop(streams);
+                    break;
+                }
             }
 
             if use_tilt {

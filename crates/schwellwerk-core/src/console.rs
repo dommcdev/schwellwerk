@@ -38,6 +38,12 @@ pub struct ConsoleState {
     /// Storing the sounded note at key-down ensures changing transpose mid-chord
     /// always releases the exact pipe that started (zero stuck notes).
     held_keys: BTreeMap<KeyOrigin, (u8, u8)>,
+    /// Sustain (CC 64) pedal state per `(device, manual)` and keys latched by sustain.
+    sustain_down: BTreeSet<(DeviceId, ManualId)>,
+    sustained_keys: BTreeMap<KeyOrigin, (u8, u8)>,
+    /// Sostenuto (CC 66) pedal state per `(device, manual)` and keys latched at press time.
+    sostenuto_down: BTreeSet<(DeviceId, ManualId)>,
+    sostenuto_keys: BTreeMap<KeyOrigin, (u8, u8)>,
     /// Live console transpose in semitones (`-12..=12`).
     transpose_semitones: i8,
     /// Engaged stops (manual hand-drawn layer).
@@ -85,6 +91,10 @@ impl ConsoleState {
 
         Self {
             held_keys: BTreeMap::new(),
+            sustain_down: BTreeSet::new(),
+            sustained_keys: BTreeMap::new(),
+            sostenuto_down: BTreeSet::new(),
+            sostenuto_keys: BTreeMap::new(),
             transpose_semitones: 0,
             stops_engaged,
             couplers_engaged,
@@ -167,10 +177,67 @@ impl ConsoleState {
             manual,
             midi_note,
         };
-        if self.held_keys.remove(&origin).is_none() {
+        let Some(prev) = self.held_keys.remove(&origin) else {
+            return Vec::new();
+        };
+        if self.sustain_down.contains(&(device, manual)) {
+            self.sustained_keys.insert(origin, prev);
             return Vec::new();
         }
         self.reconcile_pipes(organ)
+    }
+
+    /// Press or release Sustain (damper, CC 64) on `(device, manual)`.
+    pub fn set_sustain(
+        &mut self,
+        organ: &OrganDefinition,
+        device: DeviceId,
+        manual: ManualId,
+        down: bool,
+    ) -> Vec<ConsoleAction> {
+        if down {
+            self.sustain_down.insert((device, manual));
+            Vec::new()
+        } else {
+            self.sustain_down.remove(&(device, manual));
+            let before = self.sustained_keys.len();
+            self.sustained_keys
+                .retain(|k, _| !(k.device == device && k.manual == manual));
+            if self.sustained_keys.len() == before {
+                return Vec::new();
+            }
+            self.reconcile_pipes(organ)
+        }
+    }
+
+    /// Press or release Sostenuto (CC 66) on `(device, manual)`:
+    /// latches ONLY keys physically held at the instant the pedal goes down.
+    pub fn set_sostenuto(
+        &mut self,
+        organ: &OrganDefinition,
+        device: DeviceId,
+        manual: ManualId,
+        down: bool,
+    ) -> Vec<ConsoleAction> {
+        if down {
+            if self.sostenuto_down.insert((device, manual)) {
+                for (&origin, &val) in &self.held_keys {
+                    if origin.device == device && origin.manual == manual {
+                        self.sostenuto_keys.insert(origin, val);
+                    }
+                }
+            }
+            Vec::new()
+        } else {
+            self.sostenuto_down.remove(&(device, manual));
+            let before = self.sostenuto_keys.len();
+            self.sostenuto_keys
+                .retain(|k, _| !(k.device == device && k.manual == manual));
+            if self.sostenuto_keys.len() == before {
+                return Vec::new();
+            }
+            self.reconcile_pipes(organ)
+        }
     }
 
     /// Engage or disengage a stop; reconciles currently held keys immediately.
@@ -318,6 +385,33 @@ impl ConsoleState {
         }
     }
 
+    /// Capture a divisional combination scoped strictly to stops & couplers on `manual_id`.
+    pub fn capture_divisional(
+        &self,
+        organ: &OrganDefinition,
+        manual_id: ManualId,
+        id: u32,
+        name: String,
+    ) -> CombinationDefinition {
+        CombinationDefinition {
+            id,
+            name,
+            is_general_cancel: false,
+            stops: organ
+                .stops
+                .iter()
+                .filter(|s| s.manual_id == manual_id && s.store_in_divisional)
+                .map(|s| (s.id, self.stops_engaged.contains(&s.id)))
+                .collect(),
+            couplers: organ
+                .couplers
+                .iter()
+                .filter(|c| c.source_manual == manual_id)
+                .map(|c| (c.id, self.couplers_engaged.contains(&c.id)))
+                .collect(),
+        }
+    }
+
     /// Handle transport disconnect for a specific MIDI device:
     /// - Synthesizes note-offs ONLY for keys held by `device` (leaving other
     ///   devices' overlapping notes untouched).
@@ -329,6 +423,10 @@ impl ConsoleState {
         device: DeviceId,
     ) -> Vec<ConsoleAction> {
         self.held_keys.retain(|k, _| k.device != device);
+        self.sustain_down.retain(|&(d, _)| d != device);
+        self.sustained_keys.retain(|k, _| k.device != device);
+        self.sostenuto_down.retain(|&(d, _)| d != device);
+        self.sostenuto_keys.retain(|k, _| k.device != device);
         for (&enc_id, &owner) in &self.enclosure_owners {
             if owner == device {
                 self.stale_enclosures.insert(enc_id);
@@ -341,9 +439,15 @@ impl ConsoleState {
     /// active couplers, and active stops, emitting transitions strictly on
     /// `0 -> >0` and `>0 -> 0`.
     fn reconcile_pipes(&mut self, organ: &OrganDefinition) -> Vec<ConsoleAction> {
-        // 1. Aggregate physical key velocity per (manual, sounded_midi_note) across devices.
+        // 1. Aggregate physical key velocity per (manual, sounded_midi_note) across devices
+        //    (union of physically held keys + sustain-latched + sostenuto-latched keys).
         let mut source_keys: BTreeMap<(ManualId, u8), u8> = BTreeMap::new();
-        for (origin, &(sounded_note, vel)) in &self.held_keys {
+        for (origin, &(sounded_note, vel)) in self
+            .held_keys
+            .iter()
+            .chain(self.sustained_keys.iter())
+            .chain(self.sostenuto_keys.iter())
+        {
             let entry = source_keys
                 .entry((origin.manual, sounded_note))
                 .or_insert(0);
@@ -829,6 +933,34 @@ mod tests {
         // Releasing key 60 must release D4 cleanly with zero stuck pipes.
         let a2 = console.key_up(&organ, 1, 1, 60);
         assert_eq!(a2, vec![ConsoleAction::PipeOff { pipe: d4 }]);
+        assert_eq!(console.active_pipe_count(), 0);
+    }
+
+    #[test]
+    fn sustain_and_sostenuto_pedals_latch_and_release_cleanly() {
+        let organ = test_organ();
+        let mut console = ConsoleState::from_organ(&organ);
+        let c4 = PipeId { rank: 1, index: 24 };
+        let e4 = PipeId { rank: 1, index: 28 };
+
+        // Sustain holds key released while pedal is down.
+        console.set_sustain(&organ, 1, 1, true);
+        console.key_down(&organ, 1, 1, 60, 100);
+        assert!(console.key_up(&organ, 1, 1, 60).is_empty());
+        assert!(console.is_pipe_sounding(c4));
+        let rel = console.set_sustain(&organ, 1, 1, false);
+        assert_eq!(rel, vec![ConsoleAction::PipeOff { pipe: c4 }]);
+
+        // Sostenuto latches ONLY C4 (held at press time), NOT E4 played afterward.
+        console.key_down(&organ, 1, 1, 60, 100);
+        console.set_sostenuto(&organ, 1, 1, true);
+        assert!(console.key_up(&organ, 1, 1, 60).is_empty());
+        console.key_down(&organ, 1, 1, 64, 100);
+        let rel_e = console.key_up(&organ, 1, 1, 64);
+        assert_eq!(rel_e, vec![ConsoleAction::PipeOff { pipe: e4 }]);
+        assert!(console.is_pipe_sounding(c4));
+        let rel_c = console.set_sostenuto(&organ, 1, 1, false);
+        assert_eq!(rel_c, vec![ConsoleAction::PipeOff { pipe: c4 }]);
         assert_eq!(console.active_pipe_count(), 0);
     }
 }

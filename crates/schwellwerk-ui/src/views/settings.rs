@@ -382,7 +382,7 @@ fn midi_page(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> Page {
         ));
     }
 
-    let enclosures: Vec<(u16, String)> = if let Some(organ) = &s.organ {
+    let mut enclosures: Vec<(u16, String)> = if let Some(organ) = &s.organ {
         organ
             .enclosures
             .iter()
@@ -391,6 +391,8 @@ fn midi_page(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> Page {
     } else {
         vec![(1, "Swell pedal".into())]
     };
+    // Always expose Crescendo (Walze) pedal as enclosure_id = 0 for guided MIDI pedal Learn!
+    enclosures.push((0, "Crescendo pedal (Walze)".into()));
 
     for (eid, ename) in enclosures {
         let binding = s
@@ -999,6 +1001,52 @@ fn acoustics_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
                         .min_w(52.0),
                 );
 
+            let rel_scale = s.config.release_tail_scale;
+            let rel_scale_ctrl = row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    Slider::new("room-rel-scale", rel_scale * 100.0)
+                        .range(15.0..=100.0)
+                        .step(5.0)
+                        .width(150.0)
+                        .on_change(|s: &mut AppState, v: f32, committed: bool| {
+                            s.set_release_tail_scale(v * 0.01, committed)
+                        })
+                        .build(k),
+                )
+                .child(
+                    text(if rel_scale >= 0.99 {
+                        "Full".to_owned()
+                    } else {
+                        format!("{:.0}%", rel_scale * 100.0)
+                    })
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base)
+                    .min_w(48.0),
+                );
+
+            let width = s.config.stereo_width;
+            let width_ctrl = row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    Slider::new("room-stereo-width", width * 100.0)
+                        .range(0.0..=150.0)
+                        .step(5.0)
+                        .width(150.0)
+                        .on_change(|s: &mut AppState, v: f32, committed: bool| {
+                            s.set_stereo_width(v * 0.01, committed)
+                        })
+                        .build(k),
+                )
+                .child(
+                    text(format!("{:.0}%", width * 100.0))
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .min_w(48.0),
+                );
+
             let temp_c = s.config.temperature_delta_c;
             let temp_c_ctrl = row()
                 .gap(8.0)
@@ -1031,6 +1079,20 @@ fn acoustics_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
                         r_of(k, "Pedal bass (85 Hz)", eq_low_ctrl, "eq bass low 16 32 pedal"),
                         r_of(k, "Chorus presence (900 Hz)", eq_mid_ctrl, "eq mid presence"),
                         r_of(k, "Brilliance (4.2 kHz)", eq_high_ctrl, "eq high treble brilliance"),
+                        r_sub(
+                            k,
+                            "Recorded release length",
+                            "Shorten built-in sample tails (dry out wet sets before adding a custom church or IR).",
+                            rel_scale_ctrl,
+                            "release tail length dry out wet reverb shortening",
+                        ),
+                        r_sub(
+                            k,
+                            "Stereo width",
+                            "Adjust soundstage width (narrower for headphones, wider for speakers).",
+                            width_ctrl,
+                            "stereo width mid side headphones crossfeed",
+                        ),
                         r_sub(
                             k,
                             "Church temperature drift",
