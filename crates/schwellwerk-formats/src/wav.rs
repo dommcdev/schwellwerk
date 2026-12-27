@@ -390,8 +390,8 @@ pub fn read_wav_frame_range(
     Ok(decoded / ch)
 }
 
-/// Read a WAV header plus a prefix range computed from the parsed header, in a
-/// single `File::open` (halves filesystem syscalls during parallel organ loading).
+/// Read a WAV (or lossless FLAC) header plus a prefix range computed from the parsed
+/// header, in a single `File::open` (halves filesystem syscalls during parallel organ loading).
 pub fn read_wav_header_and_prefix_with<F>(
     path: impl AsRef<Path>,
     compute_range: F,
@@ -399,6 +399,26 @@ pub fn read_wav_header_and_prefix_with<F>(
 where
     F: FnOnce(&WavHeader) -> (usize, usize),
 {
+    let path = path.as_ref();
+    if is_flac_path(path) {
+        let full = read_flac(path)?;
+        let num_frames = full.num_frames();
+        let hdr = WavHeader {
+            audio_format: 3,
+            channels: full.channels,
+            sample_rate: full.sample_rate,
+            bits_per_sample: full.bits_per_sample,
+            data_offset: 0,
+            data_bytes: 0,
+            num_frames,
+            midi_unity_note: full.midi_unity_note,
+            midi_pitch_fraction_cents: full.midi_pitch_fraction_cents,
+            loops: full.loops,
+            cue_points: full.cue_points,
+        };
+        let _ = compute_range(&hdr);
+        return Ok((hdr, full.samples));
+    }
     let mut file = File::open(path)?;
     let header = read_wav_header_from_file(&mut file)?;
     let (start_frame, max_frames) = compute_range(&header);
@@ -423,13 +443,52 @@ pub fn read_wav_prefix(
     read_wav_header_and_prefix_with(path, |_| (start_frame, max_frames))
 }
 
-/// Read an entire WAV file from disk, validating all chunk boundaries and extracting
-/// `fmt `, `data`, `smpl`, and `cue ` metadata.
+/// Read an entire WAV (or lossless FLAC) file from disk, validating all chunk boundaries
+/// and extracting `fmt `, `data`, `smpl`, and `cue ` metadata.
 pub fn read_wav(path: impl AsRef<Path>) -> Result<WavSample, WavError> {
+    let path = path.as_ref();
+    if is_flac_path(path) {
+        return read_flac(path);
+    }
     let mut file = File::open(path)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     parse_wav_bytes(&bytes)
+}
+
+#[inline]
+fn is_flac_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("flac"))
+}
+
+/// Decode a lossless FLAC sample file (16-bit or 24-bit mono/stereo) into `WavSample`.
+pub fn read_flac(path: impl AsRef<Path>) -> Result<WavSample, WavError> {
+    let mut reader = claxon::FlacReader::open(path.as_ref())
+        .map_err(|e| WavError::Io(std::io::Error::other(format!("FLAC error: {e}"))))?;
+    let info = reader.streaminfo();
+    let channels = info.channels as u16;
+    let sample_rate = info.sample_rate;
+    let bits = info.bits_per_sample as u16;
+    let scale = 1.0_f32 / (1u64 << (bits.saturating_sub(1).max(1))) as f32;
+
+    let est_samples = info.samples.unwrap_or(0) as usize * channels as usize;
+    let mut samples = Vec::with_capacity(est_samples);
+    for s in reader.samples() {
+        let v = s.map_err(|e| WavError::Io(std::io::Error::other(format!("FLAC decode: {e}"))))?;
+        samples.push((v as f32) * scale);
+    }
+    Ok(WavSample {
+        sample_rate,
+        channels,
+        bits_per_sample: bits,
+        samples,
+        midi_unity_note: None,
+        midi_pitch_fraction_cents: None,
+        loops: Vec::new(),
+        cue_points: Vec::new(),
+    })
 }
 
 pub fn parse_wav_bytes(bytes: &[u8]) -> Result<WavSample, WavError> {

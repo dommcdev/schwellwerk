@@ -6,7 +6,7 @@ use crate::state::AppState;
 use crate::style;
 use rune::{Color, Cx, El, ScrollSpec, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Slider};
-use schwellwerk_core::{PipeFamily, PipeId, PipeVoicingOverride, RankId, RankVoicingOverride};
+use schwellwerk_core::{PipeFamily, PipeVoicingOverride, RankId, RankVoicingOverride};
 use schwellwerk_engine::MidiControlAction;
 
 fn voicing_slider(
