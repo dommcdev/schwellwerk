@@ -1,0 +1,588 @@
+//! GrandOrgue `.organ` (INI ODF) importer.
+//!
+//! Parses standard GrandOrgue Organ Definition Files (`*.organ`) into Schwellwerk's
+//! canonical `OrganDefinition`, supporting:
+//! - `[Organ]`, `[WindchestGroup###]`, `[Enclosure###]`, `[Tremulant###]` (Synth & Wave),
+//! - `[Manual000..###]` (Pedal + Manuals), `[Coupler###]` (Normal, Bass, Melody, UnisonOff),
+//! - `[Rank###]` and `[Stop###]` (both `NumberOfRanks`-referenced and inline-pipe stops),
+//! - Multi-attack, velocity/hot-restrike, duration-aware multi-release, tremulant-tagged
+//!   samples, `DUMMY` placeholders, `REF:` pipe borrowing, and 4-level voicing inheritance,
+//! - Automatic `PipeFamily` classification (`Flue` / `Reed` / `Percussion`) for wind physics.
+
+use crate::hauptwerk::{HauptwerkError, ImportReport};
+use schwellwerk_core::{
+    AcousticsKind, CouplerDefinition, CouplerKind, EnclosureDefinition, ManualDefinition,
+    OrganDefinition, PipeDefinition, PipeFamily, PipeId, RankDefinition, SampleRef, StopDefinition,
+    StopRankMapping, TremulantDefinition, TremulantKind, VoicingParams, WindchestDefinition,
+};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+type Section = HashMap<String, String>;
+
+fn parse_ini(text: &str) -> HashMap<String, Section> {
+    let mut sections: HashMap<String, Section> = HashMap::new();
+    let mut current_name = String::new();
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') && line.len() > 2 {
+            current_name = line[1..line.len() - 1].trim().to_ascii_lowercase();
+            sections.entry(current_name.clone()).or_default();
+        } else if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_owned();
+            sections
+                .entry(current_name.clone())
+                .or_default()
+                .insert(key, val);
+        }
+    }
+    sections
+}
+
+fn get_str<'a>(sec: &'a Section, key: &str) -> Option<&'a str> {
+    sec.get(&key.to_ascii_lowercase()).map(|s| s.as_str())
+}
+
+fn get_i32(sec: &Section, key: &str, default: i32) -> i32 {
+    get_str(sec, key)
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(default)
+}
+
+fn get_u32(sec: &Section, key: &str, default: u32) -> u32 {
+    get_str(sec, key)
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(default)
+}
+
+fn get_f64(sec: &Section, key: &str, default: f64) -> f64 {
+    get_str(sec, key)
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(default)
+}
+
+fn get_bool(sec: &Section, key: &str, default: bool) -> bool {
+    match get_str(sec, key) {
+        Some(v) => matches!(v.to_ascii_lowercase().as_str(), "y" | "yes" | "1" | "true"),
+        None => default,
+    }
+}
+
+fn parse_is_tremulant(v: i32) -> Option<bool> {
+    match v {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None, // -1 = unaffected
+    }
+}
+
+fn resolve_go_path(base_dir: &Path, raw: &str) -> PathBuf {
+    let normalized = raw.trim().replace('\\', "/");
+    let p = Path::new(&normalized);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base_dir.join(p)
+    }
+}
+
+fn parse_voicing(sec: &Section, prefix: &str) -> VoicingParams {
+    let k = |name: &str| {
+        if prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{prefix}{name}")
+        }
+    };
+    VoicingParams {
+        amplitude_percent: get_f64(sec, &k("AmplitudeLevel"), 100.0) as f32,
+        gain_db: get_f64(sec, &k("Gain"), 0.0) as f32,
+        pitch_tuning_cents: get_f64(sec, &k("PitchTuning"), 0.0),
+        pitch_correction_cents: get_f64(sec, &k("PitchCorrection"), 0.0),
+        tracker_delay_ms: get_f64(sec, &k("TrackerDelay"), 0.0) as f32,
+        harmonic_number: get_u32(sec, &k("HarmonicNumber"), 8) as u16,
+        accepts_retuning: get_bool(sec, &k("AcceptsRetuning"), true),
+        percussive: get_bool(sec, &k("Percussive"), false),
+        has_independent_release: false,
+    }
+}
+
+fn parse_pipes_from_section(
+    sec: &Section,
+    base_dir: &Path,
+    rank_id: u16,
+    first_midi: u8,
+    num_pipes: u16,
+    report: &mut ImportReport,
+) -> Vec<PipeDefinition> {
+    let mut pipes = Vec::with_capacity(num_pipes as usize);
+
+    for p_idx in 0..num_pipes {
+        let num = p_idx + 1;
+        let pkey = format!("pipe{num:03}");
+        let raw_path = get_str(sec, &pkey).unwrap_or("");
+        let midi_note = (first_midi as u16 + p_idx).min(127) as u8;
+        let voicing = parse_voicing(sec, &pkey);
+
+        let is_dummy = raw_path.is_empty()
+            || raw_path.eq_ignore_ascii_case("DUMMY")
+            || raw_path.to_ascii_uppercase().starts_with("REF:");
+
+        let mut attacks = Vec::new();
+        let mut releases = Vec::new();
+
+        if !is_dummy {
+            let mut primary = SampleRef::new(resolve_go_path(base_dir, raw_path));
+            primary.load_release = get_bool(sec, &format!("{pkey}LoadRelease"), true);
+            primary.is_tremulant = parse_is_tremulant(get_i32(sec, &format!("{pkey}IsTremulant"), -1));
+            primary.min_velocity = get_u32(sec, &format!("{pkey}AttackVelocity"), 0).min(127) as u8;
+            let max_since = get_i32(sec, &format!("{pkey}MaxTimeSinceLastRelease"), -1);
+            if max_since > 0 {
+                primary.max_time_since_last_release_ms = Some(max_since as u32);
+            }
+            primary.loop_crossfade_ms =
+                get_f64(sec, &format!("{pkey}LoopCrossfadeLength"), 0.0) as f32;
+            let rel_xf = get_f64(sec, &format!("{pkey}ReleaseCrossfadeLength"), 0.0) as f32;
+            if rel_xf > 0.0 {
+                primary.release_crossfade_ms = Some(rel_xf);
+            }
+            attacks.push(primary);
+            report.total_attack_samples += 1;
+
+            let atk_count = get_u32(sec, &format!("{pkey}AttackCount"), 0);
+            for a in 1..=atk_count {
+                let akey = format!("{pkey}Attack{a:03}");
+                if let Some(apath) = get_str(sec, &akey)
+                    && !apath.is_empty()
+                    && !apath.eq_ignore_ascii_case("DUMMY")
+                {
+                    let mut sref = SampleRef::new(resolve_go_path(base_dir, apath));
+                    sref.load_release = get_bool(sec, &format!("{akey}LoadRelease"), true);
+                    sref.is_tremulant =
+                        parse_is_tremulant(get_i32(sec, &format!("{akey}IsTremulant"), -1));
+                    sref.min_velocity =
+                        get_u32(sec, &format!("{akey}AttackVelocity"), 0).min(127) as u8;
+                    let ms = get_i32(sec, &format!("{akey}MaxTimeSinceLastRelease"), -1);
+                    if ms > 0 {
+                        sref.max_time_since_last_release_ms = Some(ms as u32);
+                    }
+                    sref.loop_crossfade_ms =
+                        get_f64(sec, &format!("{akey}LoopCrossfadeLength"), 0.0) as f32;
+                    attacks.push(sref);
+                    report.total_attack_samples += 1;
+                }
+            }
+
+            let rel_count = get_u32(sec, &format!("{pkey}ReleaseCount"), 0);
+            for r in 1..=rel_count {
+                let rkey = format!("{pkey}Release{r:03}");
+                if let Some(rpath) = get_str(sec, &rkey)
+                    && !rpath.is_empty()
+                    && !rpath.eq_ignore_ascii_case("DUMMY")
+                {
+                    let mut sref = SampleRef::new(resolve_go_path(base_dir, rpath));
+                    let max_hold = get_i32(sec, &format!("{rkey}MaxKeyPressTime"), -1);
+                    if max_hold > 0 {
+                        sref.max_key_press_time_ms = Some(max_hold as u32);
+                    }
+                    sref.is_tremulant =
+                        parse_is_tremulant(get_i32(sec, &format!("{rkey}IsTremulant"), -1));
+                    let r_xf = get_f64(sec, &format!("{rkey}ReleaseCrossfadeLength"), 0.0) as f32;
+                    if r_xf > 0.0 {
+                        sref.release_crossfade_ms = Some(r_xf);
+                    }
+                    releases.push(sref);
+                    report.total_release_samples += 1;
+                }
+            }
+        } else {
+            report.dummy_pipes += 1;
+        }
+
+        pipes.push(PipeDefinition {
+            id: PipeId {
+                rank: rank_id,
+                index: p_idx,
+            },
+            midi_note,
+            voicing,
+            layer0_voicing: VoicingParams::default(),
+            midi_key_override: None,
+            midi_pitch_fraction_override: None,
+            attacks,
+            releases,
+            extra_layers: Vec::new(),
+            borrowed_from: None,
+            is_dummy,
+            position_m: None,
+            conductance: None,
+        });
+        report.total_pipes += 1;
+    }
+
+    pipes
+}
+
+/// Import a GrandOrgue `.organ` INI definition into `OrganDefinition`.
+pub fn import_grandorgue_organ(
+    path: impl AsRef<Path>,
+) -> Result<(OrganDefinition, ImportReport), HauptwerkError> {
+    let path = path.as_ref();
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let raw_bytes = std::fs::read(path).map_err(|source| HauptwerkError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    // GrandOrgue ODFs are UTF-8 or Windows-1252/ISO-8859-1; lossy UTF-8 handles accented names cleanly.
+    let text = String::from_utf8_lossy(&raw_bytes);
+    let sections = parse_ini(&text);
+
+    let organ_sec = sections
+        .get("organ")
+        .ok_or_else(|| HauptwerkError::Xml("Missing [Organ] section in .organ file".into()))?;
+
+    let mut report = ImportReport {
+        total_objects: sections.len(),
+        ..Default::default()
+    };
+
+    let mut organ = OrganDefinition::default();
+    organ.metadata.source_format = "GrandOrgue ODF (.organ)".into();
+    organ.metadata.acoustics = AcousticsKind::Wet;
+    organ.metadata.name = get_str(organ_sec, "ChurchName")
+        .or_else(|| get_str(organ_sec, "MainTitle"))
+        .unwrap_or("Untitled GrandOrgue Organ")
+        .to_owned();
+    organ.metadata.builder = get_str(organ_sec, "OrganBuilder")
+        .unwrap_or("")
+        .to_owned();
+    organ.metadata.recording_details = get_str(organ_sec, "RecordingDetails")
+        .unwrap_or("")
+        .to_owned();
+    organ.voicing = parse_voicing(organ_sec, "");
+
+    // 1. Enclosures
+    let num_enc = get_u32(organ_sec, "NumberOfEnclosures", 0);
+    for i in 1..=num_enc {
+        if let Some(sec) = sections.get(&format!("enclosure{i:03}")) {
+            let min_pct = get_f64(sec, "AmpMinimumLevel", 15.0).clamp(1.0, 100.0) as f32;
+            organ.enclosures.push(EnclosureDefinition {
+                id: i as u16,
+                name: get_str(sec, "Name")
+                    .unwrap_or(&format!("Enclosure {i}"))
+                    .to_owned(),
+                min_amplitude: min_pct * 0.01,
+                default_position: 1.0,
+                low_shelf_attenuation_db: None,
+                low_shelf_hz: None,
+                high_shelf_attenuation_db: Some(-20.0),
+                high_shelf_hz: Some(840.0),
+            });
+            report.enclosures_imported += 1;
+        }
+    }
+
+    // 2. Tremulants
+    let num_trem = get_u32(organ_sec, "NumberOfTremulants", 0);
+    for i in 1..=num_trem {
+        if let Some(sec) = sections.get(&format!("tremulant{i:03}")) {
+            let ttype = get_str(sec, "TremulantType").unwrap_or("Synth");
+            let kind = if ttype.eq_ignore_ascii_case("Wave") {
+                TremulantKind::Wave
+            } else {
+                TremulantKind::Synth {
+                    period_ms: get_f64(sec, "Period", 210.0).max(40.0) as f32,
+                    start_rate: get_f64(sec, "StartRate", 50.0) as f32,
+                    stop_rate: get_f64(sec, "StopRate", 50.0) as f32,
+                    amp_mod_depth_pct: get_f64(sec, "AmpModDepth", 6.0) as f32,
+                }
+            };
+            organ.tremulants.push(TremulantDefinition {
+                id: i as u16,
+                name: get_str(sec, "Name")
+                    .unwrap_or(&format!("Tremulant {i}"))
+                    .to_owned(),
+                kind,
+                default_engaged: get_bool(sec, "DefaultToEngaged", false),
+            });
+            report.tremulants_imported += 1;
+        }
+    }
+
+    // 3. WindchestGroups
+    let num_wc = get_u32(organ_sec, "NumberOfWindchestGroups", 0);
+    for i in 1..=num_wc {
+        if let Some(sec) = sections.get(&format!("windchestgroup{i:03}")) {
+            let mut encs = Vec::new();
+            let ne = get_u32(sec, "NumberOfEnclosures", 0);
+            for e in 1..=ne {
+                let eid = get_u32(sec, &format!("Enclosure{e:03}"), 0);
+                if eid > 0 {
+                    encs.push(eid as u16);
+                }
+            }
+            let mut trems = Vec::new();
+            let nt = get_u32(sec, "NumberOfTremulants", 0);
+            for t in 1..=nt {
+                let tid = get_u32(sec, &format!("Tremulant{t:03}"), 0);
+                if tid > 0 {
+                    trems.push(tid as u16);
+                }
+            }
+            organ.windchests.push(WindchestDefinition {
+                id: i as u16,
+                name: get_str(sec, "Name")
+                    .unwrap_or(&format!("Windchest {i}"))
+                    .to_owned(),
+                voicing: parse_voicing(sec, ""),
+                enclosures: encs,
+                tremulants: trems,
+                physics: None,
+            });
+            report.windchests_imported += 1;
+        }
+    }
+    if organ.windchests.is_empty() {
+        organ.windchests.push(WindchestDefinition {
+            id: 1,
+            name: "Main Windchest".into(),
+            voicing: VoicingParams::default(),
+            enclosures: Vec::new(),
+            tremulants: Vec::new(),
+            physics: None,
+        });
+        report.windchests_imported = 1;
+    }
+
+    // 4. Standalone [Rank###] sections
+    let num_ranks = get_u32(organ_sec, "NumberOfRanks", 0);
+    let mut next_rank_id = (num_ranks + 1) as u16;
+    for i in 1..=num_ranks {
+        if let Some(sec) = sections.get(&format!("rank{i:03}")) {
+            let rank_id = i as u16;
+            let name = get_str(sec, "Name")
+                .unwrap_or(&format!("Rank {i}"))
+                .to_owned();
+            let num_pipes = get_u32(sec, "NumberOfLogicalPipes", 0) as u16;
+            let first_midi = get_u32(sec, "FirstMidiNoteNumber", 36).min(127) as u8;
+            let wc_id = get_u32(sec, "WindchestGroup", 1).max(1) as u16;
+            let voicing = parse_voicing(sec, "");
+            let pipe_family = if voicing.percussive {
+                PipeFamily::Percussion
+            } else {
+                PipeFamily::infer_from_rank_name(&name)
+            };
+            let pipes =
+                parse_pipes_from_section(sec, base_dir, rank_id, first_midi, num_pipes, &mut report);
+            organ.ranks.push(RankDefinition {
+                id: rank_id,
+                name,
+                first_midi_note: first_midi,
+                windchest_id: wc_id,
+                voicing,
+                pipe_family,
+                pipes,
+            });
+            report.ranks_imported += 1;
+        }
+    }
+
+    // 5. Manuals, Stops, and Couplers
+    let has_pedals = get_bool(organ_sec, "HasPedals", true);
+    let num_manuals = get_u32(organ_sec, "NumberOfManuals", 0);
+    let start_m = if has_pedals { 0 } else { 1 };
+    let mut seen_stops = std::collections::HashSet::new();
+    let mut seen_couplers = std::collections::HashSet::new();
+
+    for m_num in start_m..=num_manuals {
+        let Some(msec) = sections.get(&format!("manual{m_num:03}")) else {
+            continue;
+        };
+        let manual_id = m_num as u16;
+        let m_name = get_str(msec, "Name")
+            .unwrap_or(if manual_id == 0 { "Pedal" } else { "Manual" })
+            .to_owned();
+        let num_logical = get_u32(msec, "NumberOfLogicalKeys", 61) as u16;
+        let first_midi = get_u32(msec, "FirstAccessibleKeyMIDINoteNumber", 36).min(127) as u8;
+        let first_acc = get_u32(msec, "FirstAccessibleKeyLogicalKeyNumber", 1).saturating_sub(1) as u16;
+        let num_acc = get_u32(msec, "NumberOfAccessibleKeys", num_logical as u32) as u16;
+
+        let mut manual_stops = Vec::new();
+        let n_stops = get_u32(msec, "NumberOfStops", 0);
+        for s_idx in 1..=n_stops {
+            let sid = get_u32(msec, &format!("Stop{s_idx:03}"), 0) as u16;
+            if sid == 0 || !seen_stops.insert(sid) {
+                continue;
+            }
+            let Some(ssec) = sections.get(&format!("stop{sid:03}")) else {
+                continue;
+            };
+            let displayed = get_bool(ssec, "Displayed", true);
+            let stop_name = get_str(ssec, "Name")
+                .unwrap_or(&format!("Stop {sid}"))
+                .to_owned();
+            // Skip hidden 1-pipe mechanical noise helper stops (e.g. coupler clack noise).
+            let n_logical_pipes = get_u32(ssec, "NumberOfLogicalPipes", 0);
+            let s_ranks = get_u32(ssec, "NumberOfRanks", 0);
+            if !displayed && s_ranks == 0 && n_logical_pipes <= 1 {
+                continue;
+            }
+
+            let mut mappings = Vec::new();
+            if s_ranks > 0 {
+                for r_i in 1..=s_ranks {
+                    let rid = get_u32(ssec, &format!("Rank{r_i:03}"), 0) as u16;
+                    if rid == 0 {
+                        continue;
+                    }
+                    let first_pipe =
+                        get_u32(ssec, &format!("Rank{r_i:03}FirstPipeNumber"), 1).saturating_sub(1)
+                            as u16;
+                    let default_count = organ
+                        .rank(rid)
+                        .map(|r| r.pipes.len() as u32)
+                        .unwrap_or(num_acc as u32);
+                    let pipe_count =
+                        get_u32(ssec, &format!("Rank{r_i:03}PipeCount"), default_count) as u16;
+                    let first_key = get_u32(
+                        ssec,
+                        &format!("Rank{r_i:03}FirstAccessibleKeyNumber"),
+                        1,
+                    )
+                    .saturating_sub(1) as u16;
+                    mappings.push(StopRankMapping {
+                        rank_id: rid,
+                        first_pipe_index: first_pipe,
+                        pipe_count,
+                        first_key_index: first_key,
+                    });
+                }
+            } else if n_logical_pipes > 0 {
+                // Inline-pipe stop: create a dedicated rank for this stop's pipes.
+                let rid = next_rank_id;
+                next_rank_id += 1;
+                let wc_id = get_u32(ssec, "WindchestGroup", 1).max(1) as u16;
+                let voicing = parse_voicing(ssec, "");
+                let pipe_family = if voicing.percussive {
+                    PipeFamily::Percussion
+                } else {
+                    PipeFamily::infer_from_rank_name(&stop_name)
+                };
+                let pipes = parse_pipes_from_section(
+                    ssec,
+                    base_dir,
+                    rid,
+                    first_midi,
+                    n_logical_pipes as u16,
+                    &mut report,
+                );
+                organ.ranks.push(RankDefinition {
+                    id: rid,
+                    name: stop_name.clone(),
+                    first_midi_note: first_midi,
+                    windchest_id: wc_id,
+                    voicing,
+                    pipe_family,
+                    pipes,
+                });
+                report.ranks_imported += 1;
+                let first_pipe =
+                    get_u32(ssec, "FirstAccessiblePipeLogicalPipeNumber", 1).saturating_sub(1)
+                        as u16;
+                let first_key =
+                    get_u32(ssec, "FirstAccessiblePipeLogicalKeyNumber", 1).saturating_sub(1)
+                        as u16;
+                let count = get_u32(ssec, "NumberOfAccessiblePipes", n_logical_pipes) as u16;
+                mappings.push(StopRankMapping {
+                    rank_id: rid,
+                    first_pipe_index: first_pipe,
+                    pipe_count: count,
+                    first_key_index: first_key,
+                });
+            }
+
+            if !mappings.is_empty() {
+                manual_stops.push(sid);
+                organ.stops.push(StopDefinition {
+                    id: sid,
+                    name: stop_name,
+                    manual_id,
+                    default_engaged: get_bool(ssec, "DefaultToEngaged", false),
+                    store_in_divisional: get_bool(ssec, "StoreInDivisional", true),
+                    store_in_general: get_bool(ssec, "StoreInGeneral", true),
+                    mappings,
+                });
+                report.stops_imported += 1;
+            }
+        }
+
+        let mut manual_couplers = Vec::new();
+        let n_coups = get_u32(msec, "NumberOfCouplers", 0);
+        for c_idx in 1..=n_coups {
+            let cid = get_u32(msec, &format!("Coupler{c_idx:03}"), 0) as u16;
+            if cid == 0 || !seen_couplers.insert(cid) {
+                continue;
+            }
+            let Some(csec) = sections.get(&format!("coupler{cid:03}")) else {
+                continue;
+            };
+            let dest_manual = get_u32(csec, "DestinationManual", manual_id as u32) as u16;
+            let keyshift = get_i32(csec, "DestinationKeyshift", 0).clamp(-24, 24) as i8;
+            let unison_off = get_bool(csec, "UnisonOff", false);
+            let kind = match get_str(csec, "CouplerType")
+                .unwrap_or("Normal")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "bass" => CouplerKind::Bass,
+                "melody" => CouplerKind::Melody,
+                _ => CouplerKind::Normal,
+            };
+            manual_couplers.push(cid);
+            organ.couplers.push(CouplerDefinition {
+                id: cid,
+                name: get_str(csec, "Name")
+                    .unwrap_or(&format!("Coupler {cid}"))
+                    .to_owned(),
+                source_manual: manual_id,
+                destination_manual: dest_manual,
+                destination_keyshift: keyshift,
+                kind,
+                unison_off,
+                key_window_midi: (0, 127),
+                couple_to_subsequent_intermanual: get_bool(
+                    csec,
+                    "CoupleToSubsequentUnisonIntermanualCouplers",
+                    true,
+                ),
+                couple_to_subsequent_intramanual: get_bool(
+                    csec,
+                    "CoupleToSubsequentUpwardIntramanualCouplers",
+                    false,
+                ),
+                default_engaged: get_bool(csec, "DefaultToEngaged", false),
+            });
+            report.couplers_imported += 1;
+        }
+
+        organ.manuals.push(ManualDefinition {
+            id: manual_id,
+            name: m_name,
+            first_midi_note: first_midi,
+            num_logical_keys: num_logical,
+            first_accessible_key_index: first_acc,
+            num_accessible_keys: num_acc,
+            stops: manual_stops,
+            couplers: manual_couplers,
+        });
+        report.manuals_imported += 1;
+    }
+
+    Ok((organ, report))
+}

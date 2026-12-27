@@ -7,7 +7,8 @@
 
 use crate::sample_bank::{LoadedSample, SampleBank, SampleId};
 use crate::streaming::{StreamHandle, StreamPool};
-use schwellwerk_core::{PipeId, WindchestId};
+use schwellwerk_core::{PipeFamily, PipeId, WindchestId};
+use schwellwerk_dsp::flush_denormal;
 use schwellwerk_dsp::release_align::adaptive_crossfade_gains;
 use schwellwerk_dsp::resampler::{ResamplerQuality, SincResamplerBank};
 
@@ -40,15 +41,26 @@ pub struct Voice {
     /// Cached physical pipe conductance `G` (m³ / (s·√Pa)) so the RT render loop never
     /// performs a linear rank/pipe lookup on `OrganDefinition`.
     pub pipe_conductance: f64,
-    /// Pipe's nominal MIDI note (for live temperament retuning).
+    /// Physical pipe family (`Flue`, `Reed`, `Percussion`) for distinct wind pitch/timbre physics.
+    pub pipe_family: PipeFamily,
+    /// Cached dense index into `OrganEngine::rank_voicing` for O(1) live voicing lookup.
+    pub rank_idx: usize,
+    /// Pipe's nominal MIDI note (for live temperament retuning & slider-chest groove coupling).
     pub pipe_midi: u8,
     /// Whether this pipe accepts live temperament & A4 retuning.
     pub accepts_retuning: bool,
     /// Recorded sample pitch deviation from 12-TET in cents (from WAV `smpl` chunk),
     /// subtracted when retuning into a historical temperament so temperaments never stack.
     pub recorded_detune_cents: f64,
-    /// Selected loop index into `sample.loops` (varied per attack for multi-loop samples).
+    /// Selected loop index into `sample.loops` (varied per attack & cycled on crossfaded loops).
     pub loop_index: usize,
+    /// Mechanical tracker/action onset delay countdown in output frames (shared across layers).
+    pub delay_frames: u32,
+    /// Per-voice subtle 1-pole high-shelf filter state for wind pressure & rank brightness tilt.
+    tilt_lp_l: f32,
+    tilt_lp_r: f32,
+    /// Smoothly tracked per-voice amplitude modulation for click-free per-sample ramping.
+    prev_amp_mod: f32,
     pub sample_id: Option<SampleId>,
     pub stream: Option<StreamHandle>,
     /// Continuous absolute source frame position (`f64` eliminates 13-bit quantization).
@@ -84,10 +96,16 @@ impl Default for Voice {
             layer_index: 0,
             windchest_id: 1,
             pipe_conductance: 2.1e-5,
+            pipe_family: PipeFamily::Flue,
+            rank_idx: 0,
             pipe_midi: 60,
             accepts_retuning: true,
             recorded_detune_cents: 0.0,
             loop_index: 0,
+            delay_frames: 0,
+            tilt_lp_l: 0.0,
+            tilt_lp_r: 0.0,
+            prev_amp_mod: 1.0,
             sample_id: None,
             stream: None,
             phase: 0.0,
@@ -115,10 +133,13 @@ impl Voice {
         layer_index: u8,
         windchest_id: WindchestId,
         pipe_conductance: f64,
+        pipe_family: PipeFamily,
+        rank_idx: usize,
         pipe_midi: u8,
         accepts_retuning: bool,
         recorded_detune_cents: f64,
         loop_index: usize,
+        delay_frames: u32,
         sample_id: SampleId,
         stream: Option<StreamHandle>,
         start_phase: f64,
@@ -133,10 +154,16 @@ impl Voice {
         self.layer_index = layer_index;
         self.windchest_id = windchest_id;
         self.pipe_conductance = pipe_conductance;
+        self.pipe_family = pipe_family;
+        self.rank_idx = rank_idx;
         self.pipe_midi = pipe_midi;
         self.accepts_retuning = accepts_retuning;
         self.recorded_detune_cents = recorded_detune_cents;
         self.loop_index = loop_index;
+        self.delay_frames = delay_frames;
+        self.tilt_lp_l = 0.0;
+        self.tilt_lp_r = 0.0;
+        self.prev_amp_mod = 1.0;
         self.sample_id = Some(sample_id);
         self.stream = stream;
         self.phase = start_phase;
@@ -160,6 +187,8 @@ impl Voice {
         pipe_id: PipeId,
         layer_index: u8,
         windchest_id: WindchestId,
+        pipe_family: PipeFamily,
+        rank_idx: usize,
         pipe_midi: u8,
         accepts_retuning: bool,
         recorded_detune_cents: f64,
@@ -178,10 +207,16 @@ impl Voice {
         self.pipe_id = pipe_id;
         self.layer_index = layer_index;
         self.windchest_id = windchest_id;
+        self.pipe_family = pipe_family;
+        self.rank_idx = rank_idx;
         self.pipe_midi = pipe_midi;
         self.accepts_retuning = accepts_retuning;
         self.recorded_detune_cents = recorded_detune_cents;
         self.loop_index = 0;
+        self.delay_frames = 0;
+        self.tilt_lp_l = 0.0;
+        self.tilt_lp_r = 0.0;
+        self.prev_amp_mod = 1.0;
         self.sample_id = Some(sample_id);
         self.stream = stream;
         self.phase = start_phase;
@@ -243,8 +278,8 @@ impl Voice {
         resampler: &SincResamplerBank,
         quality: ResamplerQuality,
         pitch_mod_ratio: f64,
-        amp_mod_start: f32,
-        amp_mod_end: f32,
+        amp_mod_target: f32,
+        brightness_db: f32,
         apply_spatial_pan: bool,
         out_l: &mut [f32],
         out_r: &mut [f32],
@@ -269,7 +304,7 @@ impl Voice {
         } else {
             quality
         };
-        let loop_reg = if self.kind == VoiceKind::Sustain && !sample.loops.is_empty() {
+        let mut loop_reg = if self.kind == VoiceKind::Sustain && !sample.loops.is_empty() {
             sample
                 .loops
                 .get(self.loop_index % sample.loops.len())
@@ -283,12 +318,24 @@ impl Voice {
             sample.total_frames
         };
 
+        let amp_start = self.prev_amp_mod;
+        self.prev_amp_mod = amp_mod_target;
         let amp_step = if n > 0 {
-            (amp_mod_end - amp_mod_start) / n as f32
+            (amp_mod_target - amp_start) / n as f32
         } else {
             0.0
         };
-        let mut amp_cur = amp_mod_start;
+        let mut amp_cur = amp_start;
+
+        // Lightweight 1-pole high-shelf (~1.8 kHz @ 48 kHz) for wind pressure & rank brightness tilt.
+        // Strictly bypassed (zero extra FLOPs) when `brightness_db` is within ±0.05 dB!
+        let use_tilt = brightness_db.abs() > 0.05;
+        let tilt_hf_gain = if use_tilt {
+            10.0_f32.powf(brightness_db.clamp(-12.0, 12.0) / 20.0) - 1.0
+        } else {
+            0.0
+        };
+        const TILT_ALPHA: f32 = 0.21; // ~1.8 kHz crossover at 48 kHz
 
         let res_start = sample.resident_start_frame;
         let res_end = sample.resident_end_frame();
@@ -302,12 +349,31 @@ impl Voice {
         let mut max_center_read: usize = 0;
 
         for i in 0..n {
+            // Tracker-action onset micro-delay countdown (phase-locked across pipe perspectives).
+            if self.delay_frames > 0 {
+                self.delay_frames -= 1;
+                amp_cur += amp_step;
+                continue;
+            }
+
             // Check end-of-sample or wrap active loop seamlessly.
             if let Some(lp) = loop_reg {
                 let loop_end = (lp.end_inclusive + 1) as f64;
                 let loop_len = loop_end - lp.start as f64;
                 if loop_len > 1.0 && self.phase >= loop_end {
                     self.phase -= loop_len;
+                    // On multi-loop samples with loop crossfading, progress to the next loop
+                    // so long held notes never repeat one fixed period mechanically.
+                    if sample.loops.len() > 1 && sample.loop_crossfade_frames > 0 {
+                        let next_idx = (self.loop_index + 1) % sample.loops.len();
+                        let next_lp = sample.loops[next_idx];
+                        if self.phase >= next_lp.start as f64
+                            && self.phase < (next_lp.end_inclusive + 1) as f64
+                        {
+                            self.loop_index = next_idx;
+                            loop_reg = Some(next_lp);
+                        }
+                    }
                 }
             } else if self.phase >= (end_frame.saturating_sub(1)) as f64 {
                 self.stop(streams);
@@ -440,6 +506,13 @@ impl Voice {
                         break;
                     }
                 }
+            }
+
+            if use_tilt {
+                self.tilt_lp_l = flush_denormal(self.tilt_lp_l + TILT_ALPHA * (sl - self.tilt_lp_l));
+                self.tilt_lp_r = flush_denormal(self.tilt_lp_r + TILT_ALPHA * (sr - self.tilt_lp_r));
+                sl += tilt_hf_gain * (sl - self.tilt_lp_l);
+                sr += tilt_hf_gain * (sr - self.tilt_lp_r);
             }
 
             let g = self.gain * amp_cur * env;

@@ -10,15 +10,16 @@ use crate::workspace::{Tab, Workspace};
 use rune::{TextEdit, Tx};
 use rune_kit::SelectState;
 use schwellwerk_core::{
-    CouplerId, EnclosureId, ManualId, OrganDefinition, StopId, TremulantId,
+    CouplerId, EnclosureId, ManualId, OrganDefinition, RankId, RankVoicingOverride, StopId,
+    TremulantId,
 };
 use schwellwerk_dsp::resampler::ResamplerQuality;
-use schwellwerk_dsp::spatial::RoomPreset;
+use schwellwerk_dsp::spatial::RoomControls;
 use schwellwerk_dsp::temperament::Temperament;
 use schwellwerk_engine::{
-    EngineConfig, EngineTelemetry, LiveAudioSession, LoadPolicy, MidiEnclosureBinding,
-    MidiEventKind, MidiManualBinding, OrganEngine, SampleBank, list_audio_output_devices,
-    list_midi_input_ports,
+    EngineConfig, EngineTelemetry, LiveAudioSession, LoadPolicy, MidiControlAction,
+    MidiControlBinding, MidiEnclosureBinding, MidiEventKind, MidiManualBinding, MidiTrigger,
+    OrganEngine, SampleBank, list_audio_output_devices, list_midi_input_ports,
 };
 use schwellwerk_formats::{ImportReport, import_organ, wav::read_wav};
 use std::collections::{HashMap, HashSet};
@@ -128,6 +129,10 @@ pub struct AppState {
     pub settings_advanced_open: HashSet<String>,
     pub pickers: HashMap<String, SelectState>,
     pub midi_sheet: Option<MidiAssignSheet>,
+    /// Active 1-press MIDI Learn for stops, couplers, tremulants, pistons, or stepper.
+    pub control_learn: Option<(MidiControlAction, String, u64)>,
+    /// Currently expanded rank ID in the Stops & Voicing workbench.
+    pub voicing_open_rank: Option<RankId>,
     pub show_screen_keyboard: bool,
     pub audio_needs_apply: bool,
 
@@ -201,6 +206,8 @@ impl AppState {
             settings_advanced_open: HashSet::new(),
             pickers: HashMap::new(),
             midi_sheet: None,
+            control_learn: None,
+            voicing_open_rank: None,
             show_screen_keyboard: false,
             audio_needs_apply: false,
             organ_path: None,
@@ -400,6 +407,9 @@ impl AppState {
                                 .set_enclosure_bindings(self.config.midi_enclosure_bindings.clone());
                             session
                                 .controller
+                                .set_control_bindings(self.config.midi_control_bindings.clone());
+                            session
+                                .controller
                                 .set_transpose_semitones(self.transpose_semitones);
 
                             // Auto-connect saved keyboards, or all detected keyboards on first run
@@ -432,12 +442,15 @@ impl AppState {
                                 &loaded.path,
                                 &loaded.organ.metadata.name,
                             );
-                            // Restore saved perspective mixer levels for this organ.
+                            // Restore saved perspective mixer levels & per-rank voicing for this organ.
                             self.perspective_gains = [1.0; 8];
                             for (idx, &g) in self.user_memory.perspective_gains.iter().take(8).enumerate() {
                                 let clamped = g.clamp(0.0, 2.0);
                                 self.perspective_gains[idx] = clamped;
                                 session.controller.set_perspective_gain(idx as u8, clamped);
+                            }
+                            for (&rank_id, &rv) in &self.user_memory.rank_voicing {
+                                session.controller.set_rank_voicing(rank_id, rv);
                             }
 
                             self.config.touch_organ(
@@ -513,8 +526,19 @@ impl AppState {
                 }
             }
 
+            let pending_actions = sess.controller.take_pending_control_actions();
             if let Some(ev) = sess.controller.last_midi_event() {
                 self.poll_midi_sheet_event(&ev);
+                self.poll_control_learn_event(&ev);
+            }
+            for act in pending_actions {
+                match act {
+                    MidiControlAction::GeneralPiston(slot) => self.press_general(slot as usize),
+                    MidiControlAction::StepperNext => self.step_general(1),
+                    MidiControlAction::StepperPrev => self.step_general(-1),
+                    MidiControlAction::GeneralCancel => self.active_general_slot = None,
+                    _ => {}
+                }
             }
 
             changed = true;
@@ -1025,13 +1049,109 @@ impl AppState {
     }
 
     pub fn set_room_preset(&mut self, preset: u8) {
-        self.config.room_preset = preset.min(2);
+        self.config.room_preset = preset.min(4);
         self.config.custom_ir_path = None;
         self.active_custom_ir_label = None;
         if let Some(sess) = &self.session {
             sess.controller.set_room_preset(self.config.room_preset);
         }
         self.save_config();
+    }
+
+    pub fn set_room_controls(&mut self, controls: RoomControls, persist: bool) {
+        self.config.room_wet_level = controls.wet_level.clamp(0.0, 1.5);
+        self.config.room_early_level = controls.early_level.clamp(0.0, 1.5);
+        self.config.room_decay_scale = controls.decay_scale.clamp(0.4, 1.8);
+        self.config.room_warmth = controls.warmth.clamp(0.0, 1.0);
+        if let Some(sess) = &self.session {
+            sess.controller.set_room_controls(self.config.room_controls());
+        }
+        if persist {
+            self.save_config();
+        }
+    }
+
+    pub fn set_natural_variation(&mut self, amount: f32, persist: bool) {
+        self.config.natural_variation = amount.clamp(0.0, 1.0);
+        if let Some(sess) = &self.session {
+            sess.controller
+                .set_natural_variation(self.config.natural_variation);
+        }
+        if persist {
+            self.save_config();
+        }
+    }
+
+    pub fn rank_voicing(&self, rank_id: RankId) -> RankVoicingOverride {
+        self.user_memory
+            .rank_voicing
+            .get(&rank_id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub fn set_rank_voicing(&mut self, rank_id: RankId, voicing: RankVoicingOverride, persist: bool) {
+        if voicing == RankVoicingOverride::default() {
+            self.user_memory.rank_voicing.remove(&rank_id);
+        } else {
+            self.user_memory.rank_voicing.insert(rank_id, voicing);
+        }
+        if let Some(sess) = &self.session {
+            sess.controller.set_rank_voicing(rank_id, voicing);
+        }
+        if persist && let Some(path) = &self.organ_path {
+            let _ = self.user_memory.save_for_organ(&self.xdg, path);
+        }
+    }
+
+    pub fn start_control_midi_learn(&mut self, action: MidiControlAction, label: String) {
+        let seq = self.current_midi_seq();
+        self.control_learn = Some((action, label.clone(), seq));
+        self.status_message = Some(format!("Press any MIDI button or piston for {label}…"));
+    }
+
+    pub fn cancel_control_midi_learn(&mut self) {
+        self.control_learn = None;
+    }
+
+    pub fn clear_control_binding(&mut self, action: MidiControlAction) {
+        self.config.midi_control_bindings.retain(|b| b.action != action);
+        if let Some(sess) = &self.session {
+            sess.controller
+                .set_control_bindings(self.config.midi_control_bindings.clone());
+        }
+        self.save_config();
+    }
+
+    fn poll_control_learn_event(&mut self, ev: &schwellwerk_engine::MidiEventRecord) {
+        let Some((action, label, start_seq)) = self.control_learn.clone() else {
+            return;
+        };
+        if ev.seq <= start_seq {
+            return;
+        }
+        let trigger = match ev.kind {
+            MidiEventKind::NoteOn { note, .. } => MidiTrigger::NoteOn { note },
+            MidiEventKind::ControlChange { cc, value } if value >= 64 => {
+                MidiTrigger::ControlChange { cc }
+            }
+            MidiEventKind::ProgramChange { program } => MidiTrigger::ProgramChange { program },
+            _ => return,
+        };
+        self.control_learn = None;
+        self.config.midi_control_bindings.retain(|b| b.action != action);
+        self.config.midi_control_bindings.push(MidiControlBinding {
+            action,
+            device_name: Some(ev.device_name.clone()),
+            channel: Some(ev.channel),
+            trigger,
+        });
+        if let Some(sess) = &self.session {
+            sess.controller
+                .set_control_bindings(self.config.midi_control_bindings.clone());
+        }
+        self.save_config();
+        self.status_message = Some(format!("Assigned MIDI control to {label}."));
     }
 
     pub fn set_custom_ir_path(&mut self, path: Option<PathBuf>) {
@@ -1105,16 +1225,35 @@ impl AppState {
     pub fn set_audio_device(&mut self, device: Option<String>) {
         self.config.audio_device = device;
         self.save_config();
-        if self.organ_path.is_some() {
-            self.audio_needs_apply = true;
-        }
+        self.apply_audio_settings_live();
     }
 
     pub fn set_buffer_frames(&mut self, frames: u32) {
         self.config.buffer_frames = frames;
         self.save_config();
-        if self.organ_path.is_some() {
-            self.audio_needs_apply = true;
+        self.apply_audio_settings_live();
+    }
+
+    /// Hot-swap the live audio output device or buffer size in <15 ms without reloading samples.
+    pub fn apply_audio_settings_live(&mut self) {
+        let Some(old_sess) = self.session.take() else {
+            return;
+        };
+        match old_sess.reconfigure_audio(
+            self.config.audio_device.as_deref(),
+            Some(self.config.buffer_frames),
+        ) {
+            Ok(new_sess) => {
+                self.connected_midi = new_sess.connected_midi_ports();
+                self.session = Some(new_sess);
+                self.audio_needs_apply = false;
+                self.error_message = None;
+                self.status_message = Some("Audio settings updated.".into());
+            }
+            Err(e) => {
+                self.audio_needs_apply = true;
+                self.error_message = Some(format!("Audio switch failed: {e}"));
+            }
         }
     }
 
@@ -1152,15 +1291,13 @@ fn load_organ_worker(path: &Path, cfg: &AppConfig) -> Result<LoadedOrganResult, 
             reference_a4_hz: cfg.reference_a4_hz,
             organ_base_a4_hz: organ.metadata.base_pitch_hz,
             master_gain_db: cfg.master_gain_db,
+            natural_variation: cfg.natural_variation,
             ..Default::default()
         },
     );
 
-    match cfg.room_preset {
-        1 => engine.set_room_preset(RoomPreset::st_jakobus_ilmenau()),
-        2 => engine.set_room_preset(RoomPreset::romantic_cathedral()),
-        _ => {}
-    }
+    engine.select_room_preset(cfg.room_preset);
+    engine.set_room_controls(cfg.room_controls());
 
     let mut custom_ir_loaded = None;
     if let Some(ir_path) = &cfg.custom_ir_path

@@ -120,6 +120,7 @@ fn build_synthetic_organ(atk_path: &std::path::Path, rel_path: &std::path::Path)
         first_midi_note: 60,
         windchest_id: 1,
         voicing: VoicingParams::default(),
+        pipe_family: schwellwerk_core::PipeFamily::Flue,
         pipes: vec![PipeDefinition {
             id: PipeId { rank: 1, index: 0 },
             midi_note: 60,

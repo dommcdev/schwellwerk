@@ -28,6 +28,50 @@ pub const AIR_DENSITY: f64 = 1.204;
 pub const AIR_BULK_MODULUS: f64 = 1.4 * 101_325.0;
 /// Gauge pressure conversion: 1 mm water column in Pa.
 pub const PA_PER_MM_WC: f64 = 9.80665;
+/// Typical slider-chest pallet conductance `G_pallet` (m^3 / (s * sqrt(Pa))) from Koenig 2026.
+pub const SLIDER_PALLET_CONDUCTANCE: f64 = 3.2e-4;
+
+/// Physically-calibrated wind-pressure response `(pitch_cents, amp_mul, brightness_db)`
+/// separating labial flues from lingual reeds (`research/deep-dives/flue-pressure.md` & `reed-response.md`).
+///
+/// - **Flue pipes:** jet velocity scales with `sqrt(P)` so pitch shifts ~16 cents per 10% ΔP,
+///   amplitude scales ~0.55× ΔP/P, and upper harmonics brighten/darken ~1.5 dB per 10% ΔP.
+/// - **Reed pipes:** stiff brass tongue anchors pitch within ~±2.5 cents per 10% ΔP (REEDDESIGN),
+///   while amplitude (~0.70× ΔP/P) and upper harmonic bite (~2.5 dB per 10% ΔP) shift strongly.
+#[inline]
+pub fn pipe_wind_response(is_reed: bool, is_percussion: bool, rel_dp: f64) -> (f64, f32, f32) {
+    if is_percussion || rel_dp.abs() < 1e-6 {
+        return (0.0, 1.0, 0.0);
+    }
+    let dp = rel_dp.clamp(-0.35, 0.35);
+    if is_reed {
+        let pitch_cents = dp * 2.5;
+        let amp = (1.0 + 0.70 * dp as f32).clamp(0.65, 1.35);
+        let brightness_db = (dp as f32 * 25.0).clamp(-4.5, 4.5);
+        (pitch_cents, amp, brightness_db)
+    } else {
+        let pitch_cents = dp * 16.0;
+        let amp = (1.0 + 0.55 * dp as f32).clamp(0.70, 1.30);
+        let brightness_db = (dp as f32 * 15.0).clamp(-3.5, 3.5);
+        (pitch_cents, amp, brightness_db)
+    }
+}
+
+/// Additional local slider-chest groove relative pressure deviation (`ΔP_groove / P_0`)
+/// when multiple pipes share the same key's tone channel behind one pallet valve
+/// (`research/00-first-experiment.md` Trial C). Returns `0.0` for a solo pipe on a key!
+#[inline]
+pub fn slider_groove_rel_delta(total_groove_g: f64, pipe_g: f64) -> f64 {
+    let extra_g = (total_groove_g - pipe_g).max(0.0);
+    if extra_g <= 1e-9 {
+        return 0.0;
+    }
+    // Pressure drop across series pallet restriction: dP/P ≈ -(G_total^2 - G_solo^2) / (G_pallet^2 + G_total^2)
+    let gp2 = SLIDER_PALLET_CONDUCTANCE * SLIDER_PALLET_CONDUCTANCE;
+    let num = total_groove_g * total_groove_g - pipe_g * pipe_g;
+    let den = gp2 + total_groove_g * total_groove_g;
+    -(num / den).clamp(0.0, 0.12)
+}
 
 /// Parameters for a single regulator + trunk + windchest branch.
 #[derive(Debug, Clone, Copy)]

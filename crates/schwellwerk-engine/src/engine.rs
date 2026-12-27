@@ -13,16 +13,19 @@ use crate::streaming::StreamPool;
 use crate::voice::{TAIL_HISTORY_FRAMES, Voice, VoiceKind};
 use schwellwerk_core::{
     AcousticsKind, ConsoleAction, ConsoleState, CouplerId, DeviceId, EnclosureId, ManualId,
-    OrganDefinition, PipeId, StopId, TremulantId, TremulantKind, WindchestId,
+    OrganDefinition, PipeFamily, PipeId, RankId, RankVoicingOverride, StopId, TremulantId,
+    TremulantKind, WindchestId,
 };
 use schwellwerk_dsp::cents_to_ratio;
 use schwellwerk_dsp::enclosure::SwellBoxProcessor;
 use schwellwerk_dsp::release_align::{ReleaseAlignConfig, align_release_multichannel};
 use schwellwerk_dsp::resampler::{ResamplerQuality, SincResamplerBank};
-use schwellwerk_dsp::spatial::{PartitionedConvolver, RoomPreset, SpatialRoomEngine};
+use schwellwerk_dsp::spatial::{PartitionedConvolver, RoomControls, RoomPreset, SpatialRoomEngine};
 use schwellwerk_dsp::temperament::Temperament;
 use schwellwerk_dsp::tremulant::{TremulantParams, TremulantState};
-use schwellwerk_dsp::wind::{WindBranchParams, WindDeltaTracker};
+use schwellwerk_dsp::wind::{
+    WindBranchParams, WindDeltaTracker, pipe_wind_response, slider_groove_rel_delta,
+};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -53,6 +56,9 @@ pub struct EngineConfig {
     pub organ_base_a4_hz: f64,
     /// Master output trim in dB (0.0 = unity).
     pub master_gain_db: f32,
+    /// Organic natural micro-variation intensity (`0.0` = bit-strict sampler, `0.35` = subtle
+    /// realistic tracker onset spread, micro-pitch & micro-amplitude life, `1.0` = historic).
+    pub natural_variation: f32,
 }
 
 impl Default for EngineConfig {
@@ -71,6 +77,7 @@ impl Default for EngineConfig {
             reference_a4_hz: 440.0,
             organ_base_a4_hz: 440.0,
             master_gain_db: 0.0,
+            natural_variation: 0.35,
         }
     }
 }
@@ -116,8 +123,9 @@ pub struct OrganEngine {
     /// Compact list of active indices into `voices` (pre-allocated to `max_voices`, zero alloc).
     active_voices: Vec<usize>,
     wind_branches: BTreeMap<WindchestId, WindDeltaTracker>,
-    /// Previous block's combined wind+tremulant amp multiplier per windchest (for click-free ramping).
-    prev_wc_amp_mod: Vec<f32>,
+    /// Live per-rank voicing overrides (dense Vec indexed by `rank_id_to_idx`, zero alloc on RT).
+    rank_voicing: Vec<RankVoicingOverride>,
+    rank_id_to_idx: std::collections::HashMap<RankId, usize>,
     enclosures: BTreeMap<EnclosureId, SwellBoxProcessor>,
     tremulants: BTreeMap<TremulantId, TremulantState>,
     /// Pre-allocated per-pipe last release timestamp (output frames) for hot-restrike attack selection.
@@ -126,9 +134,10 @@ pub struct OrganEngine {
     /// Deterministic xorshift64 PRNG for multi-loop selection (zero alloc, RT-safe).
     rng_state: u64,
     /// Pre-allocated room engines so switching presets on the RT thread is strictly zero-alloc.
-    /// Index 0 = St. Jakobus Ilmenau, Index 1 = Romantic Cathedral.
-    room_presets: [SpatialRoomEngine; 2],
+    /// 0 = St. Jakobus Ilmenau, 1 = Romantic Cathedral, 2 = Intimate Chapel, 3 = Symphonic Hall.
+    room_presets: [SpatialRoomEngine; 4],
     active_room_preset: usize,
+    room_controls: RoomControls,
     custom_convolver: Option<Box<PartitionedConvolver>>,
     /// Half-width (metres) of the organ's 3-D pipe facade X-span for subtle spatial panning.
     facade_half_width_m: f32,
@@ -225,9 +234,15 @@ impl OrganEngine {
         let room_presets = [
             SpatialRoomEngine::new(config.sample_rate as f32, RoomPreset::st_jakobus_ilmenau()),
             SpatialRoomEngine::new(config.sample_rate as f32, RoomPreset::romantic_cathedral()),
+            SpatialRoomEngine::new(config.sample_rate as f32, RoomPreset::intimate_chapel()),
+            SpatialRoomEngine::new(config.sample_rate as f32, RoomPreset::symphonic_hall()),
         ];
 
-        let prev_wc_amp_mod = vec![1.0_f32; organ.windchests.len().max(1)];
+        let rank_voicing = vec![RankVoicingOverride::default(); organ.ranks.len().max(1)];
+        let mut rank_id_to_idx = std::collections::HashMap::with_capacity(organ.ranks.len());
+        for (idx, r) in organ.ranks.iter().enumerate() {
+            rank_id_to_idx.insert(r.id, idx);
+        }
         let mut last_release_frame = std::collections::HashMap::new();
         let mut max_abs_x = 0.0_f32;
         for r in &organ.ranks {
@@ -255,7 +270,8 @@ impl OrganEngine {
             voices,
             active_voices,
             wind_branches,
-            prev_wc_amp_mod,
+            rank_voicing,
+            rank_id_to_idx,
             enclosures,
             tremulants,
             last_release_frame,
@@ -263,6 +279,7 @@ impl OrganEngine {
             rng_state: 0x517C_C1B7_2722_0A95,
             room_presets,
             active_room_preset: 0,
+            room_controls: RoomControls::default(),
             custom_convolver: None,
             facade_half_width_m,
             perspective_gains: [1.0; 8],
@@ -300,6 +317,20 @@ impl OrganEngine {
         }
     }
 
+    /// Update live per-rank voicing (gain, tuning, brightness tilt, release level). Zero alloc.
+    #[inline]
+    pub fn set_rank_voicing(&mut self, rank_id: RankId, mut voicing: RankVoicingOverride) {
+        voicing.gain_db = voicing.gain_db.clamp(-18.0, 12.0);
+        voicing.tuning_cents = voicing.tuning_cents.clamp(-50.0, 50.0);
+        voicing.brightness_db = voicing.brightness_db.clamp(-12.0, 12.0);
+        voicing.release_gain_db = voicing.release_gain_db.clamp(-12.0, 6.0);
+        if let Some(&idx) = self.rank_id_to_idx.get(&rank_id)
+            && let Some(slot) = self.rank_voicing.get_mut(idx)
+        {
+            *slot = voicing;
+        }
+    }
+
     pub fn set_tremulant(&mut self, tremulant: TremulantId, engaged: bool) {
         let actions = self.console.set_tremulant(tremulant, engaged);
         self.apply_actions(&actions);
@@ -334,7 +365,12 @@ impl OrganEngine {
         self.room_presets = [
             SpatialRoomEngine::new(sample_rate as f32, RoomPreset::st_jakobus_ilmenau()),
             SpatialRoomEngine::new(sample_rate as f32, RoomPreset::romantic_cathedral()),
+            SpatialRoomEngine::new(sample_rate as f32, RoomPreset::intimate_chapel()),
+            SpatialRoomEngine::new(sample_rate as f32, RoomPreset::symphonic_hall()),
         ];
+        for r in &mut self.room_presets {
+            r.set_controls(self.room_controls);
+        }
     }
 
     pub fn set_room_preset(&mut self, preset: RoomPreset) {
@@ -344,7 +380,8 @@ impl OrganEngine {
     }
 
     /// Allocation-free RT-safe room preset selection:
-    /// `0` = Off (dry/organ's own recording), `1` = St. Jakobus Ilmenau, `2` = Romantic Cathedral.
+    /// `0` = Off (organ's own recording), `1` = St. Jakobus Ilmenau (Warm Parish Church),
+    /// `2` = Romantic Cathedral, `3` = Intimate Chapel, `4` = Symphonic Concert Hall.
     #[inline]
     pub fn select_room_preset(&mut self, idx: u8) {
         match idx {
@@ -353,10 +390,27 @@ impl OrganEngine {
                 self.active_room_preset = 0;
                 self.config.enable_room_engine = true;
             }
-            _ => {
+            2 => {
                 self.active_room_preset = 1;
                 self.config.enable_room_engine = true;
             }
+            3 => {
+                self.active_room_preset = 2;
+                self.config.enable_room_engine = true;
+            }
+            _ => {
+                self.active_room_preset = 3;
+                self.config.enable_room_engine = true;
+            }
+        }
+    }
+
+    /// Update live reverb shaping controls across all pre-allocated room presets (zero alloc).
+    #[inline]
+    pub fn set_room_controls(&mut self, controls: RoomControls) {
+        self.room_controls = controls;
+        for r in &mut self.room_presets {
+            r.set_controls(controls);
         }
     }
 
@@ -515,11 +569,12 @@ impl OrganEngine {
         let Some(voicing) = self.organ.effective_pipe_voicing(pipe_id) else {
             return;
         };
-        let windchest_id = self
+        let (windchest_id, pipe_family) = self
             .organ
             .rank(pipe_id.rank)
-            .map(|r| r.windchest_id)
-            .unwrap_or(1);
+            .map(|r| (r.windchest_id, r.pipe_family))
+            .unwrap_or((1, PipeFamily::Flue));
+        let rank_idx = self.rank_id_to_idx.get(&pipe_id.rank).copied().unwrap_or(0);
         let (pipe_midi, pipe_conductance, pipe_pitch_frac_override, pipe_pos_x) =
             match self.organ.pipe(pipe_id) {
                 Some(p) => (
@@ -549,8 +604,27 @@ impl OrganEngine {
                 ((self.total_rendered_frames - last) * 1000 / self.config.sample_rate as u64) as u32
             });
 
-        // Deterministic per-attack loop index shared across all perspectives of this pipe.
+        // Deterministic per-attack natural variation shared across ALL perspectives of this pipe
+        // (keeps multi-mic imaging 100% phase-locked while giving chords organic tracker bloom!).
         let loop_seed = self.next_rng() as usize;
+        let var_amt = self.config.natural_variation.clamp(0.0, 1.0);
+        let (var_pitch_cents, var_gain_mul, delay_frames) = if var_amt > 1e-4 {
+            let r1 = ((self.next_rng() >> 11) as f64 / ((1u64 << 53) as f64)) * 2.0 - 1.0;
+            let r2 = ((self.next_rng() >> 11) as f64 / ((1u64 << 53) as f64)) * 2.0 - 1.0;
+            let r3 = (self.next_rng() >> 11) as f64 / ((1u64 << 53) as f64);
+            let p_cents = r1 * 0.40 * var_amt as f64;
+            let g_db = (r2 * 0.25 * var_amt as f64) as f32;
+            let jitter_ms = (r3 * 2.2 * var_amt as f64) as f32;
+            let total_delay_ms = (voicing.tracker_delay_ms.max(0.0) + jitter_ms).min(40.0);
+            let d_frames =
+                ((total_delay_ms * 0.001) * self.config.sample_rate as f32).round() as u32;
+            (p_cents, 10.0_f32.powf(g_db / 20.0), d_frames)
+        } else {
+            let d_frames = ((voicing.tracker_delay_ms.max(0.0) * 0.001)
+                * self.config.sample_rate as f32)
+                .round() as u32;
+            (0.0, 1.0, d_frames)
+        };
 
         // Collect per-layer start parameters into a fixed stack array (max 8 Hauptwerk perspectives)
         // -> ZERO heap allocation!
@@ -578,9 +652,10 @@ impl OrganEngine {
                 };
                 let sr_ratio = attack.sample_rate as f64 / self.config.sample_rate as f64;
                 // Store base ratio WITHOUT temperament/A4 so live tuning updates held notes!
-                let pitch_ratio = cents_to_ratio(voicing.total_pitch_cents() + layer.pitch_cents);
+                let pitch_ratio =
+                    cents_to_ratio(voicing.total_pitch_cents() + layer.pitch_cents + var_pitch_cents);
                 let base_ratio = sr_ratio * pitch_ratio;
-                let gain = voicing.linear_gain() * layer.linear_gain;
+                let gain = voicing.linear_gain() * layer.linear_gain * var_gain_mul;
                 let needs_stream = attack.needs_streaming(attack.total_frames);
                 let rec_detune = pipe_pitch_frac_override
                     .or(attack.midi_pitch_fraction_cents)
@@ -634,10 +709,13 @@ impl OrganEngine {
                 layer_idx,
                 windchest_id,
                 pipe_conductance,
+                pipe_family,
+                rank_idx,
                 pipe_midi,
                 accepts_retuning,
                 rec_detune,
                 loop_idx,
+                delay_frames,
                 attack_id,
                 stream,
                 start_phase,
@@ -676,6 +754,8 @@ impl OrganEngine {
             let pan_l = self.voices[sus_idx].pan_l;
             let pan_r = self.voices[sus_idx].pan_r;
             let windchest_id = self.voices[sus_idx].windchest_id;
+            let pipe_family = self.voices[sus_idx].pipe_family;
+            let rank_idx = self.voices[sus_idx].rank_idx;
             let layer_idx = self.voices[sus_idx].layer_index;
             let pipe_midi = self.voices[sus_idx].pipe_midi;
             let accepts_retuning = self.voices[sus_idx].accepts_retuning;
@@ -764,6 +844,22 @@ impl OrganEngine {
                 None
             };
 
+            // Short-note staccato energy scaling: when an organ lacks a dedicated short
+            // release sample and the key was held < 220 ms, scale the long room tail so a
+            // crisp staccato touch doesn't unleash a full 5-second cathedral boom.
+            let staccato_scale = if held_ms < 220
+                && release.max_key_press_time_ms.is_none_or(|m| m > 400)
+            {
+                0.35 + 0.65 * (1.0 - (-(held_ms as f32) / 140.0).exp())
+            } else {
+                1.0
+            };
+            let rel_rank_gain = self
+                .rank_voicing
+                .get(rank_idx)
+                .map(|rv| 10.0_f32.powf(rv.release_gain_db / 20.0))
+                .unwrap_or(1.0);
+
             self.voices[sus_idx].begin_fade_out(xfade_frames, alignment.linear_fade_blend);
 
             let rel_slot = self.allocate_voice_slot();
@@ -772,6 +868,8 @@ impl OrganEngine {
                 pipe_id,
                 layer_idx,
                 windchest_id,
+                pipe_family,
+                rank_idx,
                 pipe_midi,
                 accepts_retuning,
                 recorded_detune_cents,
@@ -779,7 +877,7 @@ impl OrganEngine {
                 stream,
                 start_phase,
                 base_ratio,
-                gain,
+                gain * staccato_scale * rel_rank_gain,
                 pan_l,
                 pan_r,
                 xfade_frames,
@@ -854,9 +952,10 @@ impl OrganEngine {
 
             // Sum real physical pneumatic conductance ONLY for primary layer (`layer_index == 0`)
             // sustain voices so multi-perspective pipes charge the windchest ONCE and release
-            // tails never consume wind! Iterates only compact `active_voices` (O(active), zero lookups).
+            // tails never consume wind! Also accumulate per-key slider-chest groove conductance.
             let mut active_sustain_wc = 0usize;
             let mut g_pipes = 0.0_f64;
+            let mut groove_g = [0.0_f64; 128];
             for &idx in &self.active_voices {
                 let v = &self.voices[idx];
                 if v.active
@@ -866,11 +965,11 @@ impl OrganEngine {
                 {
                     active_sustain_wc += 1;
                     g_pipes += v.pipe_conductance;
+                    groove_g[(v.pipe_midi as usize) & 127] += v.pipe_conductance;
                 }
             }
 
-            let mut pitch_mod = 1.0_f64;
-            let mut amp_mod = 1.0_f32;
+            let mut chest_rel_dp = 0.0_f64;
             if self.config.enable_wind_model
                 && let Some(tracker) = self.wind_branches.get_mut(&wc_id)
             {
@@ -885,14 +984,7 @@ impl OrganEngine {
                 if wc_idx == 0 {
                     primary_p_pa = tracker.ensemble.chest_pressure_pa as f32;
                 }
-                let rel_dp = tracker.relative_coupled_deviation();
-                if allow_pitch_mod {
-                    let cents = rel_dp * 15.0;
-                    pitch_mod = cents_to_ratio(cents);
-                }
-                // Amplitude sag from coupled chord demand is safe on both dry and wet sets
-                // (does not bend captured room tails, and is zero for solo notes via delta rule).
-                amp_mod = (1.0 + 0.5 * rel_dp as f32).clamp(0.7, 1.3);
+                chest_rel_dp = tracker.relative_coupled_deviation();
             }
 
             // Apply ONLY mechanical tremulants attached to this windchest (or all if unlinked).
@@ -910,15 +1002,11 @@ impl OrganEngine {
                     wc_trem_cents += tc;
                 }
             }
-            amp_mod *= wc_trem_amp;
-            if allow_pitch_mod && wc_trem_cents.abs() > 1e-4 {
-                pitch_mod *= cents_to_ratio(wc_trem_cents);
-            }
-
-            let prev_amp = self.prev_wc_amp_mod.get(wc_idx).copied().unwrap_or(1.0);
-            if let Some(slot) = self.prev_wc_amp_mod.get_mut(wc_idx) {
-                *slot = amp_mod;
-            }
+            let trem_pitch_mod = if allow_pitch_mod && wc_trem_cents.abs() > 1e-4 {
+                cents_to_ratio(wc_trem_cents)
+            } else {
+                1.0
+            };
 
             self.scratch_l[..n].fill(0.0);
             self.scratch_r[..n].fill(0.0);
@@ -936,8 +1024,42 @@ impl OrganEngine {
                 if persp_g <= 1e-4 {
                     continue;
                 }
-                // Live temperament & A4 retuning (updates held notes smoothly in real time).
-                let live_retune = if v.accepts_retuning {
+
+                // Physically-grounded per-pipe wind response: separate Flue vs Reed vs Percussion
+                // and include slider-chest shared-groove restriction when multiple stops share a key!
+                let (wind_pitch_cents, wind_amp, wind_bright_db) = if self.config.enable_wind_model
+                    && v.kind == VoiceKind::Sustain
+                {
+                    let total_g_key = groove_g[(v.pipe_midi as usize) & 127];
+                    let groove_dp = slider_groove_rel_delta(total_g_key, v.pipe_conductance);
+                    let total_rel_dp = chest_rel_dp + groove_dp;
+                    pipe_wind_response(
+                        v.pipe_family == PipeFamily::Reed,
+                        v.pipe_family == PipeFamily::Percussion,
+                        total_rel_dp,
+                    )
+                } else {
+                    (0.0, 1.0, 0.0)
+                };
+
+                // Live per-rank voicing override (gain, tuning, brightness tilt).
+                let rv = self
+                    .rank_voicing
+                    .get(v.rank_idx)
+                    .copied()
+                    .unwrap_or_default();
+                let rv_gain = if rv.gain_db.abs() > 1e-4 {
+                    10.0_f32.powf(rv.gain_db / 20.0)
+                } else {
+                    1.0
+                };
+
+                // Live temperament, A4, wind pitch, and rank tuning (updates held notes smoothly).
+                let mut total_cents = rv.tuning_cents;
+                if allow_pitch_mod {
+                    total_cents += wind_pitch_cents;
+                }
+                if v.accepts_retuning {
                     let mut c = self.config.temperament.retune_cents(
                         v.pipe_midi,
                         self.config.reference_a4_hz,
@@ -946,14 +1068,17 @@ impl OrganEngine {
                     if self.config.temperament != Temperament::Original {
                         c -= v.recorded_detune_cents;
                     }
-                    if c.abs() > 1e-6 {
-                        cents_to_ratio(c)
-                    } else {
-                        1.0
-                    }
+                    total_cents += c;
+                }
+                let voice_pitch_mod = if total_cents.abs() > 1e-6 {
+                    trem_pitch_mod * cents_to_ratio(total_cents)
                 } else {
-                    1.0
+                    trem_pitch_mod
                 };
+
+                let total_amp = wind_amp * wc_trem_amp * persp_g * rv_gain;
+                let total_brightness_db = wind_bright_db + rv.brightness_db;
+
                 let apply_spatial_pan =
                     use_room || self.organ.metadata.acoustics != AcousticsKind::Wet;
                 let underrun = v.render_add(
@@ -961,9 +1086,9 @@ impl OrganEngine {
                     &self.streams,
                     &self.resampler,
                     self.config.resampler_quality,
-                    pitch_mod * live_retune,
-                    prev_amp * persp_g,
-                    amp_mod * persp_g,
+                    voice_pitch_mod,
+                    total_amp,
+                    total_brightness_db,
                     apply_spatial_pan,
                     &mut self.scratch_l[..n],
                     &mut self.scratch_r[..n],
@@ -1032,9 +1157,10 @@ impl OrganEngine {
                 left[..n].copy_from_slice(&self.room_dif_l[..n]);
                 right[..n].copy_from_slice(&self.room_dif_r[..n]);
                 conv.process_stereo(&mut left[..n], &mut right[..n]);
+                let wet = 0.55 * self.room_controls.wet_level.clamp(0.0, 1.5);
                 for i in 0..n {
-                    left[i] = 0.55 * self.room_dir_l[i] + 0.55 * left[i];
-                    right[i] = 0.55 * self.room_dir_r[i] + 0.55 * right[i];
+                    left[i] = 0.55 * self.room_dir_l[i] + wet * left[i];
+                    right[i] = 0.55 * self.room_dir_r[i] + wet * right[i];
                 }
             } else {
                 self.room_presets[self.active_room_preset].process_direct_diffuse(

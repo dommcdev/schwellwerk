@@ -437,6 +437,67 @@ impl RoomPreset {
             late_gain: 0.65,
         }
     }
+
+    /// Intimate wooden Baroque chapel (~1.35 s mid RT60) with crisp polyphonic clarity.
+    pub fn intimate_chapel() -> Self {
+        Self {
+            name: "Intimate Baroque Chapel (1.35 s)",
+            dims_m: [11.0, 18.0, 8.5],
+            source_pos_m: [0.0, -6.0, 4.0],
+            listener_pos_m: [0.0, 2.5, 1.6],
+            t60_low_s: 1.25,
+            t60_mid_s: 1.35,
+            t60_high_s: 0.95,
+            low_crossover_hz: 220.0,
+            high_crossover_hz: 2800.0,
+            direct_gain: 0.78,
+            early_gain: 0.42,
+            late_gain: 0.36,
+        }
+    }
+
+    /// Symphonic concert hall (~2.35 s mid RT60) with wide lateral envelopment.
+    pub fn symphonic_hall() -> Self {
+        Self {
+            name: "Symphonic Concert Hall (2.35 s)",
+            dims_m: [20.0, 34.0, 14.5],
+            source_pos_m: [0.0, -12.0, 6.5],
+            listener_pos_m: [0.0, 3.0, 1.7],
+            t60_low_s: 2.45,
+            t60_mid_s: 2.35,
+            t60_high_s: 1.55,
+            low_crossover_hz: 240.0,
+            high_crossover_hz: 2600.0,
+            direct_gain: 0.68,
+            early_gain: 0.50,
+            late_gain: 0.52,
+        }
+    }
+}
+
+/// Live RT-safe controls shaping any built-in `SpatialRoomEngine` preset (or custom IR wet mix)
+/// with zero heap allocations.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoomControls {
+    /// Late reverb wet balance (`0.0..=1.5`, `1.0` = preset nominal).
+    pub wet_level: f32,
+    /// Early reflections balance (`0.0..=1.5`, `1.0` = preset nominal).
+    pub early_level: f32,
+    /// Decay time multiplier (`0.4..=1.8`, `1.0` = preset nominal).
+    pub decay_scale: f32,
+    /// High-frequency warmth/absorption (`0.0` = bright stone, `0.5` = natural, `1.0` = warm wood).
+    pub warmth: f32,
+}
+
+impl Default for RoomControls {
+    fn default() -> Self {
+        Self {
+            wet_level: 1.0,
+            early_level: 1.0,
+            decay_scale: 1.0,
+            warmth: 0.5,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -471,6 +532,7 @@ const FDN_LINES: usize = 8;
 #[derive(Debug, Clone)]
 pub struct SpatialRoomEngine {
     pub preset: RoomPreset,
+    pub controls: RoomControls,
     sample_rate: f32,
     /// Early reflection delay buffer (stereo) & precomputed 3D image-source taps.
     er_buf_l: Vec<f32>,
@@ -585,6 +647,7 @@ impl SpatialRoomEngine {
 
         Self {
             preset,
+            controls: RoomControls::default(),
             sample_rate: sr,
             er_buf_l: vec![0.0; er_len],
             er_buf_r: vec![0.0; er_len],
@@ -604,6 +667,33 @@ impl SpatialRoomEngine {
             fdn_lf_trim,
             in_dc_l: OnePole::default(),
             in_dc_r: OnePole::default(),
+        }
+    }
+
+    /// Update live reverb shaping controls (`wet_level`, `early_level`, `decay_scale`, `warmth`)
+    /// in-place on the real-time audio thread with ZERO heap allocations.
+    pub fn set_controls(&mut self, mut controls: RoomControls) {
+        controls.wet_level = controls.wet_level.clamp(0.0, 1.5);
+        controls.early_level = controls.early_level.clamp(0.0, 1.5);
+        controls.decay_scale = controls.decay_scale.clamp(0.4, 1.8);
+        controls.warmth = controls.warmth.clamp(0.0, 1.0);
+        self.controls = controls;
+
+        // Recompute FDN decay gains & HF damping in-place (0 alloc).
+        let t_mid = (self.preset.t60_mid_s * controls.decay_scale).max(0.15);
+        let t_low = (self.preset.t60_low_s * controls.decay_scale).max(0.15);
+        // warmth = 0.0 -> brighter HF (+35% HF T60), 0.5 -> preset nominal, 1.0 -> warmer (-40% HF T60)
+        let hf_mult = 1.0 + (0.5 - controls.warmth) * 0.75;
+        let t_high = (self.preset.t60_high_s * controls.decay_scale * hf_mult).max(0.10);
+
+        for i in 0..FDN_LINES {
+            let delay_s = self.fdn_bufs[i].len() as f32 / self.sample_rate;
+            let g_mid = 10.0_f32.powf(-3.0 * delay_s / t_mid);
+            let g_high = 10.0_f32.powf(-3.0 * delay_s / t_high);
+            let g_low = 10.0_f32.powf(-3.0 * delay_s / t_low);
+            self.fdn_g_mid[i] = g_mid.clamp(0.01, 0.998);
+            self.fdn_hf_scale[i] = (g_high / g_mid.max(1e-4)).clamp(0.20, 1.05);
+            self.fdn_lf_trim[i] = (g_low / g_mid.max(1e-4) - 1.0).clamp(-0.35, 0.20);
         }
     }
 
@@ -708,12 +798,10 @@ impl SpatialRoomEngine {
             let late_l = 0.35355338 * (x[0] + x[2] - x[4] + x[6]);
             let late_r = 0.35355338 * (x[1] - x[3] + x[5] + x[7]);
 
-            out_l[i] = self.preset.direct_gain * dl
-                + self.preset.early_gain * er_out_l
-                + self.preset.late_gain * late_l;
-            out_r[i] = self.preset.direct_gain * dr
-                + self.preset.early_gain * er_out_r
-                + self.preset.late_gain * late_r;
+            let early_g = self.preset.early_gain * self.controls.early_level;
+            let late_g = self.preset.late_gain * self.controls.wet_level;
+            out_l[i] = self.preset.direct_gain * dl + early_g * er_out_l + late_g * late_l;
+            out_r[i] = self.preset.direct_gain * dr + early_g * er_out_r + late_g * late_r;
         }
     }
 

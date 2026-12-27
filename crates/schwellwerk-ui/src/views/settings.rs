@@ -418,18 +418,110 @@ fn midi_page(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> Page {
         ));
     }
 
+    let mut groups = vec![
+        Group::new("Connected keyboards", port_rows).hint(style::hint(
+            k,
+            "Press a key on a connected keyboard to see its green indicator flash.",
+        )),
+        Group::new("Manuals & expression pedals", assign_rows).hint(style::hint(
+            k,
+            "Click Assign to detect a full keyboard, split one keyboard into key ranges, or calibrate an expression pedal.",
+        )),
+    ];
+
+    // Pistons & Stepper MIDI Learn group
+    let ctrl_targets = [
+        (
+            schwellwerk_engine::MidiControlAction::StepperPrev,
+            "Previous preset",
+            "Step backward through saved presets",
+        ),
+        (
+            schwellwerk_engine::MidiControlAction::StepperNext,
+            "Next preset",
+            "Step forward through saved presets",
+        ),
+        (
+            schwellwerk_engine::MidiControlAction::GeneralCancel,
+            "Clear all stops",
+            "General Cancel piston",
+        ),
+    ];
+    let mut ctrl_rows = Vec::new();
+    for (act, title, sub) in ctrl_targets {
+        let listening = s
+            .control_learn
+            .as_ref()
+            .is_some_and(|(a, _, _)| *a == act);
+        let bound = s
+            .config
+            .midi_control_bindings
+            .iter()
+            .find(|b| b.action == act)
+            .cloned();
+        let bound_text = if listening {
+            "Press any MIDI button…".to_owned()
+        } else if let Some(b) = &bound {
+            let trig = match b.trigger {
+                schwellwerk_engine::MidiTrigger::NoteOn { note } => {
+                    format!("Note {}", crate::state::format_midi_note(note))
+                }
+                schwellwerk_engine::MidiTrigger::ControlChange { cc } => format!("CC {cc}"),
+                schwellwerk_engine::MidiTrigger::ProgramChange { program } => {
+                    format!("Program {}", program + 1)
+                }
+            };
+            let dev = b.device_name.as_deref().unwrap_or("Any");
+            format!("{dev} · {trig}")
+        } else {
+            "Not assigned".to_owned()
+        };
+        let label_owned = title.to_owned();
+        let right_ctrl = row()
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(bound_text)
+                    .font(k.ty.text_small)
+                    .color(if listening { k.c.text_accent } else { k.c.text_muted }),
+            )
+            .child(
+                Button::new(if listening { "Cancel" } else { "Assign" })
+                    .variant(if listening {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut AppState| {
+                        if listening {
+                            s.cancel_control_midi_learn();
+                        } else {
+                            s.start_control_midi_learn(act, label_owned.clone());
+                        }
+                    })
+                    .build(k),
+            )
+            .children(bound.is_some().then(|| {
+                Button::new("Clear")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut AppState| s.clear_control_binding(act))
+                    .build(k)
+            }));
+        ctrl_rows.push(r_sub(
+            k,
+            title,
+            sub,
+            right_ctrl,
+            "midi piston stepper next previous general cancel footswitch learn",
+        ));
+    }
+    groups.push(Group::new("Pistons & stepper", ctrl_rows));
+
     Page {
         notices: Vec::new(),
-        groups: vec![
-            Group::new("Connected keyboards", port_rows).hint(style::hint(
-                k,
-                "Press a key on a connected keyboard to see its green indicator flash.",
-            )),
-            Group::new("Manuals & expression pedals", assign_rows).hint(style::hint(
-                k,
-                "Click Assign to detect a full keyboard, split one keyboard into key ranges, or calibrate an expression pedal.",
-            )),
-        ],
+        groups,
         advanced: Vec::new(),
     }
 }
@@ -442,10 +534,33 @@ fn acoustics_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
         .on_toggle(move |s: &mut AppState| s.set_wind_enabled(!wind_on))
         .build(k);
 
+    let nat_var = s.config.natural_variation;
+    let nat_ctrl = row()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Slider::new("settings-nat-var", nat_var * 100.0)
+                .range(0.0..=100.0)
+                .step(5.0)
+                .width(150.0)
+                .on_change(|s: &mut AppState, v: f32, committed: bool| {
+                    s.set_natural_variation(v * 0.01, committed)
+                })
+                .build(k),
+        )
+        .child(
+            text(format!("{:.0}%", nat_var * 100.0))
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .min_w(44.0),
+        );
+
     let room_opts = vec![
         SelectOption::new("0", "Organ's own recording"),
-        SelectOption::new("1", "Warm parish church"),
-        SelectOption::new("2", "Large cathedral"),
+        SelectOption::new("3", "Intimate chapel (1.4 s)"),
+        SelectOption::new("1", "Warm parish church (2.1 s)"),
+        SelectOption::new("4", "Symphonic hall (2.4 s)"),
+        SelectOption::new("2", "Grand cathedral (3.6 s)"),
     ];
     let room_key = s.config.room_preset.to_string();
     let room_state = s.pickers.get("room-preset").cloned().unwrap_or_default();
@@ -575,22 +690,147 @@ fn acoustics_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
             ),
             Group::new(
                 "Room & wind",
-                vec![
-                    r_sub(
-                        k,
-                        "Natural wind sag",
-                        "Pipes gently breathe and dip under heavy chords like a real organ bellows.",
-                        wind_ctrl,
-                        "wind sag pressure bellows breathing physics",
-                    ),
-                    r_sub(
-                        k,
-                        "Room acoustics",
-                        "Add realistic church reverb around drier organ recordings.",
-                        room_select,
-                        "reverb room church cathedral acoustic space",
-                    ),
-                ],
+                {
+                    let mut rows = vec![
+                        r_sub(
+                            k,
+                            "Natural wind sag",
+                            "Pipes gently breathe and dip under heavy chords (flues shift pitch & tone; reeds stay pitch-steady).",
+                            wind_ctrl,
+                            "wind sag pressure bellows breathing physics flue reed",
+                        ),
+                        r_sub(
+                            k,
+                            "Natural pipe life",
+                            "Subtle tracker onset spread and micro-variation so chords bloom organically instead of sounding mechanical.",
+                            nat_ctrl,
+                            "natural variation tracker onset micro pitch life realism",
+                        ),
+                        r_sub(
+                            k,
+                            "Room acoustics",
+                            "Add realistic church or hall reverb around drier organ recordings.",
+                            room_select,
+                            "reverb room church cathedral chapel hall acoustic space",
+                        ),
+                    ];
+
+                    if s.config.room_preset != 0 || s.config.custom_ir_path.is_some() {
+                        let rc = s.config.room_controls();
+                        let wet_ctrl = row()
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                Slider::new("room-wet", rc.wet_level * 100.0)
+                                    .range(0.0..=150.0)
+                                    .step(5.0)
+                                    .width(150.0)
+                                    .on_change(|s: &mut AppState, v: f32, committed: bool| {
+                                        let mut c = s.config.room_controls();
+                                        c.wet_level = v * 0.01;
+                                        s.set_room_controls(c, committed);
+                                    })
+                                    .build(k),
+                            )
+                            .child(
+                                text(format!("{:.0}%", rc.wet_level * 100.0))
+                                    .font(k.ty.ui_medium)
+                                    .color(k.c.text_base)
+                                    .min_w(44.0),
+                            );
+                        rows.push(r_of(
+                            k,
+                            "Reverb level",
+                            wet_ctrl,
+                            "reverb wet dry mix level amount",
+                        ));
+
+                        if s.config.custom_ir_path.is_none() {
+                            let decay_ctrl = row()
+                                .gap(8.0)
+                                .center_y()
+                                .child(
+                                    Slider::new("room-decay", rc.decay_scale * 100.0)
+                                        .range(40.0..=180.0)
+                                        .step(5.0)
+                                        .width(150.0)
+                                        .on_change(|s: &mut AppState, v: f32, committed: bool| {
+                                            let mut c = s.config.room_controls();
+                                            c.decay_scale = v * 0.01;
+                                            s.set_room_controls(c, committed);
+                                        })
+                                        .build(k),
+                                )
+                                .child(
+                                    text(format!("{:.0}%", rc.decay_scale * 100.0))
+                                        .font(k.ty.ui_medium)
+                                        .color(k.c.text_base)
+                                        .min_w(44.0),
+                                );
+                            let warmth_ctrl = row()
+                                .gap(8.0)
+                                .center_y()
+                                .child(
+                                    Slider::new("room-warmth", rc.warmth * 100.0)
+                                        .range(0.0..=100.0)
+                                        .step(5.0)
+                                        .width(150.0)
+                                        .on_change(|s: &mut AppState, v: f32, committed: bool| {
+                                            let mut c = s.config.room_controls();
+                                            c.warmth = v * 0.01;
+                                            s.set_room_controls(c, committed);
+                                        })
+                                        .build(k),
+                                )
+                                .child(
+                                    text(format!("{:.0}%", rc.warmth * 100.0))
+                                        .font(k.ty.ui_medium)
+                                        .color(k.c.text_base)
+                                        .min_w(44.0),
+                                );
+                            let early_ctrl = row()
+                                .gap(8.0)
+                                .center_y()
+                                .child(
+                                    Slider::new("room-early", rc.early_level * 100.0)
+                                        .range(0.0..=150.0)
+                                        .step(5.0)
+                                        .width(150.0)
+                                        .on_change(|s: &mut AppState, v: f32, committed: bool| {
+                                            let mut c = s.config.room_controls();
+                                            c.early_level = v * 0.01;
+                                            s.set_room_controls(c, committed);
+                                        })
+                                        .build(k),
+                                )
+                                .child(
+                                    text(format!("{:.0}%", rc.early_level * 100.0))
+                                        .font(k.ty.ui_medium)
+                                        .color(k.c.text_base)
+                                        .min_w(44.0),
+                                );
+                            rows.push(r_of(
+                                k,
+                                "Reverb length",
+                                decay_ctrl,
+                                "reverb decay time rt60 length",
+                            ));
+                            rows.push(r_of(
+                                k,
+                                "Room warmth",
+                                warmth_ctrl,
+                                "reverb damping warmth brightness stone wood",
+                            ));
+                            rows.push(r_of(
+                                k,
+                                "Early reflections",
+                                early_ctrl,
+                                "early reflections clarity presence",
+                            ));
+                        }
+                    }
+                    rows
+                },
             ),
         ],
         advanced: vec![Group::new(

@@ -30,7 +30,12 @@ pub fn open_organ_dialog(s: &AppState, tx: &mut Tx) {
     }
     .filter(
         "Organ files",
-        &["Organ_Hauptwerk_xml", "CustomOrgan_Hauptwerk_xml", "xml"],
+        &[
+            "Organ_Hauptwerk_xml",
+            "CustomOrgan_Hauptwerk_xml",
+            "organ",
+            "xml",
+        ],
     );
     tx.open_file(options, |s: &mut AppState, result, _tx| {
         if let Ok(Some(path)) = result {
@@ -99,7 +104,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| {
                         let l = e.to_ascii_lowercase();
-                        l == "xml" || l.contains("hauptwerk")
+                        l == "xml" || l == "organ" || l.contains("hauptwerk")
                     })
             }) {
                 s.start_load_organ(p.clone());

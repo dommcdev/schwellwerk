@@ -5,12 +5,13 @@
 //! - Data:   `$XDG_DATA_HOME/schwellwerk/organs/` and `ir/` (default `~/.local/share/schwellwerk/...`)
 //! - Cache:  `$XDG_CACHE_HOME/schwellwerk/` (default `~/.cache/schwellwerk/`)
 
-use schwellwerk_core::CombinationDefinition;
+use schwellwerk_core::{CombinationDefinition, RankVoicingOverride};
 use schwellwerk_dsp::resampler::ResamplerQuality;
+use schwellwerk_dsp::spatial::RoomControls;
 use schwellwerk_dsp::temperament::Temperament;
-use schwellwerk_engine::{MidiEnclosureBinding, MidiManualBinding};
+use schwellwerk_engine::{MidiControlBinding, MidiEnclosureBinding, MidiManualBinding};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -136,9 +137,16 @@ pub struct AppConfig {
     pub midi_ports: Vec<String>,
     pub midi_manual_bindings: Vec<MidiManualBinding>,
     pub midi_enclosure_bindings: Vec<MidiEnclosureBinding>,
+    pub midi_control_bindings: Vec<MidiControlBinding>,
     pub wind_enabled: bool,
-    /// `0` = Off, `1` = St. Jakobus Church, Ilmenau, `2` = Romantic Cathedral
+    pub natural_variation: f32,
+    /// `0` = Off, `1` = St. Jakobus Church, `2` = Romantic Cathedral,
+    /// `3` = Intimate Chapel, `4` = Symphonic Concert Hall
     pub room_preset: u8,
+    pub room_wet_level: f32,
+    pub room_early_level: f32,
+    pub room_decay_scale: f32,
+    pub room_warmth: f32,
     pub custom_ir_path: Option<PathBuf>,
     pub temperament: String,
     pub reference_a4_hz: f64,
@@ -158,8 +166,14 @@ impl Default for AppConfig {
             midi_ports: Vec::new(),
             midi_manual_bindings: Vec::new(),
             midi_enclosure_bindings: Vec::new(),
+            midi_control_bindings: Vec::new(),
             wind_enabled: true,
+            natural_variation: 0.35,
             room_preset: 0,
+            room_wet_level: 1.0,
+            room_early_level: 1.0,
+            room_decay_scale: 1.0,
+            room_warmth: 0.5,
             custom_ir_path: None,
             temperament: "original".into(),
             reference_a4_hz: 440.0,
@@ -172,6 +186,15 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn room_controls(&self) -> RoomControls {
+        RoomControls {
+            wet_level: self.room_wet_level,
+            early_level: self.room_early_level,
+            decay_scale: self.room_decay_scale,
+            warmth: self.room_warmth,
+        }
+    }
+
     /// Load configuration from `$XDG_CONFIG_HOME/schwellwerk/config.json`, seed default XDG
     /// organ directories, and scan for Hauptwerk XML sample sets.
     pub fn load(paths: &XdgPaths) -> Self {
@@ -348,7 +371,10 @@ fn collect_hw_xmls(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
             collect_hw_xmls(&p, depth - 1, out);
         } else if let Some(ext) = p.extension().and_then(|x| x.to_str()) {
             let lower = ext.to_ascii_lowercase();
-            if lower == "organ_hauptwerk_xml" || lower == "customorgan_hauptwerk_xml" {
+            if lower == "organ_hauptwerk_xml"
+                || lower == "customorgan_hauptwerk_xml"
+                || lower == "organ"
+            {
                 out.push(p);
             }
         }
@@ -373,6 +399,9 @@ pub struct OrganUserMemory {
     /// Persisted per-organ microphone perspective gains (`layer_index 0..8`).
     #[serde(default)]
     pub perspective_gains: Vec<f32>,
+    /// Persisted per-rank live voicing overrides (`RankId -> RankVoicingOverride`).
+    #[serde(default)]
+    pub rank_voicing: HashMap<u16, RankVoicingOverride>,
 }
 
 impl Default for OrganUserMemory {
@@ -381,6 +410,7 @@ impl Default for OrganUserMemory {
             organ_name: String::new(),
             generals: vec![None; USER_GENERAL_SLOTS],
             perspective_gains: Vec::new(),
+            rank_voicing: HashMap::new(),
         }
     }
 }

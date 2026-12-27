@@ -549,6 +549,7 @@ mod tests {
             first_midi_note: 36,
             windchest_id: 1,
             voicing: VoicingParams::default(),
+            pipe_family: PipeFamily::Flue,
             pipes,
         };
         OrganDefinition {

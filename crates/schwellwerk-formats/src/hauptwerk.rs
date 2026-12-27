@@ -16,9 +16,9 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use schwellwerk_core::{
     AcousticsKind, CombinationDefinition, CouplerDefinition, CouplerKind, EnclosureDefinition,
-    ManualDefinition, OrganDefinition, PipeDefinition, PipeId, PipeLayerDefinition, RankDefinition,
-    SampleRef, StopDefinition, StopRankMapping, TremulantDefinition, TremulantKind, VoicingParams,
-    WindchestDefinition, WindchestPhysics,
+    ManualDefinition, OrganDefinition, PipeDefinition, PipeFamily, PipeId, PipeLayerDefinition,
+    RankDefinition, SampleRef, StopDefinition, StopRankMapping, TremulantDefinition, TremulantKind,
+    VoicingParams, WindchestDefinition, WindchestPhysics,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -1158,12 +1158,14 @@ fn build_full_or_compact_organ(
         rank_first_midi.insert(rank_id, first_midi);
         rank_pipe_count.insert(rank_id, pipes.len() as u16);
 
+        let pipe_family = PipeFamily::infer_from_rank_name(&name);
         organ.ranks.push(RankDefinition {
             id: rank_id,
             name,
             first_midi_note: first_midi,
             windchest_id: rank_wc_id,
             voicing: VoicingParams::default(),
+            pipe_family,
             pipes,
         });
         report.ranks_imported += 1;
@@ -1545,12 +1547,14 @@ fn build_codm_organ(
         let manual_id = parse_u32(row, "DivisionID")
             .map(|d| d as u16)
             .unwrap_or_else(|| organ.manuals[0].id);
+        let pipe_family = PipeFamily::infer_from_rank_name(&name);
         organ.ranks.push(RankDefinition {
             id: rank_id,
             name: name.clone(),
             first_midi_note: first_midi,
             windchest_id: 1,
             voicing: VoicingParams::default(),
+            pipe_family,
             pipes,
         });
         report.ranks_imported += 1;

@@ -14,10 +14,10 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use midir::{Ignore, MidiInput, MidiInputConnection};
 use schwellwerk_core::{
     CombinationDefinition, ConsoleAction, ConsoleState, CouplerId, DeviceId, EnclosureId, ManualId,
-    OrganDefinition, PipeId, StopId, TremulantId,
+    OrganDefinition, PipeId, RankId, RankVoicingOverride, StopId, TremulantId,
 };
 use schwellwerk_dsp::resampler::ResamplerQuality;
-use schwellwerk_dsp::spatial::PartitionedConvolver;
+use schwellwerk_dsp::spatial::{PartitionedConvolver, RoomControls};
 use schwellwerk_dsp::temperament::Temperament;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -49,11 +49,14 @@ pub enum AudioCommand {
     TremulantChanged { tremulant: TremulantId, engaged: bool },
     SetMasterGainDb(f32),
     SetWindEnabled(bool),
-    SetRoomPreset(u8), // 0 = Off, 1 = St. Jakobus, 2 = Romantic Cathedral
+    SetRoomPreset(u8),
+    SetRoomControls(RoomControls), // 0 = Off, 1 = St. Jakobus, 2 = Romantic Cathedral
     SetTemperament(Temperament),
     SetReferenceA4Hz(f64),
     SetResamplerQuality(ResamplerQuality),
     SetPerspectiveGain { layer: u8, gain: f32 },
+    SetNaturalVariation(f32),
+    SetRankVoicing { rank_id: RankId, voicing: RankVoicingOverride },
     AllNotesOff,
 }
 
@@ -282,6 +285,36 @@ pub struct MidiEventRecord {
 pub enum MidiEventKind {
     NoteOn { note: u8, velocity: u8 },
     ControlChange { cc: u8, value: u8 },
+    ProgramChange { program: u8 },
+}
+
+/// Target organ console action bound to a MIDI button, piston, stop tab, or footswitch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MidiControlAction {
+    ToggleStop(StopId),
+    ToggleCoupler(CouplerId),
+    ToggleTremulant(TremulantId),
+    GeneralPiston(u8),
+    StepperNext,
+    StepperPrev,
+    GeneralCancel,
+}
+
+/// MIDI message trigger that fires a `MidiControlAction`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MidiTrigger {
+    NoteOn { note: u8 },
+    ControlChange { cc: u8 },
+    ProgramChange { program: u8 },
+}
+
+/// Persistent MIDI binding mapping a hardware button/piston/switch to a console action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MidiControlBinding {
+    pub action: MidiControlAction,
+    pub device_name: Option<String>,
+    pub channel: Option<u8>,
+    pub trigger: MidiTrigger,
 }
 
 /// Non-RT console router shared by UI and MIDI threads.
@@ -302,6 +335,12 @@ struct ConsoleRouter {
     manual_bindings: Vec<MidiManualBinding>,
     /// Explicit per-enclosure CC bindings (take precedence over default CC 7/11).
     enclosure_bindings: Vec<MidiEnclosureBinding>,
+    /// Explicit MIDI button/piston/stop/coupler/stepper control bindings.
+    control_bindings: Vec<MidiControlBinding>,
+    /// Previous CC value per `(device, ch, cc)` for clean rising-edge detection on CC buttons.
+    prev_cc_values: BTreeMap<(DeviceId, u8, u8), u8>,
+    /// Pending UI-level actions (e.g. GeneralPiston / StepperNext / StepperPrev) drained by UI.
+    pending_ui_actions: Vec<MidiControlAction>,
     /// Monotonic sequence counter & most recent MIDI event for MIDI Learn.
     midi_seq: u64,
     last_midi_event: Option<MidiEventRecord>,
@@ -393,6 +432,58 @@ impl ConsoleRouter {
             };
             let _ = self.cmd_tx.push(cmd);
         }
+    }
+
+    /// Match an incoming MIDI button/piston/program trigger against `control_bindings`.
+    /// Returns `true` if at least one control binding matched (so NoteOn triggers bound
+    /// to stops/pistons don't also sound a pipe on a manual).
+    fn dispatch_control_trigger(
+        &mut self,
+        device_name: Option<&str>,
+        ch: u8,
+        trigger: MidiTrigger,
+    ) -> bool {
+        let mut matched_actions = Vec::new();
+        for b in &self.control_bindings {
+            let dev_ok = b.device_name.is_none() || b.device_name.as_deref() == device_name;
+            let ch_ok = b.channel.is_none() || b.channel == Some(ch);
+            if dev_ok && ch_ok && b.trigger == trigger {
+                matched_actions.push(b.action);
+            }
+        }
+        if matched_actions.is_empty() {
+            return false;
+        }
+        for act in matched_actions {
+            match act {
+                MidiControlAction::ToggleStop(sid) => {
+                    let on = self.console.is_stop_engaged(sid);
+                    let actions = self.console.set_stop(&self.organ, sid, !on);
+                    self.push_actions(&actions);
+                }
+                MidiControlAction::ToggleCoupler(cid) => {
+                    let on = self.console.is_coupler_engaged(cid);
+                    let actions = self.console.set_coupler(&self.organ, cid, !on);
+                    self.push_actions(&actions);
+                }
+                MidiControlAction::ToggleTremulant(tid) => {
+                    let on = self.console.is_tremulant_engaged(tid);
+                    let actions = self.console.set_tremulant(tid, !on);
+                    self.push_actions(&actions);
+                }
+                MidiControlAction::GeneralCancel => {
+                    let actions = self.console.general_cancel(&self.organ);
+                    self.push_actions(&actions);
+                    self.pending_ui_actions.push(MidiControlAction::GeneralCancel);
+                }
+                ui_act @ (MidiControlAction::GeneralPiston(_)
+                | MidiControlAction::StepperNext
+                | MidiControlAction::StepperPrev) => {
+                    self.pending_ui_actions.push(ui_act);
+                }
+            }
+        }
+        true
     }
 }
 
@@ -510,6 +601,12 @@ impl OrganController {
         }
     }
 
+    pub fn set_room_controls(&self, controls: RoomControls) {
+        if let Ok(mut g) = self.router.lock() {
+            let _ = g.cmd_tx.push(AudioCommand::SetRoomControls(controls));
+        }
+    }
+
     /// Hot-swap a custom stereo room IR on the live audio engine without reloading the organ
     /// and with zero allocation or deallocation on the real-time audio thread.
     pub fn set_custom_ir(&self, ir_left: &[f32], ir_right: &[f32]) {
@@ -550,6 +647,22 @@ impl OrganController {
             let _ = g
                 .cmd_tx
                 .push(AudioCommand::SetPerspectiveGain { layer, gain });
+        }
+    }
+
+    pub fn set_natural_variation(&self, amount: f32) {
+        if let Ok(mut g) = self.router.lock() {
+            let _ = g
+                .cmd_tx
+                .push(AudioCommand::SetNaturalVariation(amount.clamp(0.0, 1.0)));
+        }
+    }
+
+    pub fn set_rank_voicing(&self, rank_id: RankId, voicing: RankVoicingOverride) {
+        if let Ok(mut g) = self.router.lock() {
+            let _ = g
+                .cmd_tx
+                .push(AudioCommand::SetRankVoicing { rank_id, voicing });
         }
     }
 
@@ -615,6 +728,20 @@ impl OrganController {
         }
     }
 
+    pub fn set_control_bindings(&self, bindings: Vec<MidiControlBinding>) {
+        if let Ok(mut g) = self.router.lock() {
+            g.control_bindings = bindings;
+        }
+    }
+
+    /// Drain pending UI-level MIDI control actions (pistons, stepper next/prev).
+    pub fn take_pending_control_actions(&self) -> Vec<MidiControlAction> {
+        self.router
+            .lock()
+            .map(|mut r| std::mem::take(&mut r.pending_ui_actions))
+            .unwrap_or_default()
+    }
+
     pub fn last_midi_event(&self) -> Option<MidiEventRecord> {
         self.router
             .lock()
@@ -669,6 +796,13 @@ impl OrganController {
                                 velocity: vel,
                             },
                         );
+                        if r.dispatch_control_trigger(
+                            dev_name.as_deref(),
+                            ch,
+                            MidiTrigger::NoteOn { note },
+                        ) {
+                            return;
+                        }
                         let targets = r.resolve_manual_targets(dev_name.as_deref(), ch, note);
                         for &(manual, shifted) in &targets {
                             let actions = r.console.key_down(&r.organ, device, manual, shifted, vel);
@@ -714,6 +848,20 @@ impl OrganController {
                                 ch,
                                 MidiEventKind::ControlChange { cc, value: val },
                             );
+                            let prev_val = r
+                                .prev_cc_values
+                                .insert((device, ch, cc), val)
+                                .unwrap_or(0);
+                            if val >= 64
+                                && prev_val < 64
+                                && r.dispatch_control_trigger(
+                                    dev_name.as_deref(),
+                                    ch,
+                                    MidiTrigger::ControlChange { cc },
+                                )
+                            {
+                                return;
+                            }
                             if let Some((enc_id, norm)) =
                                 r.resolve_enclosure(dev_name.as_deref(), ch, cc, val)
                             {
@@ -722,6 +870,19 @@ impl OrganController {
                             }
                         }
                     }
+                }
+                0xC0 if msg.len() >= 2 => {
+                    let program = msg[1] & 0x7F;
+                    r.record_midi(
+                        dev_name.clone().unwrap_or_else(|| format!("Device {device}")),
+                        ch,
+                        MidiEventKind::ProgramChange { program },
+                    );
+                    r.dispatch_control_trigger(
+                        dev_name.as_deref(),
+                        ch,
+                        MidiTrigger::ProgramChange { program },
+                    );
                 }
                 _ => {}
             }
@@ -752,9 +913,26 @@ pub fn list_midi_input_ports() -> Vec<String> {
         .collect()
 }
 
+/// Drop guard inside the `cpal` audio callback closure that returns `OrganEngine`
+/// back to the main thread when the stream is stopped, enabling instant zero-reload
+/// audio device / buffer-size hot-swapping!
+struct EngineReturnGuard {
+    engine: Option<OrganEngine>,
+    tx: std::sync::mpsc::Sender<OrganEngine>,
+}
+
+impl Drop for EngineReturnGuard {
+    fn drop(&mut self) {
+        if let Some(eng) = self.engine.take() {
+            let _ = self.tx.send(eng);
+        }
+    }
+}
+
 /// Live audio stream + connected MIDI input ports. Dropping stops audio and MIDI cleanly.
 pub struct LiveAudioSession {
-    _audio_stream: cpal::Stream,
+    _audio_stream: Option<cpal::Stream>,
+    engine_return_rx: std::sync::mpsc::Receiver<OrganEngine>,
     midi_connections: Vec<(DeviceId, String, MidiInputConnection<()>)>,
     pub controller: OrganController,
     pub device_name: String,
@@ -839,6 +1017,9 @@ impl LiveAudioSession {
             device_names: BTreeMap::new(),
             manual_bindings: Vec::new(),
             enclosure_bindings: Vec::new(),
+            control_bindings: Vec::new(),
+            prev_cc_values: BTreeMap::new(),
+            pending_ui_actions: Vec::new(),
             midi_seq: 0,
             last_midi_event: None,
             midi_activity_counts: BTreeMap::new(),
@@ -859,10 +1040,19 @@ impl LiveAudioSession {
             eprintln!("[schwellwerk audio stream error]: {err}");
         };
 
+        let (ret_tx, engine_return_rx) = std::sync::mpsc::channel();
+        let mut guard = EngineReturnGuard {
+            engine: Some(engine),
+            tx: ret_tx,
+        };
+
         let stream = device
             .build_output_stream(
                 &config,
                 move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                    let Some(engine) = guard.engine.as_mut() else {
+                        return;
+                    };
                     let t0 = Instant::now();
 
                     // 1. Drain lock-free custom IR hot-swap queue (zero alloc/free on RT thread).
@@ -902,6 +1092,9 @@ impl LiveAudioSession {
                             AudioCommand::SetRoomPreset(idx) => {
                                 engine.select_room_preset(idx);
                             }
+                            AudioCommand::SetRoomControls(controls) => {
+                                engine.set_room_controls(controls);
+                            }
                             AudioCommand::SetTemperament(t) => {
                                 engine.config.temperament = t;
                             }
@@ -913,6 +1106,12 @@ impl LiveAudioSession {
                             }
                             AudioCommand::SetPerspectiveGain { layer, gain } => {
                                 engine.set_perspective_gain(layer, gain);
+                            }
+                            AudioCommand::SetNaturalVariation(amt) => {
+                                engine.config.natural_variation = amt.clamp(0.0, 1.0);
+                            }
+                            AudioCommand::SetRankVoicing { rank_id, voicing } => {
+                                engine.set_rank_voicing(rank_id, voicing);
                             }
                             AudioCommand::AllNotesOff => {
                                 engine.all_notes_off_voices();
@@ -950,7 +1149,8 @@ impl LiveAudioSession {
             .map_err(|e| RealtimeError::AudioStream(e.to_string()))?;
 
         Ok(Self {
-            _audio_stream: stream,
+            _audio_stream: Some(stream),
+            engine_return_rx,
             midi_connections: Vec::new(),
             controller,
             device_name: actual_name,
@@ -958,6 +1158,52 @@ impl LiveAudioSession {
             buffer_frames: requested_buffer_frames.unwrap_or(128),
             next_midi_device_id: 100,
         })
+    }
+
+    /// Stop the current audio stream, reclaim the live `OrganEngine` (with all loaded
+    /// samples & state intact), and restart on a new output device or buffer size in <15 ms
+    /// with ZERO sample reloading!
+    pub fn reconfigure_audio(
+        mut self,
+        device_name: Option<&str>,
+        requested_buffer_frames: Option<u32>,
+    ) -> Result<Self, RealtimeError> {
+        let saved_ports: Vec<String> = self
+            .midi_connections
+            .iter()
+            .map(|(_, n, _)| n.clone())
+            .collect();
+        let (manual_bindings, enclosure_bindings, control_bindings, console_snapshot) = {
+            let g = self.controller.router.lock().unwrap();
+            (
+                g.manual_bindings.clone(),
+                g.enclosure_bindings.clone(),
+                g.control_bindings.clone(),
+                g.console.clone(),
+            )
+        };
+
+        // Drop MIDI and audio stream first so the audio callback closure drops and sends `engine`.
+        self.midi_connections.clear();
+        self._audio_stream = None;
+
+        let mut engine = self
+            .engine_return_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .map_err(|_| {
+                RealtimeError::AudioStream("timed out reclaiming engine from audio thread".into())
+            })?;
+        engine.all_notes_off_voices();
+        engine.console = console_snapshot;
+
+        let mut next = Self::start(engine, device_name, requested_buffer_frames)?;
+        next.controller.set_manual_bindings(manual_bindings);
+        next.controller.set_enclosure_bindings(enclosure_bindings);
+        next.controller.set_control_bindings(control_bindings);
+        for port in saved_ports {
+            let _ = next.connect_midi_port(Some(&port));
+        }
+        Ok(next)
     }
 
     /// Connect to a MIDI input port by substring/exact name (or all non-virtual ports if `None`).
@@ -1096,6 +1342,9 @@ mod tests {
             device_names: BTreeMap::new(),
             manual_bindings: Vec::new(),
             enclosure_bindings: Vec::new(),
+            control_bindings: Vec::new(),
+            prev_cc_values: BTreeMap::new(),
+            pending_ui_actions: Vec::new(),
             midi_seq: 0,
             last_midi_event: None,
             midi_activity_counts: BTreeMap::new(),

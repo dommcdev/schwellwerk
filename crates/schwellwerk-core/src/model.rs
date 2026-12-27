@@ -22,6 +22,120 @@ pub struct PipeId {
     pub index: u16,
 }
 
+/// Physical pipe acoustic family — governs wind-pressure pitch, amplitude, and spectral
+/// response (grounded in `research/deep-dives/flue-pressure.md` and `reed-response.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PipeFamily {
+    /// Labial/flue pipes (Principals, Flutes, Strings, Mixtures): pitch shifts strongly
+    /// with wind pressure (~14–18 cents per 10% ΔP) and brightens/darkens with pressure.
+    #[default]
+    Flue,
+    /// Lingual/reed pipes (Trompete, Posaune, Fagott, Oboe, Clairon, Dulzian, Vox Humana):
+    /// brass tongue stiffness keeps pitch highly stable (~±2–3 cents per 10% ΔP), while
+    /// amplitude and upper-harmonic brilliance respond strongly to wind pressure.
+    Reed,
+    /// Non-wind-modulated stops (chimes, zimbelstern, percussion, mechanical effects).
+    Percussion,
+}
+
+impl PipeFamily {
+    /// Infer acoustic family from an organ rank's name using international organ-building
+    /// nomenclature (German, French, English, Dutch, Italian, Spanish).
+    pub fn infer_from_rank_name(name: &str) -> Self {
+        let lower = name.to_ascii_lowercase();
+        const PERC_KEYS: &[&str] = &[
+            "zimbelstern",
+            "cymbelstern",
+            "glockenspiel",
+            "chime",
+            "carillon",
+            "celesta",
+            "harp",
+            "timpani",
+            "pauke",
+            "nachtigall",
+            "rossignol",
+            "vogelgesang",
+            "tremulant",
+            "blower",
+            "noise",
+        ];
+        if PERC_KEYS.iter().any(|k| lower.contains(k)) {
+            return Self::Percussion;
+        }
+        const REED_KEYS: &[&str] = &[
+            "trompet",
+            "trumpet",
+            "posaun",
+            "trombon",
+            "fagot",
+            "bassoon",
+            "basson",
+            "oboe",
+            "hautbois",
+            "clairon",
+            "clarion",
+            "krummhorn",
+            "cromorne",
+            "dulzian",
+            "dulcian",
+            "vox humana",
+            "voix humaine",
+            "schalmey",
+            "schalmei",
+            "chalumeau",
+            "regal",
+            "bombard",
+            "tuba",
+            "ophicleide",
+            "clarinet",
+            "klarinet",
+            "musette",
+            "rankett",
+            "sordun",
+            "cor anglais",
+            "english horn",
+            "bazuin",
+            "chamade",
+            "cromhorn",
+            "baarpijp",
+            "kortholt",
+            "serpent",
+            "cornopean",
+            "corno",
+            "orlos",
+            "bajoncillo",
+            "chirimia",
+            "clarin",
+        ];
+        if REED_KEYS.iter().any(|k| lower.contains(k)) {
+            return Self::Reed;
+        }
+        Self::Flue
+    }
+}
+
+/// Live per-rank voicing override (gain, tuning, brightness tilt, and release tail level).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RankVoicingOverride {
+    pub gain_db: f32,
+    pub tuning_cents: f64,
+    pub brightness_db: f32,
+    pub release_gain_db: f32,
+}
+
+impl Default for RankVoicingOverride {
+    fn default() -> Self {
+        Self {
+            gain_db: 0.0,
+            tuning_cents: 0.0,
+            brightness_db: 0.0,
+            release_gain_db: 0.0,
+        }
+    }
+}
+
 /// Acoustic capture classification of an organ or sample set.
 ///
 /// Crucial for DSP safety: applying wind pitch-bending or artificial room
@@ -208,6 +322,9 @@ pub struct RankDefinition {
     pub first_midi_note: u8,
     pub windchest_id: WindchestId,
     pub voicing: VoicingParams,
+    /// Physical pipe family (`Flue`, `Reed`, or `Percussion`) for wind-response physics.
+    #[serde(default)]
+    pub pipe_family: PipeFamily,
     pub pipes: Vec<PipeDefinition>,
 }
 
