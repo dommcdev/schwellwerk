@@ -646,11 +646,17 @@ impl OrganEngine {
             0
         };
         let var_amt = self.config.natural_variation.clamp(0.0, 1.0);
+        let allow_pitch_var = self.organ.metadata.acoustics != AcousticsKind::Wet
+            || self.config.allow_wet_wind_pitch_mod;
         let (var_pitch_cents, var_gain_mul, delay_frames) = if var_amt > 1e-4 {
             let r1 = ((self.next_rng() >> 11) as f64 / ((1u64 << 53) as f64)) * 2.0 - 1.0;
             let r2 = ((self.next_rng() >> 11) as f64 / ((1u64 << 53) as f64)) * 2.0 - 1.0;
             let r3 = (self.next_rng() >> 11) as f64 / ((1u64 << 53) as f64);
-            let p_cents = r1 * 0.40 * var_amt as f64;
+            let p_cents = if allow_pitch_var {
+                r1 * 0.40 * var_amt as f64
+            } else {
+                0.0
+            };
             let g_db = (r2 * 0.25 * var_amt as f64) as f32;
             let jitter_ms = (r3 * 2.2 * var_amt as f64) as f32;
             let total_delay_ms = (voicing.tracker_delay_ms.max(0.0) + jitter_ms).min(40.0);
