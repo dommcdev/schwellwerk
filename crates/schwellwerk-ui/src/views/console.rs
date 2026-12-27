@@ -123,6 +123,58 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 .key("toggle-screen-kb"),
             );
 
+        let seq_len = s.user_memory.sequencer.len();
+        let seq_label = match s.active_sequencer_step {
+            Some(i) if seq_len > 0 => format!("Step {} / {seq_len}", i + 1),
+            _ if seq_len > 0 => format!("Sequencer ({seq_len})"),
+            _ => "Sequencer".to_owned(),
+        };
+        let mut seq_row = row()
+            .gap(6.0)
+            .center_y()
+            .child(
+                text(seq_label)
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_muted)
+                    .pr(4.0),
+            )
+            .child(
+                Button::new("‹ Prev")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .disabled(seq_len == 0)
+                    .on_press(|s: &mut AppState| s.step_sequencer(-1))
+                    .build(k)
+                    .key("seq-prev"),
+            )
+            .child(
+                Button::new("Next ›")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .disabled(seq_len == 0)
+                    .on_press(|s: &mut AppState| s.step_sequencer(1))
+                    .build(k)
+                    .key("seq-next"),
+            )
+            .child(
+                Button::new("+ Save step")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| s.sequencer_append_current())
+                    .build(k)
+                    .key("seq-add"),
+            );
+        if s.active_sequencer_step.is_some() {
+            seq_row = seq_row.child(
+                Button::new("Remove step")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| s.sequencer_delete_active())
+                    .build(k)
+                    .key("seq-del"),
+            );
+        }
+
         let mut card = col()
             .w_full()
             .px(14.0)
@@ -130,7 +182,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .gap(10.0)
             .radius(10.0)
             .fill(k.c.surface_raised_base)
-            .child(user_row);
+            .child(user_row)
+            .child(seq_row);
 
         if s.combination_set_mode {
             card = card.child(

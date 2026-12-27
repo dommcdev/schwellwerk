@@ -577,10 +577,69 @@ fn enclosure_sheet_body(
             },
         );
 
-        let _ = layer;
+        let mut dev_opts = vec![SelectOption::new("__any__", "Any controller")];
+        for p in &s.midi_ports {
+            dev_opts.push(SelectOption::new(p.clone(), p.clone()));
+        }
+        let dev_cur = b
+            .device_name
+            .clone()
+            .unwrap_or_else(|| "__any__".to_owned());
+        let dev_key = format!("sheet-enc-dev-{enclosure_id}");
+        let dev_state = s.pickers.get(&dev_key).cloned().unwrap_or_default();
+        let dev_key_c = dev_key.clone();
+        let b_dev = b.clone();
+        let dev_ctrl = Select::options(&dev_key, &dev_opts)
+            .current(Some(&dev_cur))
+            .open_state(&dev_state, move |s: &mut AppState| {
+                s.pickers.entry(dev_key_c.clone()).or_default()
+            })
+            .width(210.0)
+            .on_choose(move |s: &mut AppState, id: &str, _tx: &mut Tx| {
+                let mut next = b_dev.clone();
+                next.device_name = if id == "__any__" {
+                    None
+                } else {
+                    Some(id.to_owned())
+                };
+                s.upsert_enclosure_binding(next);
+            })
+            .build(k, layer);
+
+        let mut ch_opts = vec![SelectOption::new("any", "Any channel")];
+        for c in 0..16u8 {
+            ch_opts.push(SelectOption::new(c.to_string(), format!("Channel {}", c + 1)));
+        }
+        let ch_cur = b
+            .channel
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "any".to_owned());
+        let ch_key = format!("sheet-enc-ch-{enclosure_id}");
+        let ch_state = s.pickers.get(&ch_key).cloned().unwrap_or_default();
+        let ch_key_c = ch_key.clone();
+        let b_ch = b.clone();
+        let ch_ctrl = Select::options(&ch_key, &ch_opts)
+            .current(Some(&ch_cur))
+            .open_state(&ch_state, move |s: &mut AppState| {
+                s.pickers.entry(ch_key_c.clone()).or_default()
+            })
+            .width(150.0)
+            .on_choose(move |s: &mut AppState, id: &str, _tx: &mut Tx| {
+                let mut next = b_ch.clone();
+                next.channel = if id == "any" {
+                    None
+                } else {
+                    id.parse::<u8>().ok()
+                };
+                s.upsert_enclosure_binding(next);
+            })
+            .build(k, layer);
+
         content = content.child(style::rows_box(
             k,
             vec![
+                style::row_of(k, "Controller", dev_ctrl),
+                style::row_of(k, "MIDI channel", ch_ctrl),
                 style::row_of(k, "Controller number", cc_ctrl),
                 style::row_of(k, "Closed calibration", min_ctrl),
                 style::row_of(k, "Open calibration", max_ctrl),

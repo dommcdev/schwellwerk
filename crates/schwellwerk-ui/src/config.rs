@@ -140,6 +140,7 @@ pub struct AppConfig {
     pub midi_control_bindings: Vec<MidiControlBinding>,
     pub wind_enabled: bool,
     pub natural_variation: f32,
+    pub touch_sensitivity: f32,
     /// `0` = Off, `1` = St. Jakobus Church, `2` = Romantic Cathedral,
     /// `3` = Intimate Chapel, `4` = Symphonic Concert Hall
     pub room_preset: u8,
@@ -169,6 +170,7 @@ impl Default for AppConfig {
             midi_control_bindings: Vec::new(),
             wind_enabled: true,
             natural_variation: 0.35,
+            touch_sensitivity: 0.0,
             room_preset: 0,
             room_wet_level: 1.0,
             room_early_level: 1.0,
@@ -396,6 +398,9 @@ pub const USER_GENERAL_SLOTS: usize = 10;
 pub struct OrganUserMemory {
     pub organ_name: String,
     pub generals: Vec<Option<CombinationDefinition>>,
+    /// Unlimited recital sequencer steps (persisted per organ, stepped by Prev/Next & MIDI footswitch).
+    #[serde(default)]
+    pub sequencer: Vec<CombinationDefinition>,
     /// Persisted per-organ microphone perspective gains (`layer_index 0..8`).
     #[serde(default)]
     pub perspective_gains: Vec<f32>,
@@ -409,6 +414,7 @@ impl Default for OrganUserMemory {
         Self {
             organ_name: String::new(),
             generals: vec![None; USER_GENERAL_SLOTS],
+            sequencer: Vec::new(),
             perspective_gains: Vec::new(),
             rank_voicing: HashMap::new(),
         }

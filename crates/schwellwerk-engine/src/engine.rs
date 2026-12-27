@@ -59,6 +59,10 @@ pub struct EngineConfig {
     /// Organic natural micro-variation intensity (`0.0` = bit-strict sampler, `0.35` = subtle
     /// realistic tracker onset spread, micro-pitch & micro-amplitude life, `1.0` = historic).
     pub natural_variation: f32,
+    /// Optional mechanical tracker touch sensitivity (`0.0` = classic organ on/off,
+    /// `0.0..=1.0` = softer key velocity gently softens the initial 10–45 ms pallet-opening chiff
+    /// without altering steady-state sustain loudness).
+    pub touch_sensitivity: f32,
 }
 
 impl Default for EngineConfig {
@@ -78,6 +82,7 @@ impl Default for EngineConfig {
             organ_base_a4_hz: 440.0,
             master_gain_db: 0.0,
             natural_variation: 0.35,
+            touch_sensitivity: 0.0,
         }
     }
 }
@@ -607,6 +612,20 @@ impl OrganEngine {
         // Deterministic per-attack natural variation shared across ALL perspectives of this pipe
         // (keeps multi-mic imaging 100% phase-locked while giving chords organic tracker bloom!).
         let loop_seed = self.next_rng() as usize;
+        let wander_phase =
+            ((self.next_rng() >> 11) as f64 / ((1u64 << 53) as f64)) * std::f64::consts::TAU;
+        let wander_rate_rad_s = (0.35
+            + 0.40 * ((self.next_rng() >> 11) as f64 / ((1u64 << 53) as f64)))
+            * std::f64::consts::TAU;
+        let touch = self.config.touch_sensitivity.clamp(0.0, 1.0);
+        let onset_ramp_frames = if touch > 1e-3 && pipe_family == PipeFamily::Flue && velocity < 110
+        {
+            let softness = ((110 - velocity) as f32 / 110.0) * touch;
+            let ramp_ms = 8.0 + softness * 38.0;
+            ((ramp_ms * 0.001) * self.config.sample_rate as f32).round() as u32
+        } else {
+            0
+        };
         let var_amt = self.config.natural_variation.clamp(0.0, 1.0);
         let (var_pitch_cents, var_gain_mul, delay_frames) = if var_amt > 1e-4 {
             let r1 = ((self.next_rng() >> 11) as f64 / ((1u64 << 53) as f64)) * 2.0 - 1.0;
@@ -716,6 +735,9 @@ impl OrganEngine {
                 rec_detune,
                 loop_idx,
                 delay_frames,
+                onset_ramp_frames,
+                wander_phase,
+                wander_rate_rad_s,
                 attack_id,
                 stream,
                 start_phase,
@@ -1054,10 +1076,16 @@ impl OrganEngine {
                     1.0
                 };
 
-                // Live temperament, A4, wind pitch, and rank tuning (updates held notes smoothly).
+                // Live temperament, A4, wind pitch, slow thermal wander, and rank tuning.
                 let mut total_cents = rv.tuning_cents;
                 if allow_pitch_mod {
                     total_cents += wind_pitch_cents;
+                    if v.kind == VoiceKind::Sustain && self.config.natural_variation > 1e-4 {
+                        v.wander_phase =
+                            (v.wander_phase + v.wander_rate_rad_s * block_dt) % std::f64::consts::TAU;
+                        total_cents +=
+                            v.wander_phase.sin() * 0.22 * self.config.natural_variation as f64;
+                    }
                 }
                 if v.accepts_retuning {
                     let mut c = self.config.temperament.retune_cents(
@@ -1179,10 +1207,12 @@ impl OrganEngine {
         let mut blk_l = 0.0_f32;
         let mut blk_r = 0.0_f32;
         for i in 0..n {
-            left[i] *= master;
-            right[i] *= master;
-            let al = left[i].abs();
-            let ar = right[i].abs();
+            let l = soft_limit_master(left[i] * master);
+            let r = soft_limit_master(right[i] * master);
+            left[i] = l;
+            right[i] = r;
+            let al = l.abs();
+            let ar = r.abs();
             blk_l = blk_l.max(al);
             blk_r = blk_r.max(ar);
             peak = peak.max(al).max(ar);
@@ -1285,4 +1315,21 @@ fn select_release(
         .map(|(_, id)| id)
         .or(fallback_infinite)
         .or_else(|| releases.first().copied())
+}
+
+/// Transparent soft-knee master headroom protector:
+/// - Bit-identical linear pass-through for `|x| <= 0.891` (`-1.0 dBFS`),
+/// - Smooth `tanh` saturation above `-1.0 dBFS` asymptoting cleanly to `0.995`
+///   so full-organ tutti chords never hard-clip in the OS audio mixer.
+#[inline]
+pub fn soft_limit_master(x: f32) -> f32 {
+    const KNEE: f32 = 0.891_250_9; // -1.0 dBFS
+    const HEADROOM: f32 = 0.103_749_1; // asymptotes to 0.995
+    let ax = x.abs();
+    if ax <= KNEE {
+        x
+    } else {
+        let excess = (ax - KNEE) / HEADROOM;
+        x.signum() * (KNEE + HEADROOM * excess.tanh())
+    }
 }

@@ -555,6 +555,31 @@ fn acoustics_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
                 .min_w(44.0),
         );
 
+    let touch = s.config.touch_sensitivity;
+    let touch_ctrl = row()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Slider::new("settings-touch", touch * 100.0)
+                .range(0.0..=100.0)
+                .step(5.0)
+                .width(150.0)
+                .on_change(|s: &mut AppState, v: f32, committed: bool| {
+                    s.set_touch_sensitivity(v * 0.01, committed)
+                })
+                .build(k),
+        )
+        .child(
+            text(if touch < 0.01 {
+                "Off".to_owned()
+            } else {
+                format!("{:.0}%", touch * 100.0)
+            })
+            .font(k.ty.ui_medium)
+            .color(k.c.text_base)
+            .min_w(44.0),
+        );
+
     let room_opts = vec![
         SelectOption::new("0", "Organ's own recording"),
         SelectOption::new("3", "Intimate chapel (1.4 s)"),
@@ -705,6 +730,13 @@ fn acoustics_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
                             "Subtle tracker onset spread and micro-variation so chords bloom organically instead of sounding mechanical.",
                             nat_ctrl,
                             "natural variation tracker onset micro pitch life realism",
+                        ),
+                        r_sub(
+                            k,
+                            "Key touch sensitivity",
+                            "Gently softens pipe speech on lighter keystrokes while keeping full sustained volume.",
+                            touch_ctrl,
+                            "touch velocity tracker chiff attack onset key sensitivity",
                         ),
                         r_sub(
                             k,

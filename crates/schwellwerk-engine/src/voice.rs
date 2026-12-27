@@ -56,6 +56,12 @@ pub struct Voice {
     pub loop_index: usize,
     /// Mechanical tracker/action onset delay countdown in output frames (shared across layers).
     pub delay_frames: u32,
+    /// Tracker-action velocity onset ramp length in frames (`0` = instant full attack;
+    /// `> 0` when touch sensitivity softens a gentle key press's pallet-opening transient).
+    pub onset_ramp_frames: u32,
+    /// Slow thermal/turbulence pitch wander phase & rate (rad/s), phase-locked across perspectives.
+    pub wander_phase: f64,
+    pub wander_rate_rad_s: f64,
     /// Per-voice subtle 1-pole high-shelf filter state for wind pressure & rank brightness tilt.
     tilt_lp_l: f32,
     tilt_lp_r: f32,
@@ -103,6 +109,9 @@ impl Default for Voice {
             recorded_detune_cents: 0.0,
             loop_index: 0,
             delay_frames: 0,
+            onset_ramp_frames: 0,
+            wander_phase: 0.0,
+            wander_rate_rad_s: 3.0,
             tilt_lp_l: 0.0,
             tilt_lp_r: 0.0,
             prev_amp_mod: 1.0,
@@ -140,6 +149,9 @@ impl Voice {
         recorded_detune_cents: f64,
         loop_index: usize,
         delay_frames: u32,
+        onset_ramp_frames: u32,
+        wander_phase: f64,
+        wander_rate_rad_s: f64,
         sample_id: SampleId,
         stream: Option<StreamHandle>,
         start_phase: f64,
@@ -161,6 +173,9 @@ impl Voice {
         self.recorded_detune_cents = recorded_detune_cents;
         self.loop_index = loop_index;
         self.delay_frames = delay_frames;
+        self.onset_ramp_frames = onset_ramp_frames;
+        self.wander_phase = wander_phase;
+        self.wander_rate_rad_s = wander_rate_rad_s;
         self.tilt_lp_l = 0.0;
         self.tilt_lp_r = 0.0;
         self.prev_amp_mod = 1.0;
@@ -214,6 +229,7 @@ impl Voice {
         self.recorded_detune_cents = recorded_detune_cents;
         self.loop_index = 0;
         self.delay_frames = 0;
+        self.onset_ramp_frames = 0;
         self.tilt_lp_l = 0.0;
         self.tilt_lp_r = 0.0;
         self.prev_amp_mod = 1.0;
@@ -328,8 +344,8 @@ impl Voice {
         let mut amp_cur = amp_start;
 
         // Lightweight 1-pole high-shelf (~1.8 kHz @ 48 kHz) for wind pressure & rank brightness tilt.
-        // Strictly bypassed (zero extra FLOPs) when `brightness_db` is within ±0.05 dB!
-        let use_tilt = brightness_db.abs() > 0.05;
+        // Strictly bypassed (zero extra FLOPs) when `brightness_db` is within ±0.15 dB!
+        let use_tilt = brightness_db.abs() > 0.15;
         let tilt_hf_gain = if use_tilt {
             10.0_f32.powf(brightness_db.clamp(-12.0, 12.0) / 20.0) - 1.0
         } else {
@@ -506,6 +522,14 @@ impl Voice {
                         break;
                     }
                 }
+            }
+
+            // Optional tracker-action touch-sensitive onset envelope (shapes pallet opening
+            // on soft key presses without altering steady-state sustain volume).
+            if self.onset_ramp_frames > 0 && self.age_frames < self.onset_ramp_frames as u64 {
+                let u = (self.age_frames as f32 / self.onset_ramp_frames as f32).clamp(0.0, 1.0);
+                // Smooth convex pallet opening curve starting at 0.30 -> 1.0
+                env *= 0.30 + 0.70 * (u * (2.0 - u));
             }
 
             if use_tilt {

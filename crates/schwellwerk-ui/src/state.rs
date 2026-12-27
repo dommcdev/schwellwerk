@@ -167,6 +167,8 @@ pub struct AppState {
     pub transpose_semitones: i8,
     pub combination_set_mode: bool,
     pub active_general_slot: Option<usize>,
+    /// Active step index in `user_memory.sequencer` (when using the recital sequencer).
+    pub active_sequencer_step: Option<usize>,
     pub held_ui_notes: HashSet<u8>,
     pub perspective_gains: [f32; 8],
     pub telemetry: EngineTelemetry,
@@ -234,6 +236,7 @@ impl AppState {
             transpose_semitones: 0,
             combination_set_mode: false,
             active_general_slot: None,
+            active_sequencer_step: None,
             held_ui_notes: HashSet::new(),
             perspective_gains: [1.0; 8],
             telemetry: EngineTelemetry::default(),
@@ -320,6 +323,7 @@ impl AppState {
         self.midi_sheet = None;
         self.combination_set_mode = false;
         self.active_general_slot = None;
+        self.active_sequencer_step = None;
         self.audio_needs_apply = false;
         self.error_message = None;
         self.status_message = None;
@@ -364,6 +368,7 @@ impl AppState {
         self.midi_sheet = None;
         self.combination_set_mode = false;
         self.active_general_slot = None;
+        self.active_sequencer_step = None;
         self.audio_needs_apply = false;
         self.active_custom_ir_label = None;
         self.meter_l = 0.0;
@@ -764,6 +769,7 @@ impl AppState {
     pub fn general_cancel(&mut self) {
         self.combination_set_mode = false;
         self.active_general_slot = None;
+        self.active_sequencer_step = None;
         if let Some(sess) = &self.session {
             sess.controller.general_cancel();
         }
@@ -809,6 +815,11 @@ impl AppState {
     }
 
     pub fn step_general(&mut self, delta: isize) {
+        // Prefer the recital sequencer when steps exist; otherwise step through filled Generals 1–10.
+        if !self.user_memory.sequencer.is_empty() {
+            self.step_sequencer(delta);
+            return;
+        }
         let filled: Vec<usize> = self
             .user_memory
             .generals
@@ -835,6 +846,67 @@ impl AppState {
         };
         self.combination_set_mode = false;
         self.press_general(next);
+    }
+
+    pub fn sequencer_append_current(&mut self) {
+        let Some(sess) = &self.session else {
+            return;
+        };
+        let next_num = self.user_memory.sequencer.len() + 1;
+        let name = format!("Step {next_num}");
+        if let Some(combo) = sess
+            .controller
+            .capture_combination(1000 + next_num as u32, name.clone())
+        {
+            self.user_memory.sequencer.push(combo);
+            self.active_sequencer_step = Some(self.user_memory.sequencer.len() - 1);
+            self.active_general_slot = None;
+            if let Some(path) = &self.organ_path {
+                let _ = self.user_memory.save_for_organ(&self.xdg, path);
+            }
+            self.status_message = Some(format!("Added {name} to recital sequencer."));
+        }
+    }
+
+    pub fn sequencer_delete_active(&mut self) {
+        let Some(idx) = self.active_sequencer_step else {
+            return;
+        };
+        if idx < self.user_memory.sequencer.len() {
+            self.user_memory.sequencer.remove(idx);
+            self.active_sequencer_step = if self.user_memory.sequencer.is_empty() {
+                None
+            } else {
+                Some(idx.min(self.user_memory.sequencer.len() - 1))
+            };
+            if let Some(path) = &self.organ_path {
+                let _ = self.user_memory.save_for_organ(&self.xdg, path);
+            }
+        }
+    }
+
+    pub fn step_sequencer(&mut self, delta: isize) {
+        let len = self.user_memory.sequencer.len();
+        if len == 0 {
+            return;
+        }
+        let next = match self.active_sequencer_step {
+            Some(cur) => (cur as isize + delta).rem_euclid(len as isize) as usize,
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    len - 1
+                }
+            }
+        };
+        if let Some(sess) = &self.session
+            && let Some(combo) = self.user_memory.sequencer.get(next)
+        {
+            sess.controller.apply_combination(combo);
+            self.active_sequencer_step = Some(next);
+            self.active_general_slot = None;
+        }
     }
 
     pub fn set_transpose_semitones(&mut self, semitones: i8) {
@@ -1082,6 +1154,17 @@ impl AppState {
         }
     }
 
+    pub fn set_touch_sensitivity(&mut self, amount: f32, persist: bool) {
+        self.config.touch_sensitivity = amount.clamp(0.0, 1.0);
+        if let Some(sess) = &self.session {
+            sess.controller
+                .set_touch_sensitivity(self.config.touch_sensitivity);
+        }
+        if persist {
+            self.save_config();
+        }
+    }
+
     pub fn rank_voicing(&self, rank_id: RankId) -> RankVoicingOverride {
         self.user_memory
             .rank_voicing
@@ -1292,6 +1375,7 @@ fn load_organ_worker(path: &Path, cfg: &AppConfig) -> Result<LoadedOrganResult, 
             organ_base_a4_hz: organ.metadata.base_pitch_hz,
             master_gain_db: cfg.master_gain_db,
             natural_variation: cfg.natural_variation,
+            touch_sensitivity: cfg.touch_sensitivity,
             ..Default::default()
         },
     );

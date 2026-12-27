@@ -263,14 +263,36 @@ fn audio_callback_zero_alloc_and_hybrid_streaming_matches_resident() {
         rt_eng.render_block(&mut l64, &mut r64);
     }
     rt_eng.select_room_preset(1);
+    rt_eng.set_room_controls(schwellwerk_dsp::spatial::RoomControls {
+        wet_level: 1.1,
+        early_level: 0.9,
+        decay_scale: 1.2,
+        warmth: 0.65,
+    });
     for _ in 0..20 {
         rt_eng.render_block(&mut l64, &mut r64);
     }
+    rt_eng.select_room_preset(3);
+    rt_eng.select_room_preset(4);
     rt_eng.select_room_preset(2);
+    rt_eng.set_rank_voicing(
+        1,
+        schwellwerk_core::RankVoicingOverride {
+            gain_db: 1.5,
+            tuning_cents: -2.0,
+            brightness_db: 2.0,
+            release_gain_db: -1.0,
+        },
+    );
     for _ in 0..20 {
         rt_eng.render_block(&mut l64, &mut r64);
     }
     rt_eng.select_room_preset(0);
+    // Verify soft-knee limiter is bit-identical below -1 dBFS and bounds tutti peaks < 0.995.
+    assert_eq!(schwellwerk_engine::engine::soft_limit_master(0.5), 0.5);
+    assert_eq!(schwellwerk_engine::engine::soft_limit_master(-0.85), -0.85);
+    let limited = schwellwerk_engine::engine::soft_limit_master(4.0);
+    assert!(limited > 0.95 && limited <= 0.9951, "unexpected soft_limit_master(4.0)={limited}");
     rt_eng.apply_action(&ConsoleAction::EnclosureChanged {
         enclosure: 1,
         value: 0.25,

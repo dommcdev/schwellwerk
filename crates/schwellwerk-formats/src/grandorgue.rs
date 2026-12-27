@@ -11,9 +11,10 @@
 
 use crate::hauptwerk::{HauptwerkError, ImportReport};
 use schwellwerk_core::{
-    AcousticsKind, CouplerDefinition, CouplerKind, EnclosureDefinition, ManualDefinition,
-    OrganDefinition, PipeDefinition, PipeFamily, PipeId, RankDefinition, SampleRef, StopDefinition,
-    StopRankMapping, TremulantDefinition, TremulantKind, VoicingParams, WindchestDefinition,
+    AcousticsKind, CombinationDefinition, CouplerDefinition, CouplerKind, EnclosureDefinition,
+    ManualDefinition, OrganDefinition, PipeDefinition, PipeFamily, PipeId, RankDefinition,
+    SampleRef, StopDefinition, StopRankMapping, TremulantDefinition, TremulantKind, VoicingParams,
+    WindchestDefinition,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -113,12 +114,26 @@ fn parse_voicing(sec: &Section, prefix: &str) -> VoicingParams {
     }
 }
 
+/// Parse a GrandOrgue `REF:MMM:SSS:PPP` borrowing reference into `(manual_id, stop_num, pipe_1based)`.
+fn parse_go_ref(raw: &str) -> Option<(u16, u16, u16)> {
+    let rest = raw.trim().strip_prefix("REF:").or_else(|| raw.trim().strip_prefix("ref:"))?;
+    let mut parts = rest.split(':');
+    let m = parts.next()?.trim().parse::<u16>().ok()?;
+    let s = parts.next()?.trim().parse::<u16>().ok()?;
+    let p = parts.next()?.trim().parse::<u16>().ok()?;
+    if p == 0 {
+        return None;
+    }
+    Some((m, s, p))
+}
+
 fn parse_pipes_from_section(
     sec: &Section,
     base_dir: &Path,
     rank_id: u16,
     first_midi: u8,
     num_pipes: u16,
+    pending_refs: &mut Vec<(PipeId, u16, u16, u16)>,
     report: &mut ImportReport,
 ) -> Vec<PipeDefinition> {
     let mut pipes = Vec::with_capacity(num_pipes as usize);
@@ -130,14 +145,16 @@ fn parse_pipes_from_section(
         let midi_note = (first_midi as u16 + p_idx).min(127) as u8;
         let voicing = parse_voicing(sec, &pkey);
 
-        let is_dummy = raw_path.is_empty()
-            || raw_path.eq_ignore_ascii_case("DUMMY")
-            || raw_path.to_ascii_uppercase().starts_with("REF:");
+        let ref_target = parse_go_ref(raw_path);
+        let is_dummy = raw_path.is_empty() || raw_path.eq_ignore_ascii_case("DUMMY");
+        if let Some((rm, rs, rp)) = ref_target {
+            pending_refs.push((PipeId { rank: rank_id, index: p_idx }, rm, rs, rp));
+        }
 
         let mut attacks = Vec::new();
         let mut releases = Vec::new();
 
-        if !is_dummy {
+        if !is_dummy && ref_target.is_none() {
             let mut primary = SampleRef::new(resolve_go_path(base_dir, raw_path));
             primary.load_release = get_bool(sec, &format!("{pkey}LoadRelease"), true);
             primary.is_tremulant = parse_is_tremulant(get_i32(sec, &format!("{pkey}IsTremulant"), -1));
@@ -361,6 +378,7 @@ pub fn import_grandorgue_organ(
     }
 
     // 4. Standalone [Rank###] sections
+    let mut pending_refs: Vec<(PipeId, u16, u16, u16)> = Vec::new();
     let num_ranks = get_u32(organ_sec, "NumberOfRanks", 0);
     let mut next_rank_id = (num_ranks + 1) as u16;
     for i in 1..=num_ranks {
@@ -378,8 +396,15 @@ pub fn import_grandorgue_organ(
             } else {
                 PipeFamily::infer_from_rank_name(&name)
             };
-            let pipes =
-                parse_pipes_from_section(sec, base_dir, rank_id, first_midi, num_pipes, &mut report);
+            let pipes = parse_pipes_from_section(
+                sec,
+                base_dir,
+                rank_id,
+                first_midi,
+                num_pipes,
+                &mut pending_refs,
+                &mut report,
+            );
             organ.ranks.push(RankDefinition {
                 id: rank_id,
                 name,
@@ -480,6 +505,7 @@ pub fn import_grandorgue_organ(
                     rid,
                     first_midi,
                     n_logical_pipes as u16,
+                    &mut pending_refs,
                     &mut report,
                 );
                 organ.ranks.push(RankDefinition {
@@ -584,5 +610,178 @@ pub fn import_grandorgue_organ(
         report.manuals_imported += 1;
     }
 
+    // 6. Resolve GrandOrgue `REF:MMM:SSS:PPP` pipe borrowing into canonical `borrowed_from` PipeIds.
+    if !pending_refs.is_empty() {
+        let mut stop_primary_rank: HashMap<(u16, u16), u16> = HashMap::new();
+        for st in &organ.stops {
+            if let Some(m) = st.mappings.first() {
+                stop_primary_rank.insert((st.manual_id, st.id), m.rank_id);
+            }
+        }
+        // Also map `(manual_id, 1-based stop slot on manual)` since some ODFs reference manual-local index.
+        let mut manual_slot_rank: HashMap<(u16, u16), u16> = HashMap::new();
+        for m in &organ.manuals {
+            for (slot_idx, &sid) in m.stops.iter().enumerate() {
+                if let Some(&rid) = stop_primary_rank.get(&(m.id, sid)) {
+                    manual_slot_rank.insert((m.id, (slot_idx + 1) as u16), rid);
+                }
+            }
+        }
+        for (src_pid, ref_m, ref_s, ref_p_1based) in pending_refs {
+            let target_rank = stop_primary_rank
+                .get(&(ref_m, ref_s))
+                .or_else(|| manual_slot_rank.get(&(ref_m, ref_s)))
+                .copied();
+            if let Some(trid) = target_rank
+                && let Some(src_rank) = organ.ranks.iter_mut().find(|r| r.id == src_pid.rank)
+                && let Some(pipe) = src_rank.pipes.get_mut(src_pid.index as usize)
+            {
+                pipe.borrowed_from = Some(PipeId {
+                    rank: trid,
+                    index: ref_p_1based.saturating_sub(1),
+                });
+            }
+        }
+    }
+
+    // 7. Built-in [General###] combinations
+    let num_gens = get_u32(organ_sec, "NumberOfGenerals", 0);
+    for g in 1..=num_gens {
+        let Some(gsec) = sections.get(&format!("general{g:03}")) else {
+            continue;
+        };
+        let name = get_str(gsec, "Name")
+            .unwrap_or(&format!("General {g}"))
+            .to_owned();
+        let mut stops_on = Vec::new();
+        let n_st = get_u32(gsec, "NumberOfStops", 0);
+        for i in 1..=n_st {
+            let sid = get_i32(gsec, &format!("StopNumber{i:03}"), 0);
+            if sid != 0 {
+                stops_on.push((sid.unsigned_abs() as u16, sid > 0));
+            }
+        }
+        let mut couplers_on = Vec::new();
+        let n_cp = get_u32(gsec, "NumberOfCouplers", 0);
+        for i in 1..=n_cp {
+            let cid = get_i32(gsec, &format!("CouplerNumber{i:03}"), 0);
+            if cid != 0 {
+                couplers_on.push((cid.unsigned_abs() as u16, cid > 0));
+            }
+        }
+        let is_gc = stops_on.is_empty() && couplers_on.is_empty();
+        organ.combinations.push(CombinationDefinition {
+            id: g,
+            name,
+            is_general_cancel: is_gc,
+            stops: stops_on,
+            couplers: couplers_on,
+        });
+        report.combinations_imported += 1;
+    }
+
     Ok((organ, report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imports_grandorgue_organ_with_reed_family_ref_borrowing_and_generals() {
+        let dir = std::env::temp_dir().join("sw_go_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let odf_path = dir.join("TestOrgan.organ");
+        let odf = r#"
+[Organ]
+ChurchName=Test Baroque Organ
+OrganBuilder=Schwellwerk Test
+NumberOfManuals=1
+HasPedals=N
+NumberOfWindchestGroups=1
+NumberOfEnclosures=1
+NumberOfTremulants=1
+NumberOfRanks=2
+NumberOfGenerals=1
+
+[Enclosure001]
+Name=Swell
+AmpMinimumLevel=20
+
+[Tremulant001]
+Name=Main Tremulant
+TremulantType=Synth
+Period=200
+
+[WindchestGroup001]
+Name=Great Chest
+NumberOfEnclosures=1
+Enclosure001=001
+NumberOfTremulants=1
+Tremulant001=001
+
+[Rank001]
+Name=Principal 8'
+NumberOfLogicalPipes=2
+FirstMidiNoteNumber=60
+WindchestGroup=1
+Pipe001=pipes\060-C.wav
+Pipe001ReleaseCount=1
+Pipe001Release001=pipes\rel\060-C.wav
+Pipe001Release001MaxKeyPressTime=180
+Pipe002=pipes\061-C#.wav
+
+[Rank002]
+Name=Trompete 8'
+NumberOfLogicalPipes=2
+FirstMidiNoteNumber=60
+WindchestGroup=1
+Pipe001=pipes\tr\060-C.wav
+Pipe002=REF:001:001:002
+
+[Manual001]
+Name=Hauptwerk
+NumberOfLogicalKeys=61
+FirstAccessibleKeyLogicalKeyNumber=1
+FirstAccessibleKeyMIDINoteNumber=36
+NumberOfAccessibleKeys=61
+NumberOfStops=2
+Stop001=001
+Stop002=002
+NumberOfCouplers=0
+
+[Stop001]
+Name=Principal 8'
+NumberOfRanks=1
+Rank001=001
+
+[Stop002]
+Name=Trompete 8'
+NumberOfRanks=1
+Rank001=002
+
+[General001]
+Name=Pleno
+NumberOfStops=2
+StopNumber001=001
+StopNumber002=002
+"#;
+        std::fs::write(&odf_path, odf).unwrap();
+        let (organ, report) = import_grandorgue_organ(&odf_path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(organ.metadata.name, "Test Baroque Organ");
+        assert_eq!(report.ranks_imported, 2);
+        assert_eq!(report.stops_imported, 2);
+        assert_eq!(report.combinations_imported, 1);
+        assert_eq!(organ.rank(1).unwrap().pipe_family, PipeFamily::Flue);
+        assert_eq!(organ.rank(2).unwrap().pipe_family, PipeFamily::Reed);
+        // REF:001:001:002 borrows Rank 1, Pipe index 1 (0-based)!
+        assert_eq!(
+            organ.rank(2).unwrap().pipes[1].borrowed_from,
+            Some(PipeId { rank: 1, index: 1 })
+        );
+        assert_eq!(organ.combinations[0].name, "Pleno");
+        assert_eq!(organ.combinations[0].stops, vec![(1, true), (2, true)]);
+    }
 }

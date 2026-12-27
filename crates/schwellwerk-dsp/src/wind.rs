@@ -706,4 +706,23 @@ mod tests {
             r1.prt_f_rmse_ms
         );
     }
+
+    #[test]
+    fn flue_vs_reed_wind_response_and_slider_groove_delta() {
+        let dp = -0.10; // -10% wind sag
+        let (flue_c, flue_a, flue_b) = pipe_wind_response(false, false, dp);
+        let (reed_c, reed_a, reed_b) = pipe_wind_response(true, false, dp);
+        let (perc_c, perc_a, perc_b) = pipe_wind_response(false, true, dp);
+
+        // Reeds stay pitch-stable (< 1/5th flue pitch drop) while shifting amplitude & brightness.
+        assert!(flue_c < -1.2 && reed_c.abs() < flue_c.abs() * 0.25);
+        assert!(reed_a < flue_a && reed_b < flue_b);
+        assert_eq!((perc_c, perc_a, perc_b), (0.0, 1.0, 0.0));
+
+        // Slider-chest groove delta is exact 0.0 for solo pipe and negative when adding ranks on same key.
+        let solo_g = 2.5e-5;
+        assert_eq!(slider_groove_rel_delta(solo_g, solo_g), 0.0);
+        let chord_groove = slider_groove_rel_delta(solo_g * 5.0, solo_g);
+        assert!(chord_groove < -0.01 && chord_groove > -0.15);
+    }
 }

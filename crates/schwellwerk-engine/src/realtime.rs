@@ -56,6 +56,7 @@ pub enum AudioCommand {
     SetResamplerQuality(ResamplerQuality),
     SetPerspectiveGain { layer: u8, gain: f32 },
     SetNaturalVariation(f32),
+    SetTouchSensitivity(f32),
     SetRankVoicing { rank_id: RankId, voicing: RankVoicingOverride },
     AllNotesOff,
 }
@@ -658,6 +659,14 @@ impl OrganController {
         }
     }
 
+    pub fn set_touch_sensitivity(&self, amount: f32) {
+        if let Ok(mut g) = self.router.lock() {
+            let _ = g
+                .cmd_tx
+                .push(AudioCommand::SetTouchSensitivity(amount.clamp(0.0, 1.0)));
+        }
+    }
+
     pub fn set_rank_voicing(&self, rank_id: RankId, voicing: RankVoicingOverride) {
         if let Ok(mut g) = self.router.lock() {
             let _ = g
@@ -1109,6 +1118,9 @@ impl LiveAudioSession {
                             }
                             AudioCommand::SetNaturalVariation(amt) => {
                                 engine.config.natural_variation = amt.clamp(0.0, 1.0);
+                            }
+                            AudioCommand::SetTouchSensitivity(amt) => {
+                                engine.config.touch_sensitivity = amt.clamp(0.0, 1.0);
                             }
                             AudioCommand::SetRankVoicing { rank_id, voicing } => {
                                 engine.set_rank_voicing(rank_id, voicing);
