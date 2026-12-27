@@ -6,6 +6,7 @@
 //! - Cache:  `$XDG_CACHE_HOME/schwellwerk/` (default `~/.cache/schwellwerk/`)
 
 use schwellwerk_core::{CombinationDefinition, RankVoicingOverride};
+use schwellwerk_dsp::eq::MasterEqParams;
 use schwellwerk_dsp::resampler::ResamplerQuality;
 use schwellwerk_dsp::spatial::RoomControls;
 use schwellwerk_dsp::temperament::Temperament;
@@ -139,8 +140,13 @@ pub struct AppConfig {
     pub midi_enclosure_bindings: Vec<MidiEnclosureBinding>,
     pub midi_control_bindings: Vec<MidiControlBinding>,
     pub wind_enabled: bool,
+    pub wind_strength: f32,
+    pub allow_wet_wind_pitch_mod: bool,
     pub natural_variation: f32,
     pub touch_sensitivity: f32,
+    pub eq_low_db: f32,
+    pub eq_mid_db: f32,
+    pub eq_high_db: f32,
     /// `0` = Off, `1` = St. Jakobus Church, `2` = Romantic Cathedral,
     /// `3` = Intimate Chapel, `4` = Symphonic Concert Hall
     pub room_preset: u8,
@@ -169,8 +175,13 @@ impl Default for AppConfig {
             midi_enclosure_bindings: Vec::new(),
             midi_control_bindings: Vec::new(),
             wind_enabled: true,
+            wind_strength: 1.0,
+            allow_wet_wind_pitch_mod: false,
             natural_variation: 0.35,
             touch_sensitivity: 0.0,
+            eq_low_db: 0.0,
+            eq_mid_db: 0.0,
+            eq_high_db: 0.0,
             room_preset: 0,
             room_wet_level: 1.0,
             room_early_level: 1.0,
@@ -194,6 +205,14 @@ impl AppConfig {
             early_level: self.room_early_level,
             decay_scale: self.room_decay_scale,
             warmth: self.room_warmth,
+        }
+    }
+
+    pub fn master_eq(&self) -> MasterEqParams {
+        MasterEqParams {
+            low_db: self.eq_low_db,
+            mid_db: self.eq_mid_db,
+            high_db: self.eq_high_db,
         }
     }
 

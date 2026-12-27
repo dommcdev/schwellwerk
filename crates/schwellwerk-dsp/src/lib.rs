@@ -4,6 +4,7 @@
 //! and lock-free.
 
 pub mod enclosure;
+pub mod eq;
 pub mod release_align;
 pub mod resampler;
 pub mod spatial;

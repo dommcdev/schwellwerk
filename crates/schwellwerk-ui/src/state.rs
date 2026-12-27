@@ -13,6 +13,7 @@ use schwellwerk_core::{
     CouplerId, EnclosureId, ManualId, OrganDefinition, RankId, RankVoicingOverride, StopId,
     TremulantId,
 };
+use schwellwerk_dsp::eq::MasterEqParams;
 use schwellwerk_dsp::resampler::ResamplerQuality;
 use schwellwerk_dsp::spatial::RoomControls;
 use schwellwerk_dsp::temperament::Temperament;
@@ -169,6 +170,12 @@ pub struct AppState {
     pub active_general_slot: Option<usize>,
     /// Active step index in `user_memory.sequencer` (when using the recital sequencer).
     pub active_sequencer_step: Option<usize>,
+    /// Automatic Crescendo pedal (Walze) position (`0.0` = off/hand registration, `1.0` = tutti).
+    pub crescendo_pos: f32,
+    /// Hand-drawn stops captured before Crescendo rose above 0%, restored when returned to 0%.
+    crescendo_base_stops: Option<Vec<(StopId, bool)>>,
+    /// Live MIDI notes currently held on `active_manual` (for real-time keyboard highlighting).
+    pub active_midi_notes_ui: HashSet<u8>,
     pub held_ui_notes: HashSet<u8>,
     pub perspective_gains: [f32; 8],
     pub telemetry: EngineTelemetry,
@@ -237,6 +244,9 @@ impl AppState {
             combination_set_mode: false,
             active_general_slot: None,
             active_sequencer_step: None,
+            crescendo_pos: 0.0,
+            crescendo_base_stops: None,
+            active_midi_notes_ui: HashSet::new(),
             held_ui_notes: HashSet::new(),
             perspective_gains: [1.0; 8],
             telemetry: EngineTelemetry::default(),
@@ -324,6 +334,9 @@ impl AppState {
         self.combination_set_mode = false;
         self.active_general_slot = None;
         self.active_sequencer_step = None;
+        self.crescendo_pos = 0.0;
+        self.crescendo_base_stops = None;
+        self.active_midi_notes_ui.clear();
         self.audio_needs_apply = false;
         self.error_message = None;
         self.status_message = None;
@@ -369,6 +382,9 @@ impl AppState {
         self.combination_set_mode = false;
         self.active_general_slot = None;
         self.active_sequencer_step = None;
+        self.crescendo_pos = 0.0;
+        self.crescendo_base_stops = None;
+        self.active_midi_notes_ui.clear();
         self.audio_needs_apply = false;
         self.active_custom_ir_label = None;
         self.meter_l = 0.0;
@@ -530,6 +546,10 @@ impl AppState {
                     self.midi_last_seen.insert(port, now);
                 }
             }
+
+            let live_notes = sess.controller.active_midi_notes_for_manual(self.active_manual);
+            self.active_midi_notes_ui.clear();
+            self.active_midi_notes_ui.extend(live_notes);
 
             let pending_actions = sess.controller.take_pending_control_actions();
             if let Some(ev) = sess.controller.last_midi_event() {
@@ -770,6 +790,9 @@ impl AppState {
         self.combination_set_mode = false;
         self.active_general_slot = None;
         self.active_sequencer_step = None;
+        self.crescendo_pos = 0.0;
+        self.crescendo_base_stops = None;
+        self.active_midi_notes_ui.clear();
         if let Some(sess) = &self.session {
             sess.controller.general_cancel();
         }
@@ -1120,6 +1143,107 @@ impl AppState {
         self.save_config();
     }
 
+    pub fn set_wind_strength(&mut self, strength: f32, persist: bool) {
+        self.config.wind_strength = strength.clamp(0.0, 2.5);
+        if let Some(sess) = &self.session {
+            sess.controller.set_wind_strength(self.config.wind_strength);
+        }
+        if persist {
+            self.save_config();
+        }
+    }
+
+    pub fn set_allow_wet_wind_pitch_mod(&mut self, allow: bool) {
+        self.config.allow_wet_wind_pitch_mod = allow;
+        if let Some(sess) = &self.session {
+            sess.controller.set_allow_wet_wind_pitch_mod(allow);
+        }
+        self.save_config();
+    }
+
+    pub fn set_master_eq(&mut self, params: MasterEqParams, persist: bool) {
+        self.config.eq_low_db = params.low_db.clamp(-12.0, 12.0);
+        self.config.eq_mid_db = params.mid_db.clamp(-12.0, 12.0);
+        self.config.eq_high_db = params.high_db.clamp(-12.0, 12.0);
+        if let Some(sess) = &self.session {
+            sess.controller.set_master_eq(self.config.master_eq());
+        }
+        if persist {
+            self.save_config();
+        }
+    }
+
+    /// Drive the automatic Crescendo pedal (Walze) from `0.0` (hand registration) to `1.0` (tutti).
+    pub fn set_crescendo(&mut self, value: f32) {
+        let v = value.clamp(0.0, 1.0);
+        let (Some(organ), Some(sess)) = (&self.organ, &self.session) else {
+            self.crescendo_pos = v;
+            return;
+        };
+
+        if v <= 0.01 {
+            if let Some(base) = self.crescendo_base_stops.take() {
+                for (sid, on) in base {
+                    sess.controller.set_stop(sid, on);
+                }
+            }
+            self.crescendo_pos = 0.0;
+            return;
+        }
+
+        if self.crescendo_base_stops.is_none() {
+            let base: Vec<(StopId, bool)> = organ
+                .stops
+                .iter()
+                .filter(|st| !st.mappings.is_empty())
+                .map(|st| (st.id, sess.controller.is_stop_engaged(st.id)))
+                .collect();
+            self.crescendo_base_stops = Some(base);
+        }
+
+        let mut ordered: Vec<(u8, StopId)> = organ
+            .stops
+            .iter()
+            .filter(|st| !st.mappings.is_empty())
+            .map(|st| {
+                let l = st.name.to_ascii_lowercase();
+                let tier = if l.contains("celest") || l.contains("voix") || l.contains("vox") || l.contains("dulcian") {
+                    1
+                } else if l.contains("gedackt") || l.contains("bourdon") || l.contains("subba") || l.contains("flöt") || l.contains("flute") || l.contains("salicion") || l.contains("gamb") {
+                    2
+                } else if l.contains("principal") || l.contains("prinzipal") || l.contains("praestant") || l.contains("montre") || l.contains("prestant") || l.contains("8'") {
+                    3
+                } else if l.contains("4'") || l.contains("octav") || l.contains("oktav") {
+                    4
+                } else if l.contains("2'") || l.contains("quint") || l.contains("nasard") || l.contains("terz") || l.contains("cornet") {
+                    5
+                } else if l.contains("mixt") || l.contains("scharf") || l.contains("cymb") || l.contains("zimb") || l.contains("plein") {
+                    6
+                } else if l.contains("oboe") || l.contains("fagot") || l.contains("krumm") || l.contains("tromp") || l.contains("posaun") || l.contains("clairon") || l.contains("bombard") || l.contains("bazuin") {
+                    7
+                } else {
+                    4
+                };
+                (tier, st.id)
+            })
+            .collect();
+        ordered.sort_by_key(|&(tier, sid)| (tier, sid));
+
+        let n = ordered.len();
+        let target_on = ((v * n as f32).ceil() as usize).min(n);
+        let base_map: HashMap<StopId, bool> = self
+            .crescendo_base_stops
+            .as_ref()
+            .map(|b| b.iter().copied().collect())
+            .unwrap_or_default();
+        for (idx, &(_, sid)) in ordered.iter().enumerate() {
+            let base_on = base_map.get(&sid).copied().unwrap_or(false);
+            let want = base_on || idx < target_on;
+            sess.controller.set_stop(sid, want);
+        }
+        self.crescendo_pos = v;
+    }
+
     pub fn set_room_preset(&mut self, preset: u8) {
         self.config.room_preset = preset.min(4);
         self.config.custom_ir_path = None;
@@ -1369,6 +1493,8 @@ fn load_organ_worker(path: &Path, cfg: &AppConfig) -> Result<LoadedOrganResult, 
             sync_streaming: false,
             resampler_quality: cfg.resampler_quality_enum(),
             enable_wind_model: cfg.wind_enabled,
+            allow_wet_wind_pitch_mod: cfg.allow_wet_wind_pitch_mod,
+            wind_strength: cfg.wind_strength,
             enable_room_engine: cfg.room_preset != 0,
             temperament: cfg.temperament_enum(),
             reference_a4_hz: cfg.reference_a4_hz,
@@ -1382,6 +1508,7 @@ fn load_organ_worker(path: &Path, cfg: &AppConfig) -> Result<LoadedOrganResult, 
 
     engine.select_room_preset(cfg.room_preset);
     engine.set_room_controls(cfg.room_controls());
+    engine.set_master_eq(cfg.master_eq());
 
     let mut custom_ir_loaded = None;
     if let Some(ir_path) = &cfg.custom_ir_path

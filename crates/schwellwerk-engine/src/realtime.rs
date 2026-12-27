@@ -16,6 +16,7 @@ use schwellwerk_core::{
     CombinationDefinition, ConsoleAction, ConsoleState, CouplerId, DeviceId, EnclosureId, ManualId,
     OrganDefinition, PipeId, RankId, RankVoicingOverride, StopId, TremulantId,
 };
+use schwellwerk_dsp::eq::MasterEqParams;
 use schwellwerk_dsp::resampler::ResamplerQuality;
 use schwellwerk_dsp::spatial::{PartitionedConvolver, RoomControls};
 use schwellwerk_dsp::temperament::Temperament;
@@ -48,7 +49,10 @@ pub enum AudioCommand {
     EnclosureChanged { enclosure: EnclosureId, value: f32 },
     TremulantChanged { tremulant: TremulantId, engaged: bool },
     SetMasterGainDb(f32),
+    SetMasterEq(MasterEqParams),
     SetWindEnabled(bool),
+    SetWindStrength(f32),
+    SetAllowWetWindPitchMod(bool),
     SetRoomPreset(u8),
     SetRoomControls(RoomControls), // 0 = Off, 1 = St. Jakobus, 2 = Romantic Cathedral
     SetTemperament(Temperament),
@@ -573,10 +577,44 @@ impl OrganController {
         }
     }
 
+    pub fn set_master_eq(&self, params: MasterEqParams) {
+        if let Ok(mut g) = self.router.lock() {
+            let _ = g.cmd_tx.push(AudioCommand::SetMasterEq(params));
+        }
+    }
+
     pub fn set_wind_enabled(&self, enabled: bool) {
         if let Ok(mut g) = self.router.lock() {
             let _ = g.cmd_tx.push(AudioCommand::SetWindEnabled(enabled));
         }
+    }
+
+    pub fn set_wind_strength(&self, strength: f32) {
+        if let Ok(mut g) = self.router.lock() {
+            let _ = g
+                .cmd_tx
+                .push(AudioCommand::SetWindStrength(strength.clamp(0.0, 2.5)));
+        }
+    }
+
+    pub fn set_allow_wet_wind_pitch_mod(&self, allow: bool) {
+        if let Ok(mut g) = self.router.lock() {
+            let _ = g.cmd_tx.push(AudioCommand::SetAllowWetWindPitchMod(allow));
+        }
+    }
+
+    /// Return currently held physical MIDI notes on `manual_id` (for live console keyboard highlight).
+    pub fn active_midi_notes_for_manual(&self, manual_id: ManualId) -> Vec<u8> {
+        self.router
+            .lock()
+            .map(|r| {
+                r.active_midi_notes
+                    .values()
+                    .flatten()
+                    .filter_map(|&(m, note)| (m == manual_id).then_some(note))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn set_tremulant(&self, tremulant: TremulantId, engaged: bool) {
@@ -1095,8 +1133,17 @@ impl LiveAudioSession {
                             AudioCommand::SetMasterGainDb(db) => {
                                 engine.config.master_gain_db = db.clamp(-48.0, 12.0);
                             }
+                            AudioCommand::SetMasterEq(eq) => {
+                                engine.set_master_eq(eq);
+                            }
                             AudioCommand::SetWindEnabled(on) => {
                                 engine.config.enable_wind_model = on;
+                            }
+                            AudioCommand::SetWindStrength(s) => {
+                                engine.config.wind_strength = s.clamp(0.0, 2.5);
+                            }
+                            AudioCommand::SetAllowWetWindPitchMod(allow) => {
+                                engine.config.allow_wet_wind_pitch_mod = allow;
                             }
                             AudioCommand::SetRoomPreset(idx) => {
                                 engine.select_room_preset(idx);

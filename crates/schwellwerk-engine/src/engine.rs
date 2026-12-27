@@ -18,6 +18,7 @@ use schwellwerk_core::{
 };
 use schwellwerk_dsp::cents_to_ratio;
 use schwellwerk_dsp::enclosure::SwellBoxProcessor;
+use schwellwerk_dsp::eq::{MasterEq, MasterEqParams};
 use schwellwerk_dsp::release_align::{ReleaseAlignConfig, align_release_multichannel};
 use schwellwerk_dsp::resampler::{ResamplerQuality, SincResamplerBank};
 use schwellwerk_dsp::spatial::{PartitionedConvolver, RoomControls, RoomPreset, SpatialRoomEngine};
@@ -46,6 +47,8 @@ pub struct EngineConfig {
     /// `allow_wet_wind_pitch_mod` is explicitly set.
     pub enable_wind_model: bool,
     pub allow_wet_wind_pitch_mod: bool,
+    /// Scales wind sag response (`0.0` = rock-solid electric, `1.0` = natural, `2.0` = historic flexible).
+    pub wind_strength: f32,
     /// Enable persistent spatial room engine (early reflections + FDN late field).
     pub enable_room_engine: bool,
     /// Active historical or modern temperament.
@@ -76,6 +79,7 @@ impl Default for EngineConfig {
             default_release_crossfade_ms: 15.0,
             enable_wind_model: true,
             allow_wet_wind_pitch_mod: false,
+            wind_strength: 1.0,
             enable_room_engine: false,
             temperament: Temperament::Original,
             reference_a4_hz: 440.0,
@@ -144,6 +148,7 @@ pub struct OrganEngine {
     active_room_preset: usize,
     room_controls: RoomControls,
     custom_convolver: Option<Box<PartitionedConvolver>>,
+    master_eq: MasterEq,
     /// Half-width (metres) of the organ's 3-D pipe facade X-span for subtle spatial panning.
     facade_half_width_m: f32,
     /// Per-perspective mixer gains (`0.0..=2.0`, indexed by `layer_index 0..8`).
@@ -260,6 +265,8 @@ impl OrganEngine {
         }
         let facade_half_width_m = if max_abs_x > 0.25 { max_abs_x } else { 4.0 };
 
+        let master_eq = MasterEq::new(config.sample_rate as f64);
+
         Self {
             organ,
             console,
@@ -286,6 +293,7 @@ impl OrganEngine {
             active_room_preset: 0,
             room_controls: RoomControls::default(),
             custom_convolver: None,
+            master_eq,
             facade_half_width_m,
             perspective_gains: [1.0; 8],
             scratch_l: vec![0.0; 2048],
@@ -376,6 +384,12 @@ impl OrganEngine {
         for r in &mut self.room_presets {
             r.set_controls(self.room_controls);
         }
+        self.master_eq.set_sample_rate(sample_rate as f64);
+    }
+
+    #[inline]
+    pub fn set_master_eq(&mut self, params: MasterEqParams) {
+        self.master_eq.set_params(params);
     }
 
     pub fn set_room_preset(&mut self, preset: RoomPreset) {
@@ -1054,7 +1068,8 @@ impl OrganEngine {
                 {
                     let total_g_key = groove_g[(v.pipe_midi as usize) & 127];
                     let groove_dp = slider_groove_rel_delta(total_g_key, v.pipe_conductance);
-                    let total_rel_dp = chest_rel_dp + groove_dp;
+                    let total_rel_dp =
+                        (chest_rel_dp + groove_dp) * self.config.wind_strength.clamp(0.0, 2.5) as f64;
                     pipe_wind_response(
                         v.pipe_family == PipeFamily::Reed,
                         v.pipe_family == PipeFamily::Percussion,
@@ -1201,6 +1216,8 @@ impl OrganEngine {
                 );
             }
         }
+
+        self.master_eq.process_stereo(&mut left[..n], &mut right[..n]);
 
         let master = 10.0_f32.powf(self.config.master_gain_db / 20.0);
         let mut peak = self.metrics.peak_output_abs;

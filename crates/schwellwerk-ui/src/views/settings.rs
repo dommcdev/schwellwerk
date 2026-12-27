@@ -534,6 +534,34 @@ fn acoustics_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
         .on_toggle(move |s: &mut AppState| s.set_wind_enabled(!wind_on))
         .build(k);
 
+    let wind_str = s.config.wind_strength;
+    let wind_str_ctrl = row()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Slider::new("settings-wind-str", wind_str * 100.0)
+                .range(0.0..=200.0)
+                .step(10.0)
+                .width(150.0)
+                .on_change(|s: &mut AppState, v: f32, committed: bool| {
+                    s.set_wind_strength(v * 0.01, committed)
+                })
+                .build(k),
+        )
+        .child(
+            text(format!("{:.0}%", wind_str * 100.0))
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .min_w(44.0),
+        );
+
+    let wet_pitch = s.config.allow_wet_wind_pitch_mod;
+    let wet_pitch_ctrl = Switch::new(wet_pitch)
+        .label("Wind pitch breathing on wet organs")
+        .hide_label()
+        .on_toggle(move |s: &mut AppState| s.set_allow_wet_wind_pitch_mod(!wet_pitch))
+        .build(k);
+
     let nat_var = s.config.natural_variation;
     let nat_ctrl = row()
         .gap(8.0)
@@ -724,6 +752,19 @@ fn acoustics_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
                             wind_ctrl,
                             "wind sag pressure bellows breathing physics flue reed",
                         ),
+                        r_of(
+                            k,
+                            "Wind sag strength",
+                            wind_str_ctrl,
+                            "wind sag depth strength flexible bellows",
+                        ),
+                        r_sub(
+                            k,
+                            "Wind pitch breathing on wet organs",
+                            "Allow subtle pitch sag on reverberant recordings (off by default to keep recorded room tails pitch-pure).",
+                            wet_pitch_ctrl,
+                            "wind pitch bend wet organ breathing",
+                        ),
                         r_sub(
                             k,
                             "Natural pipe life",
@@ -865,16 +906,93 @@ fn acoustics_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
                 },
             ),
         ],
-        advanced: vec![Group::new(
-            "Custom room recording",
-            vec![r_sub(
-                k,
-                "Room impulse response (WAV)",
-                "Use your own stereo church recording for room reverb.",
-                ir_ctrl,
-                "ir srir convolution wav impulse response church reverb",
-            )],
-        )],
+        advanced: {
+            let eq = s.config.master_eq();
+            let eq_low_ctrl = row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    Slider::new("eq-low", eq.low_db)
+                        .range(-9.0..=9.0)
+                        .step(0.5)
+                        .width(150.0)
+                        .on_change(|s: &mut AppState, v: f32, committed: bool| {
+                            let mut e = s.config.master_eq();
+                            e.low_db = v;
+                            s.set_master_eq(e, committed);
+                        })
+                        .build(k),
+                )
+                .child(
+                    text(format!("{:+.1} dB", eq.low_db))
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .min_w(52.0),
+                );
+            let eq_mid_ctrl = row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    Slider::new("eq-mid", eq.mid_db)
+                        .range(-9.0..=9.0)
+                        .step(0.5)
+                        .width(150.0)
+                        .on_change(|s: &mut AppState, v: f32, committed: bool| {
+                            let mut e = s.config.master_eq();
+                            e.mid_db = v;
+                            s.set_master_eq(e, committed);
+                        })
+                        .build(k),
+                )
+                .child(
+                    text(format!("{:+.1} dB", eq.mid_db))
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .min_w(52.0),
+                );
+            let eq_high_ctrl = row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    Slider::new("eq-high", eq.high_db)
+                        .range(-9.0..=9.0)
+                        .step(0.5)
+                        .width(150.0)
+                        .on_change(|s: &mut AppState, v: f32, committed: bool| {
+                            let mut e = s.config.master_eq();
+                            e.high_db = v;
+                            s.set_master_eq(e, committed);
+                        })
+                        .build(k),
+                )
+                .child(
+                    text(format!("{:+.1} dB", eq.high_db))
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .min_w(52.0),
+                );
+
+            vec![
+                Group::new(
+                    "Room & speaker EQ",
+                    vec![
+                        r_of(k, "Pedal bass (85 Hz)", eq_low_ctrl, "eq bass low 16 32 pedal"),
+                        r_of(k, "Chorus presence (900 Hz)", eq_mid_ctrl, "eq mid presence"),
+                        r_of(k, "Brilliance (4.2 kHz)", eq_high_ctrl, "eq high treble brilliance"),
+                    ],
+                ),
+                Group::new(
+                    "Custom room recording",
+                    vec![r_sub(
+                        k,
+                        "Room impulse response (WAV)",
+                        "Use your own stereo church recording for room reverb (loads instantly).",
+                        ir_ctrl,
+                        "ir srir convolution wav impulse response church reverb",
+                    )],
+                ),
+            ]
+        },
     }
 }
 

@@ -363,6 +363,48 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             );
         }
 
+        // Automatic Crescendo pedal (Walze) slider
+        let cresc = s.crescendo_pos;
+        strip = strip.child(
+            col()
+                .px(14.0)
+                .py(12.0)
+                .gap(8.0)
+                .radius(10.0)
+                .fill(k.c.surface_raised_base)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text("Crescendo")
+                                .font(k.ty.text_small_medium)
+                                .color(k.c.text_muted),
+                        )
+                        .child(
+                            text(if cresc <= 0.01 {
+                                "Off".to_owned()
+                            } else {
+                                format!("{:.0}%", cresc * 100.0)
+                            })
+                            .font(k.ty.text_xsmall)
+                            .color(if cresc > 0.01 {
+                                k.c.text_accent
+                            } else {
+                                k.c.text_faint
+                            }),
+                        ),
+                )
+                .child(
+                    Slider::new("console-crescendo", cresc * 100.0)
+                        .range(0.0..=100.0)
+                        .step(2.0)
+                        .width(140.0)
+                        .on_change(|s: &mut AppState, v: f32, _| s.set_crescendo(v * 0.01))
+                        .build(k),
+                ),
+        );
+
         if has_perspectives {
             let mut persp_rows = col().gap(8.0);
             for (idx, pname) in organ.perspective_names.iter().enumerate().take(8) {
@@ -614,7 +656,7 @@ fn keyboard_dock(s: &AppState, k: &Kit, organ: &OrganDefinition) -> El {
         let midi = (base_midi + semi).min(127);
         let (name, sharp) = note_names[(semi % 12) as usize];
         let oct = (midi as i32 / 12) - 1;
-        let held = s.held_ui_notes.contains(&midi);
+        let held = s.held_ui_notes.contains(&midi) || s.active_midi_notes_ui.contains(&midi);
         let fill = if held {
             k.c.text_accent
         } else if sharp {
