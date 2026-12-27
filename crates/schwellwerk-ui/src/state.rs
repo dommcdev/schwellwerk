@@ -10,8 +10,8 @@ use crate::workspace::{Tab, Workspace};
 use rune::{TextEdit, Tx};
 use rune_kit::SelectState;
 use schwellwerk_core::{
-    CouplerId, EnclosureId, ManualId, OrganDefinition, RankId, RankVoicingOverride, StopId,
-    TremulantId,
+    CouplerId, EnclosureId, ManualId, OrganDefinition, PipeId, PipeVoicingOverride, RankId,
+    RankVoicingOverride, StopId, TremulantId,
 };
 use schwellwerk_dsp::eq::MasterEqParams;
 use schwellwerk_dsp::resampler::ResamplerQuality;
@@ -136,6 +136,8 @@ pub struct AppState {
     pub control_learn: Option<(MidiControlAction, String, u64)>,
     /// Currently expanded rank ID in the Stops & Voicing workbench.
     pub voicing_open_rank: Option<RankId>,
+    /// Currently selected pipe index inside `voicing_open_rank` for per-pipe voicing.
+    pub voicing_pipe_index: u16,
     pub show_screen_keyboard: bool,
     pub audio_needs_apply: bool,
 
@@ -227,6 +229,7 @@ impl AppState {
             midi_sheet: None,
             control_learn: None,
             voicing_open_rank: None,
+            voicing_pipe_index: 0,
             show_screen_keyboard: false,
             audio_needs_apply: false,
             organ_path: None,
@@ -485,7 +488,29 @@ impl AppState {
                                 &loaded.path,
                                 &loaded.organ.metadata.name,
                             );
-                            // Restore saved perspective mixer levels & per-rank voicing for this organ.
+                            // Restore per-organ MIDI profile (falling back to global defaults if unset).
+                            if !self.user_memory.midi_manual_bindings.is_empty() {
+                                self.config.midi_manual_bindings =
+                                    self.user_memory.midi_manual_bindings.clone();
+                                session
+                                    .controller
+                                    .set_manual_bindings(self.config.midi_manual_bindings.clone());
+                            }
+                            if !self.user_memory.midi_enclosure_bindings.is_empty() {
+                                self.config.midi_enclosure_bindings =
+                                    self.user_memory.midi_enclosure_bindings.clone();
+                                session.controller.set_enclosure_bindings(
+                                    self.config.midi_enclosure_bindings.clone(),
+                                );
+                            }
+                            if !self.user_memory.midi_control_bindings.is_empty() {
+                                self.config.midi_control_bindings =
+                                    self.user_memory.midi_control_bindings.clone();
+                                session
+                                    .controller
+                                    .set_control_bindings(self.config.midi_control_bindings.clone());
+                            }
+                            // Restore saved perspective mixer levels & per-rank/per-pipe voicing.
                             self.perspective_gains = [1.0; 8];
                             for (idx, &g) in self.user_memory.perspective_gains.iter().take(8).enumerate() {
                                 let clamped = g.clamp(0.0, 2.0);
@@ -494,6 +519,15 @@ impl AppState {
                             }
                             for (&rank_id, &rv) in &self.user_memory.rank_voicing {
                                 session.controller.set_rank_voicing(rank_id, rv);
+                            }
+                            for (k, &pv) in &self.user_memory.pipe_voicing {
+                                if let Some((r_s, p_s)) = k.split_once(':')
+                                    && let (Ok(r), Ok(p)) = (r_s.parse::<u16>(), p_s.parse::<u16>())
+                                {
+                                    session
+                                        .controller
+                                        .set_pipe_voicing(PipeId { rank: r, index: p }, pv);
+                                }
                             }
 
                             self.config.touch_organ(
@@ -1140,6 +1174,10 @@ impl AppState {
             sess.controller
                 .set_manual_bindings(self.config.midi_manual_bindings.clone());
         }
+        self.user_memory.midi_manual_bindings = self.config.midi_manual_bindings.clone();
+        if let Some(path) = &self.organ_path {
+            let _ = self.user_memory.save_for_organ(&self.xdg, path);
+        }
         self.save_config();
     }
 
@@ -1157,6 +1195,10 @@ impl AppState {
                 .set_enclosure_bindings(self.config.midi_enclosure_bindings.clone());
         }
         if persist {
+            self.user_memory.midi_enclosure_bindings = self.config.midi_enclosure_bindings.clone();
+            if let Some(path) = &self.organ_path {
+                let _ = self.user_memory.save_for_organ(&self.xdg, path);
+            }
             self.save_config();
         }
     }
@@ -1216,6 +1258,10 @@ impl AppState {
                 .set_master_gain_db(self.config.master_gain_db);
         }
         if persist {
+            self.user_memory.midi_enclosure_bindings = self.config.midi_enclosure_bindings.clone();
+            if let Some(path) = &self.organ_path {
+                let _ = self.user_memory.save_for_organ(&self.xdg, path);
+            }
             self.save_config();
         }
     }
@@ -1234,6 +1280,10 @@ impl AppState {
             sess.controller.set_wind_strength(self.config.wind_strength);
         }
         if persist {
+            self.user_memory.midi_enclosure_bindings = self.config.midi_enclosure_bindings.clone();
+            if let Some(path) = &self.organ_path {
+                let _ = self.user_memory.save_for_organ(&self.xdg, path);
+            }
             self.save_config();
         }
     }
@@ -1254,6 +1304,10 @@ impl AppState {
             sess.controller.set_master_eq(self.config.master_eq());
         }
         if persist {
+            self.user_memory.midi_enclosure_bindings = self.config.midi_enclosure_bindings.clone();
+            if let Some(path) = &self.organ_path {
+                let _ = self.user_memory.save_for_organ(&self.xdg, path);
+            }
             self.save_config();
         }
     }
@@ -1349,6 +1403,10 @@ impl AppState {
             sess.controller.set_room_controls(self.config.room_controls());
         }
         if persist {
+            self.user_memory.midi_enclosure_bindings = self.config.midi_enclosure_bindings.clone();
+            if let Some(path) = &self.organ_path {
+                let _ = self.user_memory.save_for_organ(&self.xdg, path);
+            }
             self.save_config();
         }
     }
@@ -1360,6 +1418,10 @@ impl AppState {
                 .set_natural_variation(self.config.natural_variation);
         }
         if persist {
+            self.user_memory.midi_enclosure_bindings = self.config.midi_enclosure_bindings.clone();
+            if let Some(path) = &self.organ_path {
+                let _ = self.user_memory.save_for_organ(&self.xdg, path);
+            }
             self.save_config();
         }
     }
@@ -1371,6 +1433,10 @@ impl AppState {
                 .set_touch_sensitivity(self.config.touch_sensitivity);
         }
         if persist {
+            self.user_memory.midi_enclosure_bindings = self.config.midi_enclosure_bindings.clone();
+            if let Some(path) = &self.organ_path {
+                let _ = self.user_memory.save_for_organ(&self.xdg, path);
+            }
             self.save_config();
         }
     }
@@ -1427,6 +1493,10 @@ impl AppState {
                 .set_temperature_delta_c(self.config.temperature_delta_c);
         }
         if persist {
+            self.user_memory.midi_enclosure_bindings = self.config.midi_enclosure_bindings.clone();
+            if let Some(path) = &self.organ_path {
+                let _ = self.user_memory.save_for_organ(&self.xdg, path);
+            }
             self.save_config();
         }
     }
@@ -1438,6 +1508,10 @@ impl AppState {
                 .set_release_tail_scale(self.config.release_tail_scale);
         }
         if persist {
+            self.user_memory.midi_enclosure_bindings = self.config.midi_enclosure_bindings.clone();
+            if let Some(path) = &self.organ_path {
+                let _ = self.user_memory.save_for_organ(&self.xdg, path);
+            }
             self.save_config();
         }
     }
@@ -1448,6 +1522,10 @@ impl AppState {
             sess.controller.set_stereo_width(self.config.stereo_width);
         }
         if persist {
+            self.user_memory.midi_enclosure_bindings = self.config.midi_enclosure_bindings.clone();
+            if let Some(path) = &self.organ_path {
+                let _ = self.user_memory.save_for_organ(&self.xdg, path);
+            }
             self.save_config();
         }
     }
@@ -1471,6 +1549,48 @@ impl AppState {
         }
         if persist && let Some(path) = &self.organ_path {
             let _ = self.user_memory.save_for_organ(&self.xdg, path);
+        }
+    }
+
+    pub fn pipe_voicing(&self, pipe_id: PipeId) -> PipeVoicingOverride {
+        let key = format!("{}:{}", pipe_id.rank, pipe_id.index);
+        self.user_memory
+            .pipe_voicing
+            .get(&key)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub fn set_pipe_voicing(
+        &mut self,
+        pipe_id: PipeId,
+        voicing: PipeVoicingOverride,
+        persist: bool,
+    ) {
+        let key = format!("{}:{}", pipe_id.rank, pipe_id.index);
+        if voicing == PipeVoicingOverride::default() {
+            self.user_memory.pipe_voicing.remove(&key);
+        } else {
+            self.user_memory.pipe_voicing.insert(key, voicing);
+        }
+        if let Some(sess) = &self.session {
+            sess.controller.set_pipe_voicing(pipe_id, voicing);
+        }
+        if persist && let Some(path) = &self.organ_path {
+            let _ = self.user_memory.save_for_organ(&self.xdg, path);
+        }
+    }
+
+    pub fn set_custom_temperament_note(&mut self, pc: usize, cents: f64, persist: bool) {
+        if pc < 12 {
+            self.config.custom_temperament_cents[pc] = cents.clamp(-50.0, 50.0);
+            if let Some(sess) = &self.session {
+                sess.controller
+                    .set_custom_temperament(self.config.custom_temperament_cents);
+            }
+            if persist {
+                self.save_config();
+            }
         }
     }
 
@@ -1580,6 +1700,10 @@ impl AppState {
                 .set_reference_a4_hz(self.config.reference_a4_hz);
         }
         if persist {
+            self.user_memory.midi_enclosure_bindings = self.config.midi_enclosure_bindings.clone();
+            if let Some(path) = &self.organ_path {
+                let _ = self.user_memory.save_for_organ(&self.xdg, path);
+            }
             self.save_config();
         }
     }
@@ -1738,6 +1862,7 @@ fn load_organ_worker(path: &Path, cfg: &AppConfig) -> Result<LoadedOrganResult, 
             wind_strength: cfg.wind_strength,
             enable_room_engine: cfg.room_preset != 0,
             temperament: cfg.temperament_enum(),
+            custom_temperament_cents: cfg.custom_temperament_cents,
             reference_a4_hz: cfg.reference_a4_hz,
             organ_base_a4_hz: organ.metadata.base_pitch_hz,
             master_gain_db: cfg.master_gain_db,

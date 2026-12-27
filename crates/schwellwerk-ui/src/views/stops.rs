@@ -6,7 +6,7 @@ use crate::state::AppState;
 use crate::style;
 use rune::{Color, Cx, El, ScrollSpec, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Slider};
-use schwellwerk_core::{PipeFamily, RankId, RankVoicingOverride};
+use schwellwerk_core::{PipeFamily, PipeId, PipeVoicingOverride, RankId, RankVoicingOverride};
 use schwellwerk_engine::MidiControlAction;
 
 fn voicing_slider(
@@ -54,7 +54,7 @@ fn voicing_drawer(s: &AppState, k: &Kit, rank_id: RankId, family: PipeFamily) ->
     };
     let is_modified = rv != RankVoicingOverride::default();
 
-    col()
+    let mut drawer = col()
         .w_full()
         .px(12.0)
         .py(10.0)
@@ -137,7 +137,93 @@ fn voicing_drawer(s: &AppState, k: &Kit, rank_id: RankId, family: PipeFamily) ->
                 next.release_gain_db = v;
                 s.set_rank_voicing(rank_id, next, committed);
             },
-        ))
+        ));
+
+    // Per-pipe fine voicing selector (individual pipe gain & tuning!)
+    if let Some(rank) = s.organ.as_ref().and_then(|o| o.rank(rank_id))
+        && !rank.pipes.is_empty()
+    {
+        let p_count = rank.pipes.len();
+        let p_idx = (s.voicing_pipe_index as usize).min(p_count - 1);
+        let pipe = &rank.pipes[p_idx];
+        let pid = pipe.id;
+        let pv = s.pipe_voicing(pid);
+        let note_label = crate::state::format_midi_note(pipe.midi_note);
+        let max_idx = (p_count - 1) as u16;
+        drawer = drawer
+            .child(el().w_full().h(1.0).fill(k.c.border_weak))
+            .child(
+                row()
+                    .w_full()
+                    .gap(4.0)
+                    .center_y()
+                    .child(
+                        text(format!("Pipe {note_label}"))
+                            .font(k.ty.text_xsmall)
+                            .color(k.c.text_muted)
+                            .grow(1.0),
+                    )
+                    .child(
+                        Button::new("‹")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .disabled(p_idx == 0)
+                            .on_press(|s: &mut AppState| {
+                                s.voicing_pipe_index = s.voicing_pipe_index.saturating_sub(1);
+                            })
+                            .build(k),
+                    )
+                    .child(
+                        Button::new("›")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .disabled(p_idx + 1 >= p_count)
+                            .on_press(move |s: &mut AppState| {
+                                s.voicing_pipe_index = (s.voicing_pipe_index + 1).min(max_idx);
+                            })
+                            .build(k),
+                    )
+                    .children((pv != PipeVoicingOverride::default()).then(|| {
+                        Button::new("Reset")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut AppState| {
+                                s.set_pipe_voicing(pid, PipeVoicingOverride::default(), true);
+                            })
+                            .build(k)
+                    })),
+            )
+            .child(voicing_slider(
+                k,
+                format!("vp-gain-{rank_id}-{p_idx}"),
+                "Pipe vol",
+                pv.gain_db,
+                -12.0..=9.0,
+                0.5,
+                format!("{:+.1} dB", pv.gain_db),
+                move |s, v, committed| {
+                    let mut next = s.pipe_voicing(pid);
+                    next.gain_db = v;
+                    s.set_pipe_voicing(pid, next, committed);
+                },
+            ))
+            .child(voicing_slider(
+                k,
+                format!("vp-tune-{rank_id}-{p_idx}"),
+                "Pipe tune",
+                pv.tuning_cents as f32,
+                -25.0..=25.0,
+                0.5,
+                format!("{:+.1} c", pv.tuning_cents),
+                move |s, v, committed| {
+                    let mut next = s.pipe_voicing(pid);
+                    next.tuning_cents = v as f64;
+                    s.set_pipe_voicing(pid, next, committed);
+                },
+            ));
+    }
+
+    drawer
 }
 
 fn control_row(

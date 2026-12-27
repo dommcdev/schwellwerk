@@ -15,7 +15,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use midir::{Ignore, MidiInput, MidiInputConnection};
 use schwellwerk_core::{
     CombinationDefinition, ConsoleAction, ConsoleState, CouplerId, DeviceId, EnclosureId, ManualId,
-    OrganDefinition, PipeId, RankId, RankVoicingOverride, StopId, TremulantId,
+    OrganDefinition, PipeId, PipeVoicingOverride, RankId, RankVoicingOverride, StopId, TremulantId,
 };
 use schwellwerk_dsp::eq::MasterEqParams;
 use schwellwerk_dsp::resampler::ResamplerQuality;
@@ -57,6 +57,7 @@ pub enum AudioCommand {
     SetRoomPreset(u8),
     SetRoomControls(RoomControls), // 0 = Off, 1 = St. Jakobus, 2 = Romantic Cathedral
     SetTemperament(Temperament),
+    SetCustomTemperament([f64; 12]),
     SetReferenceA4Hz(f64),
     SetResamplerQuality(ResamplerQuality),
     SetPerspectiveGain { layer: u8, gain: f32 },
@@ -66,6 +67,7 @@ pub enum AudioCommand {
     SetReleaseTailScale(f32),
     SetStereoWidth(f32),
     SetRankVoicing { rank_id: RankId, voicing: RankVoicingOverride },
+    SetPipeVoicing { pipe_id: PipeId, voicing: PipeVoicingOverride },
     AllNotesOff,
 }
 
@@ -677,6 +679,14 @@ impl OrganController {
         }
     }
 
+    pub fn set_custom_temperament(&self, offsets_cents: [f64; 12]) {
+        if let Ok(mut g) = self.router.lock() {
+            let _ = g
+                .cmd_tx
+                .push(AudioCommand::SetCustomTemperament(offsets_cents));
+        }
+    }
+
     pub fn set_reference_a4_hz(&self, hz: f64) {
         if let Ok(mut g) = self.router.lock() {
             let _ = g.cmd_tx.push(AudioCommand::SetReferenceA4Hz(hz));
@@ -779,6 +789,14 @@ impl OrganController {
             let _ = g
                 .cmd_tx
                 .push(AudioCommand::SetRankVoicing { rank_id, voicing });
+        }
+    }
+
+    pub fn set_pipe_voicing(&self, pipe_id: PipeId, voicing: PipeVoicingOverride) {
+        if let Ok(mut g) = self.router.lock() {
+            let _ = g
+                .cmd_tx
+                .push(AudioCommand::SetPipeVoicing { pipe_id, voicing });
         }
     }
 
@@ -1261,6 +1279,9 @@ impl LiveAudioSession {
                             AudioCommand::SetTemperament(t) => {
                                 engine.config.temperament = t;
                             }
+                            AudioCommand::SetCustomTemperament(offsets) => {
+                                engine.config.custom_temperament_cents = offsets;
+                            }
                             AudioCommand::SetReferenceA4Hz(hz) => {
                                 engine.config.reference_a4_hz = hz.clamp(380.0, 480.0);
                             }
@@ -1287,6 +1308,9 @@ impl LiveAudioSession {
                             }
                             AudioCommand::SetRankVoicing { rank_id, voicing } => {
                                 engine.set_rank_voicing(rank_id, voicing);
+                            }
+                            AudioCommand::SetPipeVoicing { pipe_id, voicing } => {
+                                engine.set_pipe_voicing(pipe_id, voicing);
                             }
                             AudioCommand::AllNotesOff => {
                                 engine.all_notes_off_voices();

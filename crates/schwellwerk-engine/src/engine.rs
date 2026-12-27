@@ -13,8 +13,8 @@ use crate::streaming::StreamPool;
 use crate::voice::{TAIL_HISTORY_FRAMES, Voice, VoiceKind};
 use schwellwerk_core::{
     AcousticsKind, ConsoleAction, ConsoleState, CouplerId, DeviceId, EnclosureId, ManualId,
-    OrganDefinition, PipeFamily, PipeId, RankId, RankVoicingOverride, StopId, TremulantId,
-    TremulantKind, WindchestId,
+    OrganDefinition, PipeFamily, PipeId, PipeVoicingOverride, RankId, RankVoicingOverride, StopId,
+    TremulantId, TremulantKind, WindchestId,
 };
 use schwellwerk_dsp::cents_to_ratio;
 use schwellwerk_dsp::enclosure::SwellBoxProcessor;
@@ -53,6 +53,8 @@ pub struct EngineConfig {
     pub enable_room_engine: bool,
     /// Active historical or modern temperament.
     pub temperament: Temperament,
+    /// User-defined 12-note temperament offsets in cents (`C..B`), active when `temperament == Custom`.
+    pub custom_temperament_cents: [f64; 12],
     /// Target tuning pitch A4 in Hz (e.g., 440.0, 415.0 Baroque, 436.0 Lemmer).
     pub reference_a4_hz: f64,
     /// Recorded base pitch A4 of the loaded organ in Hz.
@@ -91,6 +93,7 @@ impl Default for EngineConfig {
             wind_strength: 1.0,
             enable_room_engine: false,
             temperament: Temperament::Original,
+            custom_temperament_cents: [0.0; 12],
             reference_a4_hz: 440.0,
             organ_base_a4_hz: 440.0,
             master_gain_db: 0.0,
@@ -147,6 +150,10 @@ pub struct OrganEngine {
     /// Live per-rank voicing overrides (dense Vec indexed by `rank_id_to_idx`, zero alloc on RT).
     rank_voicing: Vec<RankVoicingOverride>,
     rank_id_to_idx: std::collections::HashMap<RankId, usize>,
+    /// Live per-pipe voicing overrides (pre-populated for every pipe in `OrganEngine::new` -> zero RT alloc).
+    pipe_voicing: std::collections::HashMap<PipeId, PipeVoicingOverride>,
+    /// Per-windchest architectural depth scaling `(dir_scale, dif_scale)` for 3-D division placement.
+    wc_depth_scales: Vec<(f32, f32)>,
     enclosures: BTreeMap<EnclosureId, SwellBoxProcessor>,
     tremulants: BTreeMap<TremulantId, TremulantState>,
     /// Pre-allocated per-pipe last release timestamp (output frames) for hot-restrike attack selection.
@@ -266,16 +273,36 @@ impl OrganEngine {
             rank_id_to_idx.insert(r.id, idx);
         }
         let mut last_release_frame = std::collections::HashMap::new();
+        let mut pipe_voicing = std::collections::HashMap::new();
         let mut max_abs_x = 0.0_f32;
         for r in &organ.ranks {
             for p in &r.pipes {
                 last_release_frame.insert(p.id, 0u64);
+                pipe_voicing.insert(p.id, PipeVoicingOverride::default());
                 if let Some([x, _, _]) = p.position_m {
                     max_abs_x = max_abs_x.max(x.abs());
                 }
             }
         }
         let facade_half_width_m = if max_abs_x > 0.25 { max_abs_x } else { 4.0 };
+        // Architectural front-to-back division depth in the church when room acoustics are active:
+        // Positiv/Rückpositiv/Solo = closer/more direct; Swell/rear enclosed = deeper/more diffuse.
+        let wc_depth_scales: Vec<(f32, f32)> = organ
+            .windchests
+            .iter()
+            .map(|wc| {
+                let l = wc.name.to_ascii_lowercase();
+                if l.contains("positiv") || l.contains("rück") || l.contains("ruck") || l.contains("solo") || l.contains("brust") {
+                    (1.12, 0.88)
+                } else if !wc.enclosures.is_empty() || l.contains("swell") || l.contains("schwell") || l.contains("récit") || l.contains("recit") || l.contains("echo") {
+                    (0.86, 1.12)
+                } else if l.contains("pedal") {
+                    (0.96, 1.04)
+                } else {
+                    (1.0, 1.0)
+                }
+            })
+            .collect();
 
         let master_eq = MasterEq::new(config.sample_rate as f64);
 
@@ -296,6 +323,8 @@ impl OrganEngine {
             wind_branches,
             rank_voicing,
             rank_id_to_idx,
+            pipe_voicing,
+            wc_depth_scales,
             enclosures,
             tremulants,
             last_release_frame,
@@ -352,6 +381,16 @@ impl OrganEngine {
         if let Some(&idx) = self.rank_id_to_idx.get(&rank_id)
             && let Some(slot) = self.rank_voicing.get_mut(idx)
         {
+            *slot = voicing;
+        }
+    }
+
+    /// Update live individual-pipe voicing (gain & fine tuning). Zero alloc on RT thread.
+    #[inline]
+    pub fn set_pipe_voicing(&mut self, pipe_id: PipeId, mut voicing: PipeVoicingOverride) {
+        voicing.gain_db = voicing.gain_db.clamp(-18.0, 12.0);
+        voicing.tuning_cents = voicing.tuning_cents.clamp(-50.0, 50.0);
+        if let Some(slot) = self.pipe_voicing.get_mut(&pipe_id) {
             *slot = voicing;
         }
     }
@@ -1105,20 +1144,26 @@ impl OrganEngine {
                     (0.0, 1.0, 0.0)
                 };
 
-                // Live per-rank voicing override (gain, tuning, brightness tilt).
+                // Live per-rank & per-pipe voicing override (gain, tuning, brightness tilt).
                 let rv = self
                     .rank_voicing
                     .get(v.rank_idx)
                     .copied()
                     .unwrap_or_default();
-                let rv_gain = if rv.gain_db.abs() > 1e-4 {
-                    10.0_f32.powf(rv.gain_db / 20.0)
+                let pv = self
+                    .pipe_voicing
+                    .get(&v.pipe_id)
+                    .copied()
+                    .unwrap_or_default();
+                let combined_gain_db = rv.gain_db + pv.gain_db;
+                let rv_gain = if combined_gain_db.abs() > 1e-4 {
+                    10.0_f32.powf(combined_gain_db / 20.0)
                 } else {
                     1.0
                 };
 
-                // Live temperament, A4, wind pitch, slow thermal wander, ambient temperature drift, and rank tuning.
-                let mut total_cents = rv.tuning_cents;
+                // Live temperament, A4, wind pitch, slow thermal wander, ambient temperature drift, and rank/pipe tuning.
+                let mut total_cents = rv.tuning_cents + pv.tuning_cents;
                 if self.config.temperature_delta_c.abs() > 0.01 && v.accepts_retuning {
                     let dt_c = self.config.temperature_delta_c.clamp(-10.0, 10.0) as f64;
                     total_cents += match v.pipe_family {
@@ -1137,10 +1182,11 @@ impl OrganEngine {
                     }
                 }
                 if v.accepts_retuning {
-                    let mut c = self.config.temperament.retune_cents(
+                    let mut c = self.config.temperament.retune_cents_with_custom(
                         v.pipe_midi,
                         self.config.reference_a4_hz,
                         self.config.organ_base_a4_hz,
+                        &self.config.custom_temperament_cents,
                     );
                     if self.config.temperament != Temperament::Original {
                         c -= v.recorded_detune_cents;
@@ -1216,11 +1262,12 @@ impl OrganEngine {
                         }
                     }
                 }
+                let (d_sc, f_sc) = self.wc_depth_scales.get(wc_idx).copied().unwrap_or((1.0, 1.0));
                 for i in 0..n {
-                    self.room_dir_l[i] += self.dir_l[i];
-                    self.room_dir_r[i] += self.dir_r[i];
-                    self.room_dif_l[i] += self.dif_l[i];
-                    self.room_dif_r[i] += self.dif_r[i];
+                    self.room_dir_l[i] += self.dir_l[i] * d_sc;
+                    self.room_dir_r[i] += self.dir_r[i] * d_sc;
+                    self.room_dif_l[i] += self.dif_l[i] * f_sc;
+                    self.room_dif_r[i] += self.dif_r[i] * f_sc;
                 }
             } else {
                 if let Some(wc) = self.organ.windchest(wc_id) {

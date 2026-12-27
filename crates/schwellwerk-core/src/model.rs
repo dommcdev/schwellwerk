@@ -115,6 +115,14 @@ impl PipeFamily {
     }
 }
 
+/// Live per-pipe voicing override (individual pipe gain & fine tuning, persisted per organ).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PipeVoicingOverride {
+    pub gain_db: f32,
+    pub tuning_cents: f64,
+}
+
 /// Live per-rank voicing override (gain, tuning, brightness tilt, and release tail level).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

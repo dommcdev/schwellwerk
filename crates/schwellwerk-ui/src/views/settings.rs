@@ -731,17 +731,53 @@ fn acoustics_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
         groups: vec![
             Group::new(
                 "Tuning",
-                vec![
-                    r_sub(
-                        k,
-                        "Temperament",
-                        "Changes tuning immediately with no reload.",
-                        temp_select,
-                        "tuning pitch kirnberger werckmeister vallotti meantone silbermann equal",
-                    ),
-                    r_of(k, "Concert pitch (A4)", a4_ctrl, "pitch hz tuning baroque"),
-                    r_of(k, "Common pitches", quick_a4, "415 436 440 hz"),
-                ],
+                {
+                    let mut t_rows = vec![
+                        r_sub(
+                            k,
+                            "Temperament",
+                            "Changes tuning immediately with no reload.",
+                            temp_select,
+                            "tuning pitch kirnberger werckmeister vallotti meantone silbermann equal custom",
+                        ),
+                        r_of(k, "Concert pitch (A4)", a4_ctrl, "pitch hz tuning baroque"),
+                        r_of(k, "Common pitches", quick_a4, "415 436 440 hz"),
+                    ];
+                    if s.config.temperament == "custom" {
+                        const NOTE_NAMES: [&str; 12] = [
+                            "C", "C#", "D", "Eb", "E", "F", "F#", "G", "G#", "A", "Bb", "B",
+                        ];
+                        for (pc, &name) in NOTE_NAMES.iter().enumerate() {
+                            let val = s.config.custom_temperament_cents[pc] as f32;
+                            let ctrl = row()
+                                .gap(8.0)
+                                .center_y()
+                                .child(
+                                    Slider::new(format!("ctemp-{pc}"), val)
+                                        .range(-30.0..=30.0)
+                                        .step(0.5)
+                                        .width(150.0)
+                                        .on_change(move |s: &mut AppState, v: f32, committed: bool| {
+                                            s.set_custom_temperament_note(pc, v as f64, committed)
+                                        })
+                                        .build(k),
+                                )
+                                .child(
+                                    text(format!("{:+.1} c", val))
+                                        .font(k.ty.ui_medium)
+                                        .color(k.c.text_base)
+                                        .min_w(52.0),
+                                );
+                            t_rows.push(r_of(
+                                k,
+                                &format!("Note {name}"),
+                                ctrl,
+                                "custom temperament cents note tuning",
+                            ));
+                        }
+                    }
+                    t_rows
+                },
             ),
             Group::new(
                 "Room & wind",

@@ -5,7 +5,7 @@
 //! - Data:   `$XDG_DATA_HOME/schwellwerk/organs/` and `ir/` (default `~/.local/share/schwellwerk/...`)
 //! - Cache:  `$XDG_CACHE_HOME/schwellwerk/` (default `~/.cache/schwellwerk/`)
 
-use schwellwerk_core::{CombinationDefinition, RankVoicingOverride};
+use schwellwerk_core::{CombinationDefinition, PipeVoicingOverride, RankVoicingOverride};
 use schwellwerk_dsp::eq::MasterEqParams;
 use schwellwerk_dsp::resampler::ResamplerQuality;
 use schwellwerk_dsp::spatial::RoomControls;
@@ -160,6 +160,7 @@ pub struct AppConfig {
     pub room_pre_delay_ms: f32,
     pub custom_ir_path: Option<PathBuf>,
     pub temperament: String,
+    pub custom_temperament_cents: [f64; 12],
     pub reference_a4_hz: f64,
     pub auto_load_last_organ: bool,
     pub organ_search_dirs: Vec<PathBuf>,
@@ -197,6 +198,7 @@ impl Default for AppConfig {
             room_pre_delay_ms: 0.0,
             custom_ir_path: None,
             temperament: "original".into(),
+            custom_temperament_cents: [0.0; 12],
             reference_a4_hz: 440.0,
             auto_load_last_organ: false,
             organ_search_dirs: Vec::new(),
@@ -441,6 +443,18 @@ pub struct OrganUserMemory {
     /// Persisted per-rank live voicing overrides (`RankId -> RankVoicingOverride`).
     #[serde(default)]
     pub rank_voicing: HashMap<u16, RankVoicingOverride>,
+    /// Persisted individual-pipe voicing overrides (`"rank:index" -> PipeVoicingOverride`).
+    #[serde(default)]
+    pub pipe_voicing: HashMap<String, PipeVoicingOverride>,
+    /// Per-organ MIDI manual bindings (overrides global defaults when non-empty).
+    #[serde(default)]
+    pub midi_manual_bindings: Vec<MidiManualBinding>,
+    /// Per-organ MIDI enclosure/crescendo bindings (overrides global defaults when non-empty).
+    #[serde(default)]
+    pub midi_enclosure_bindings: Vec<MidiEnclosureBinding>,
+    /// Per-organ MIDI stop/coupler/piston bindings (overrides global defaults when non-empty).
+    #[serde(default)]
+    pub midi_control_bindings: Vec<MidiControlBinding>,
 }
 
 impl Default for OrganUserMemory {
@@ -452,6 +466,10 @@ impl Default for OrganUserMemory {
             sequencer: Vec::new(),
             perspective_gains: Vec::new(),
             rank_voicing: HashMap::new(),
+            pipe_voicing: HashMap::new(),
+            midi_manual_bindings: Vec::new(),
+            midi_enclosure_bindings: Vec::new(),
+            midi_control_bindings: Vec::new(),
         }
     }
 }

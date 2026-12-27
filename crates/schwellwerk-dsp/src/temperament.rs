@@ -18,10 +18,11 @@ pub enum Temperament {
     MeantoneQuarter,
     SilbermannSixth,
     Pythagorean,
+    Custom,
 }
 
 impl Temperament {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Original,
         Self::Equal,
         Self::WerckmeisterIII,
@@ -31,6 +32,7 @@ impl Temperament {
         Self::MeantoneQuarter,
         Self::SilbermannSixth,
         Self::Pythagorean,
+        Self::Custom,
     ];
 
     pub fn id(self) -> &'static str {
@@ -44,6 +46,7 @@ impl Temperament {
             Self::MeantoneQuarter => "meantone_quarter",
             Self::SilbermannSixth => "silbermann_sixth",
             Self::Pythagorean => "pythagorean",
+            Self::Custom => "custom",
         }
     }
 
@@ -57,6 +60,7 @@ impl Temperament {
             "meantone_quarter" => Self::MeantoneQuarter,
             "silbermann_sixth" => Self::SilbermannSixth,
             "pythagorean" => Self::Pythagorean,
+            "custom" => Self::Custom,
             _ => Self::Original,
         }
     }
@@ -72,6 +76,7 @@ impl Temperament {
             Self::MeantoneQuarter => "Quarter-Comma Meantone",
             Self::SilbermannSixth => "Silbermann 1/6-Comma",
             Self::Pythagorean => "Pythagorean",
+            Self::Custom => "Custom temperament",
         }
     }
 
@@ -81,7 +86,7 @@ impl Temperament {
         // Syntonic comma = 1200 * log2(81/80) = 21.5062895967 cents
         // Pythagorean comma = 1200 * log2(531441/524288) = 23.4600103846 cents
         match self {
-            Self::Original | Self::Equal => [0.0; 12],
+            Self::Original | Self::Equal | Self::Custom => [0.0; 12],
             // Werckmeister III (1691): 4 fifths tempered by 1/4 Pythagorean comma (C-G, G-D, D-A, B-F#)
             Self::WerckmeisterIII => [
                 5.865, -3.910, 1.955, 1.955, -1.955, 3.910, -1.955, 3.910, -1.955, 0.0, 1.955,
@@ -159,10 +164,16 @@ impl Temperament {
         }
     }
 
-    /// Total cent shift to apply to a pipe at `midi_note` given desired `a4_hz`
-    /// and the organ's recorded base pitch `base_a4_hz` (e.g. `440.0` or `436.0`).
+    /// Total cent shift to apply to a pipe at `midi_note` given desired `a4_hz`,
+    /// organ recorded base pitch `base_a4_hz`, and optional `custom_offsets` (used when `self == Custom`).
     #[inline]
-    pub fn retune_cents(self, midi_note: u8, a4_hz: f64, base_a4_hz: f64) -> f64 {
+    pub fn retune_cents_with_custom(
+        self,
+        midi_note: u8,
+        a4_hz: f64,
+        base_a4_hz: f64,
+        custom_offsets: &[f64; 12],
+    ) -> f64 {
         let pitch_shift = if a4_hz > 100.0 && base_a4_hz > 100.0 {
             1200.0 * (a4_hz / base_a4_hz).log2()
         } else {
@@ -172,7 +183,19 @@ impl Temperament {
             return pitch_shift;
         }
         let pc = (midi_note % 12) as usize;
-        self.offsets_from_et_cents()[pc] + pitch_shift
+        let offset = if self == Self::Custom {
+            custom_offsets[pc]
+        } else {
+            self.offsets_from_et_cents()[pc]
+        };
+        offset + pitch_shift
+    }
+
+    /// Total cent shift to apply to a pipe at `midi_note` given desired `a4_hz`
+    /// and the organ's recorded base pitch `base_a4_hz` (e.g. `440.0` or `436.0`).
+    #[inline]
+    pub fn retune_cents(self, midi_note: u8, a4_hz: f64, base_a4_hz: f64) -> f64 {
+        self.retune_cents_with_custom(midi_note, a4_hz, base_a4_hz, &[0.0; 12])
     }
 }
 
