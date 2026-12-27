@@ -86,10 +86,22 @@ fn organ_row(
             .disabled(disabled)
     };
 
+    let fav_btn = Button::new(if entry.favorite { "★" } else { "☆" })
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press(move |s: &mut AppState| s.toggle_favorite_organ(index))
+        .build(k)
+        .help(if entry.favorite {
+            "Remove from favorites"
+        } else {
+            "Mark as favorite"
+        });
+
     let more = row()
         .gap(0.0)
         .center_y()
         .group_opacity(0.0, 1.0)
+        .child(fav_btn)
         .child(
             small(&icons::ARROW_UP, "Move up", first)
                 .on_press(move |s: &mut AppState| {

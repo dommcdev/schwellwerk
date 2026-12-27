@@ -116,15 +116,30 @@ impl PolyphaseTable {
         let mut acc_r = 0.0_f32;
         let start = base_idx - half + 1;
 
-        // Interior fast path: zero bounds checks inside the tap loop so LLVM auto-vectorizes.
+        // Interior fast path: zero bounds checks + 4-way FMA accumulator unrolling
+        // breaks the 4-cycle serial FP latency chain and unlocks SIMD auto-vectorization.
         if start >= 0 && (start as usize) + taps <= num_frames {
             let src = &interleaved[(start as usize) * 2..((start as usize) + taps) * 2];
-            for i in 0..taps {
-                let w = row0[i] + alpha * (row1[i] - row0[i]);
-                acc_l += src[i * 2] * w;
-                acc_r += src[i * 2 + 1] * w;
+            let (mut l0, mut l1, mut l2, mut l3) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+            let (mut r0, mut r1, mut r2, mut r3) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+            let mut i = 0usize;
+            while i + 4 <= taps {
+                let w0 = row0[i] + alpha * (row1[i] - row0[i]);
+                let w1 = row0[i + 1] + alpha * (row1[i + 1] - row0[i + 1]);
+                let w2 = row0[i + 2] + alpha * (row1[i + 2] - row0[i + 2]);
+                let w3 = row0[i + 3] + alpha * (row1[i + 3] - row0[i + 3]);
+                let b = i * 2;
+                l0 += src[b] * w0;
+                r0 += src[b + 1] * w0;
+                l1 += src[b + 2] * w1;
+                r1 += src[b + 3] * w1;
+                l2 += src[b + 4] * w2;
+                r2 += src[b + 5] * w2;
+                l3 += src[b + 6] * w3;
+                r3 += src[b + 7] * w3;
+                i += 4;
             }
-            return (acc_l, acc_r);
+            return ((l0 + l1) + (l2 + l3), (r0 + r1) + (r2 + r3));
         }
 
         let max_idx = (num_frames as isize) - 1;

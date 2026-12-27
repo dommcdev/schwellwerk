@@ -8,6 +8,7 @@
 
 pub mod grandorgue;
 pub mod hauptwerk;
+pub mod midi;
 pub mod wav;
 
 pub use grandorgue::import_grandorgue_organ;

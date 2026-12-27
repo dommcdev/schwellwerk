@@ -3,6 +3,7 @@
 
 pub mod engine;
 pub mod realtime;
+pub mod recorder;
 pub mod sample_bank;
 pub mod streaming;
 pub mod voice;

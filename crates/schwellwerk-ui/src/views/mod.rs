@@ -84,6 +84,19 @@ pub fn pick_ir_file_dialog(s: &AppState, tx: &mut Tx) {
     });
 }
 
+pub fn pick_midi_file_dialog(_s: &AppState, tx: &mut Tx) {
+    let options = rune::FileDialogOptions {
+        title: "Play MIDI File".into(),
+        ..Default::default()
+    }
+    .filter("MIDI files", &["mid", "midi", "MID", "MIDI"]);
+    tx.open_file(options, |s: &mut AppState, result, _tx| {
+        if let Ok(Some(path)) = result {
+            s.load_and_play_midi(path);
+        }
+    });
+}
+
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let k = style::kit(cx.system_dark());
     let mut layer = Vec::new();

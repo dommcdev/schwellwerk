@@ -10,6 +10,7 @@
 //!   atomics. It NEVER locks a mutex, NEVER allocates, and NEVER touches disk.
 
 use crate::engine::OrganEngine;
+use crate::recorder::LiveRecorder;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use midir::{Ignore, MidiInput, MidiInputConnection};
 use schwellwerk_core::{
@@ -61,6 +62,7 @@ pub enum AudioCommand {
     SetPerspectiveGain { layer: u8, gain: f32 },
     SetNaturalVariation(f32),
     SetTouchSensitivity(f32),
+    SetTemperatureDeltaC(f32),
     SetRankVoicing { rank_id: RankId, voicing: RankVoicingOverride },
     AllNotesOff,
 }
@@ -346,6 +348,8 @@ struct ConsoleRouter {
     prev_cc_values: BTreeMap<(DeviceId, u8, u8), u8>,
     /// Pending UI-level actions (e.g. GeneralPiston / StepperNext / StepperPrev) drained by UI.
     pending_ui_actions: Vec<MidiControlAction>,
+    /// Lock-free 24-bit stereo WAV live audio recorder.
+    recorder: LiveRecorder,
     /// Monotonic sequence counter & most recent MIDI event for MIDI Learn.
     midi_seq: u64,
     last_midi_event: Option<MidiEventRecord>,
@@ -705,6 +709,44 @@ impl OrganController {
         }
     }
 
+    pub fn set_temperature_delta_c(&self, delta_c: f32) {
+        if let Ok(mut g) = self.router.lock() {
+            let _ = g
+                .cmd_tx
+                .push(AudioCommand::SetTemperatureDeltaC(delta_c.clamp(-10.0, 10.0)));
+        }
+    }
+
+    pub fn start_recording(&self, path: std::path::PathBuf) -> Result<(), String> {
+        self.router
+            .lock()
+            .map_err(|_| "Audio router locked".to_owned())?
+            .recorder
+            .start(path)
+    }
+
+    pub fn stop_recording(&self) -> Result<(std::path::PathBuf, f64), String> {
+        self.router
+            .lock()
+            .map_err(|_| "Audio router locked".to_owned())?
+            .recorder
+            .stop()
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.router
+            .lock()
+            .map(|r| r.recorder.is_recording())
+            .unwrap_or(false)
+    }
+
+    pub fn recorded_seconds(&self) -> f64 {
+        self.router
+            .lock()
+            .map(|r| r.recorder.recorded_seconds())
+            .unwrap_or(0.0)
+    }
+
     pub fn set_rank_voicing(&self, rank_id: RankId, voicing: RankVoicingOverride) {
         if let Ok(mut g) = self.router.lock() {
             let _ = g
@@ -1048,6 +1090,7 @@ impl LiveAudioSession {
         let (cmd_tx, mut cmd_rx) = rtrb::RingBuffer::<AudioCommand>::new(4096);
         let (ir_tx, mut ir_rx) = rtrb::RingBuffer::<Option<Box<PartitionedConvolver>>>::new(8);
         let (mut ir_drop_tx, ir_drop_rx) = rtrb::RingBuffer::<Box<PartitionedConvolver>>::new(8);
+        let (recorder, mut recorder_tap) = LiveRecorder::new(sample_rate);
         let telemetry = Arc::new(AtomicTelemetry::new(
             sample_rate,
             requested_buffer_frames.unwrap_or(128),
@@ -1067,6 +1110,7 @@ impl LiveAudioSession {
             control_bindings: Vec::new(),
             prev_cc_values: BTreeMap::new(),
             pending_ui_actions: Vec::new(),
+            recorder,
             midi_seq: 0,
             last_midi_event: None,
             midi_activity_counts: BTreeMap::new(),
@@ -1169,6 +1213,9 @@ impl LiveAudioSession {
                             AudioCommand::SetTouchSensitivity(amt) => {
                                 engine.config.touch_sensitivity = amt.clamp(0.0, 1.0);
                             }
+                            AudioCommand::SetTemperatureDeltaC(dt) => {
+                                engine.config.temperature_delta_c = dt.clamp(-10.0, 10.0);
+                            }
                             AudioCommand::SetRankVoicing { rank_id, voicing } => {
                                 engine.set_rank_voicing(rank_id, voicing);
                             }
@@ -1184,6 +1231,7 @@ impl LiveAudioSession {
                     while offset < total_frames {
                         let n = (total_frames - offset).min(buf_l.len());
                         engine.render_block(&mut buf_l[..n], &mut buf_r[..n]);
+                        recorder_tap.push_stereo_block(&buf_l[..n], &buf_r[..n]);
                         for i in 0..n {
                             let base = (offset + i) * ch_count;
                             data[base] = buf_l[i];
@@ -1391,6 +1439,7 @@ mod tests {
         let (cmd_tx, mut cmd_rx) = rtrb::RingBuffer::<AudioCommand>::new(64);
         let (ir_tx, _ir_rx) = rtrb::RingBuffer::new(4);
         let (_ir_drop_tx, ir_drop_rx) = rtrb::RingBuffer::new(4);
+        let (recorder, _rec_tap) = LiveRecorder::new(48_000);
         let router = Arc::new(Mutex::new(ConsoleRouter {
             console: ConsoleState::from_organ(&organ),
             organ,
@@ -1404,6 +1453,7 @@ mod tests {
             control_bindings: Vec::new(),
             prev_cc_values: BTreeMap::new(),
             pending_ui_actions: Vec::new(),
+            recorder,
             midi_seq: 0,
             last_midi_event: None,
             midi_activity_counts: BTreeMap::new(),

@@ -66,6 +66,10 @@ pub struct EngineConfig {
     /// `0.0..=1.0` = softer key velocity gently softens the initial 10–45 ms pallet-opening chiff
     /// without altering steady-state sustain loudness).
     pub touch_sensitivity: f32,
+    /// Ambient church temperature deviation in °C (`0.0` = recorded reference temperature).
+    /// Physics: flue pipes shift `+3.0 cents / °C` (speed of sound `c ∝ sqrt(T)`), while
+    /// lingual reeds stay nearly fixed (`+0.3 cents / °C`), modeling authentic seasonal drift!
+    pub temperature_delta_c: f32,
 }
 
 impl Default for EngineConfig {
@@ -87,6 +91,7 @@ impl Default for EngineConfig {
             master_gain_db: 0.0,
             natural_variation: 0.35,
             touch_sensitivity: 0.0,
+            temperature_delta_c: 0.0,
         }
     }
 }
@@ -1091,8 +1096,16 @@ impl OrganEngine {
                     1.0
                 };
 
-                // Live temperament, A4, wind pitch, slow thermal wander, and rank tuning.
+                // Live temperament, A4, wind pitch, slow thermal wander, ambient temperature drift, and rank tuning.
                 let mut total_cents = rv.tuning_cents;
+                if self.config.temperature_delta_c.abs() > 0.01 && v.accepts_retuning {
+                    let dt_c = self.config.temperature_delta_c.clamp(-10.0, 10.0) as f64;
+                    total_cents += match v.pipe_family {
+                        PipeFamily::Flue => dt_c * 3.0,
+                        PipeFamily::Reed => dt_c * 0.3,
+                        PipeFamily::Percussion => 0.0,
+                    };
+                }
                 if allow_pitch_mod {
                     total_cents += wind_pitch_cents;
                     if v.kind == VoiceKind::Sustain && self.config.natural_variation > 1e-4 {

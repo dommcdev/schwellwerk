@@ -364,9 +364,50 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 )
         };
 
+    let rec_label = if s.is_recording {
+        let secs = s.recorded_secs as u64;
+        format!("Stop {:02}:{:02}", secs / 60, secs % 60)
+    } else {
+        "Record".to_owned()
+    };
+
     let right = row()
         .gap(6.0)
         .center_y()
+        .child(
+            Button::new(if s.midi_playing { "Stop MIDI" } else { "Play MIDI" })
+                .variant(if s.midi_playing {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Small)
+                .disabled(!has_organ)
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    if s.midi_playing {
+                        s.stop_midi_playback();
+                    } else {
+                        super::pick_midi_file_dialog(s, tx);
+                    }
+                })
+                .build(k)
+                .key("tb-midi-play")
+                .help("Play a Standard MIDI File (.mid) through the loaded organ"),
+        )
+        .child(
+            Button::new(rec_label)
+                .variant(if s.is_recording {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Small)
+                .disabled(!has_organ)
+                .on_press(|s: &mut AppState| s.toggle_recording())
+                .build(k)
+                .key("tb-record")
+                .help("Record live 24-bit stereo WAV audio"),
+        )
         .child(status_pill(
             "tb-audio-status",
             "Sound",

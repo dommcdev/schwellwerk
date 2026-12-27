@@ -143,6 +143,30 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             ),
             style::row_of(
                 k,
+                "Pipe families",
+                {
+                    let flues = organ
+                        .ranks
+                        .iter()
+                        .filter(|r| r.pipe_family == schwellwerk_core::PipeFamily::Flue)
+                        .count();
+                    let reeds = organ
+                        .ranks
+                        .iter()
+                        .filter(|r| r.pipe_family == schwellwerk_core::PipeFamily::Reed)
+                        .count();
+                    let percs = organ
+                        .ranks
+                        .iter()
+                        .filter(|r| r.pipe_family == schwellwerk_core::PipeFamily::Percussion)
+                        .count();
+                    text(format!("{flues} flue · {reeds} reed · {percs} percussion ranks"))
+                        .font(k.ty.ui)
+                        .color(k.c.text_muted)
+                },
+            ),
+            style::row_of(
+                k,
                 "Windchests & perspectives",
                 text(format!(
                     "{} windchests · {} perspective(s) ({})",

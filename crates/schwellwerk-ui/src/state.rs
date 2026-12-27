@@ -22,6 +22,7 @@ use schwellwerk_engine::{
     MidiControlBinding, MidiEnclosureBinding, MidiEventKind, MidiManualBinding, MidiTrigger,
     OrganEngine, SampleBank, list_audio_output_devices, list_midi_input_ports,
 };
+use schwellwerk_formats::midi::{MidiSong, MidiTrackMsg, parse_midi_file};
 use schwellwerk_formats::{ImportReport, import_organ, wav::read_wav};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -29,6 +30,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 
 pub const UI_DEVICE_ID: u32 = 1;
+pub const MIDI_PLAYER_DEVICE_ID: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MidiLearnTarget {
@@ -176,6 +178,14 @@ pub struct AppState {
     crescendo_base_stops: Option<Vec<(StopId, bool)>>,
     /// Live MIDI notes currently held on `active_manual` (for real-time keyboard highlighting).
     pub active_midi_notes_ui: HashSet<u8>,
+    /// Loaded Standard MIDI File (`.mid`) for hands-free playback & registration auditioning.
+    pub midi_song: Option<MidiSong>,
+    pub midi_playing: bool,
+    midi_play_start_secs: f64,
+    midi_event_cursor: usize,
+    /// Live 24-bit WAV recording indicator & elapsed seconds.
+    pub is_recording: bool,
+    pub recorded_secs: f64,
     pub held_ui_notes: HashSet<u8>,
     pub perspective_gains: [f32; 8],
     pub telemetry: EngineTelemetry,
@@ -247,6 +257,12 @@ impl AppState {
             crescendo_pos: 0.0,
             crescendo_base_stops: None,
             active_midi_notes_ui: HashSet::new(),
+            midi_song: None,
+            midi_playing: false,
+            midi_play_start_secs: 0.0,
+            midi_event_cursor: 0,
+            is_recording: false,
+            recorded_secs: 0.0,
             held_ui_notes: HashSet::new(),
             perspective_gains: [1.0; 8],
             telemetry: EngineTelemetry::default(),
@@ -337,6 +353,9 @@ impl AppState {
         self.crescendo_pos = 0.0;
         self.crescendo_base_stops = None;
         self.active_midi_notes_ui.clear();
+        self.midi_playing = false;
+        self.is_recording = false;
+        self.recorded_secs = 0.0;
         self.audio_needs_apply = false;
         self.error_message = None;
         self.status_message = None;
@@ -385,6 +404,9 @@ impl AppState {
         self.crescendo_pos = 0.0;
         self.crescendo_base_stops = None;
         self.active_midi_notes_ui.clear();
+        self.midi_playing = false;
+        self.is_recording = false;
+        self.recorded_secs = 0.0;
         self.audio_needs_apply = false;
         self.active_custom_ir_label = None;
         self.meter_l = 0.0;
@@ -550,6 +572,61 @@ impl AppState {
             let live_notes = sess.controller.active_midi_notes_for_manual(self.active_manual);
             self.active_midi_notes_ui.clear();
             self.active_midi_notes_ui.extend(live_notes);
+
+            self.is_recording = sess.controller.is_recording();
+            self.recorded_secs = if self.is_recording {
+                sess.controller.recorded_seconds()
+            } else {
+                0.0
+            };
+
+            // Advance live Standard MIDI File (`.mid`) playback if running.
+            if self.midi_playing
+                && let Some(song) = &self.midi_song
+            {
+                let elapsed = (now - self.midi_play_start_secs).max(0.0);
+                while self.midi_event_cursor < song.events.len()
+                    && song.events[self.midi_event_cursor].time_secs <= elapsed
+                {
+                    let ev = song.events[self.midi_event_cursor];
+                    self.midi_event_cursor += 1;
+                    match ev.msg {
+                        MidiTrackMsg::NoteOn {
+                            channel,
+                            note,
+                            velocity,
+                        } => {
+                            sess.controller.handle_midi_message(
+                                MIDI_PLAYER_DEVICE_ID,
+                                &[0x90 | (channel & 0x0F), note & 0x7F, velocity & 0x7F],
+                            );
+                        }
+                        MidiTrackMsg::NoteOff { channel, note } => {
+                            sess.controller.handle_midi_message(
+                                MIDI_PLAYER_DEVICE_ID,
+                                &[0x80 | (channel & 0x0F), note & 0x7F, 0],
+                            );
+                        }
+                        MidiTrackMsg::ControlChange { channel, cc, value } => {
+                            sess.controller.handle_midi_message(
+                                MIDI_PLAYER_DEVICE_ID,
+                                &[0xB0 | (channel & 0x0F), cc & 0x7F, value & 0x7F],
+                            );
+                        }
+                        MidiTrackMsg::ProgramChange { channel, program } => {
+                            sess.controller.handle_midi_message(
+                                MIDI_PLAYER_DEVICE_ID,
+                                &[0xC0 | (channel & 0x0F), program & 0x7F],
+                            );
+                        }
+                    }
+                }
+                if self.midi_event_cursor >= song.events.len() {
+                    self.midi_playing = false;
+                    sess.controller.device_disconnected(MIDI_PLAYER_DEVICE_ID);
+                    self.status_message = Some(format!("Finished playing {}.", song.name));
+                }
+            }
 
             let pending_actions = sess.controller.take_pending_control_actions();
             if let Some(ev) = sess.controller.last_midi_event() {
@@ -793,6 +870,9 @@ impl AppState {
         self.crescendo_pos = 0.0;
         self.crescendo_base_stops = None;
         self.active_midi_notes_ui.clear();
+        self.midi_playing = false;
+        self.is_recording = false;
+        self.recorded_secs = 0.0;
         if let Some(sess) = &self.session {
             sess.controller.general_cancel();
         }
@@ -1467,6 +1547,84 @@ impl AppState {
     pub fn set_auto_load_last_organ(&mut self, enabled: bool) {
         self.config.auto_load_last_organ = enabled;
         self.save_config();
+    }
+
+    pub fn toggle_favorite_organ(&mut self, index: usize) {
+        if let Some(entry) = self.config.library.get_mut(index) {
+            entry.favorite = !entry.favorite;
+            self.save_config();
+        }
+    }
+
+    /// Start or stop live 24-bit stereo WAV audio recording.
+    pub fn toggle_recording(&mut self) {
+        let Some(sess) = &self.session else {
+            return;
+        };
+        if sess.controller.is_recording() {
+            match sess.controller.stop_recording() {
+                Ok((path, secs)) => {
+                    self.is_recording = false;
+                    self.recorded_secs = 0.0;
+                    self.status_message = Some(format!(
+                        "Saved {:.1} s recording to {}",
+                        secs,
+                        path.display()
+                    ));
+                }
+                Err(e) => self.error_message = Some(e),
+            }
+        } else {
+            let rec_dir = self.xdg.data_dir.join("recordings");
+            let organ_slug = self
+                .organ
+                .as_ref()
+                .map(|o| {
+                    o.metadata
+                        .name
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                        .take(24)
+                        .collect::<String>()
+                })
+                .unwrap_or_else(|| "organ".into());
+            let ts = crate::config::now_epoch_secs();
+            let path = rec_dir.join(format!("{organ_slug}-{ts}.wav"));
+            match sess.controller.start_recording(path) {
+                Ok(()) => {
+                    self.is_recording = true;
+                    self.recorded_secs = 0.0;
+                    self.status_message = Some("Recording 24-bit WAV…".into());
+                }
+                Err(e) => self.error_message = Some(e),
+            }
+        }
+    }
+
+    pub fn load_and_play_midi(&mut self, path: PathBuf) {
+        self.stop_midi_playback();
+        match parse_midi_file(&path) {
+            Ok(song) => {
+                let label = song.name.clone();
+                self.midi_song = Some(song);
+                self.midi_event_cursor = 0;
+                self.midi_play_start_secs = self.now_secs;
+                self.midi_playing = true;
+                self.status_message = Some(format!("Playing MIDI: {label}"));
+                self.error_message = None;
+            }
+            Err(e) => self.error_message = Some(format!("Could not open MIDI file: {e}")),
+        }
+    }
+
+    pub fn stop_midi_playback(&mut self) {
+        if self.midi_playing {
+            self.midi_playing = false;
+            if let Some(sess) = &self.session {
+                sess.controller.device_disconnected(MIDI_PLAYER_DEVICE_ID);
+            }
+            self.status_message = Some("MIDI playback stopped.".into());
+        }
     }
 }
 
