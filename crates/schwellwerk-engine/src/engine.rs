@@ -62,6 +62,9 @@ pub struct EngineConfig {
     /// Enable lightweight Direct/Diffuse separation and release-tail swell isolation on wet
     /// sample sets so moving swell shutters never muffle already-emitted cathedral reverb.
     pub enable_wet_direct_diffuse: bool,
+    /// Enable hybrid spectral/harmonic sustain synthesis for well-behaved flue pipes
+    /// (preserves recorded attacks & releases while unlocking pitch-pure wind sag & coupling on wet sets).
+    pub enable_spectral_sustain: bool,
     /// Scales wind sag response (`0.0` = rock-solid electric, `1.0` = natural, `2.0` = historic flexible).
     pub wind_strength: f32,
     /// Enable persistent spatial room engine (early reflections + FDN late field).
@@ -109,6 +112,7 @@ impl Default for EngineConfig {
             enable_blower_ambient: true,
             enable_key_action_noise: true,
             enable_wet_direct_diffuse: true,
+            enable_spectral_sustain: false,
             wind_strength: 1.0,
             enable_room_engine: false,
             temperament: Temperament::Original,
@@ -1319,19 +1323,27 @@ impl OrganEngine {
             }
 
             // Pipe-to-pipe mutual acoustic coupling ("Mitnahme") for near-unison flue pipes on
-            // this windchest (excludes celeste ranks; gated by `allow_pitch_mod` for wet safety).
-            if self.config.enable_pipe_coupling && allow_pitch_mod {
+            // this windchest (excludes celeste ranks; enabled on dry sets, wet-pitch mode, or
+            // wet flue pipes using harmonic spectral sustain!).
+            if self.config.enable_pipe_coupling
+                && (allow_pitch_mod || self.config.enable_spectral_sustain)
+            {
                 self.coupling_nodes.clear();
                 let a4 = self.config.reference_a4_hz;
                 for &idx in &self.active_voices {
                     let v = &mut self.voices[idx];
                     v.coupling_pull_cents = 0.0;
+                    let voice_has_spectral = self.config.enable_spectral_sustain
+                        && v.sample_id
+                            .and_then(|sid| self.samples.sample(sid))
+                            .is_some_and(|s| s.spectral_sustain.is_some());
                     if !v.active
                         || v.windchest_id != wc_id
                         || v.kind != VoiceKind::Sustain
                         || v.layer_index != 0
                         || v.pipe_family != PipeFamily::Flue
                         || self.rank_is_celeste.get(v.rank_idx).copied().unwrap_or(false)
+                        || (!allow_pitch_mod && !voice_has_spectral)
                     {
                         continue;
                     }
@@ -1396,29 +1408,35 @@ impl OrganEngine {
                     continue;
                 }
 
+                let voice_has_spectral = self.config.enable_spectral_sustain
+                    && v.kind == VoiceKind::Sustain
+                    && v.sample_id
+                        .and_then(|sid| self.samples.sample(sid))
+                        .is_some_and(|s| s.spectral_sustain.is_some());
+                let voice_allow_pitch = allow_pitch_mod || voice_has_spectral;
+
                 // Physically-grounded per-pipe wind response: separate Flue vs Reed vs Percussion,
                 // slider-chest shared-groove restriction, and Koenig (2026) GrooveFootState onset!
-                let (wind_pitch_cents, wind_amp, wind_bright_db) = if self.config.enable_wind_model
-                    && v.kind == VoiceKind::Sustain
-                {
-                    let total_g_key = groove_g[(v.pipe_midi as usize) & 127];
-                    let groove_dp = slider_groove_rel_delta(total_g_key, v.pipe_conductance);
-                    let total_rel_dp =
-                        (chest_rel_dp + groove_dp) * self.config.wind_strength.clamp(0.0, 2.5) as f64;
-                    let (p_c, a_m, b_db) = pipe_wind_response(
-                        v.pipe_family == PipeFamily::Reed,
-                        v.pipe_family == PipeFamily::Percussion,
-                        total_rel_dp,
-                    );
-                    let (onset_a, onset_b) = if v.onset_transient.active {
-                        v.onset_transient.step_block(block_dt, total_rel_dp)
+                let (wind_pitch_cents, wind_amp, wind_bright_db, voice_rel_dp) =
+                    if self.config.enable_wind_model && v.kind == VoiceKind::Sustain {
+                        let total_g_key = groove_g[(v.pipe_midi as usize) & 127];
+                        let groove_dp = slider_groove_rel_delta(total_g_key, v.pipe_conductance);
+                        let total_rel_dp = (chest_rel_dp + groove_dp)
+                            * self.config.wind_strength.clamp(0.0, 2.5) as f64;
+                        let (p_c, a_m, b_db) = pipe_wind_response(
+                            v.pipe_family == PipeFamily::Reed,
+                            v.pipe_family == PipeFamily::Percussion,
+                            total_rel_dp,
+                        );
+                        let (onset_a, onset_b) = if v.onset_transient.active {
+                            v.onset_transient.step_block(block_dt, total_rel_dp)
+                        } else {
+                            (1.0, 0.0)
+                        };
+                        (p_c, a_m * onset_a, b_db + onset_b, total_rel_dp as f32)
                     } else {
-                        (1.0, 0.0)
+                        (0.0, 1.0, 0.0, 0.0)
                     };
-                    (p_c, a_m * onset_a, b_db + onset_b)
-                } else {
-                    (0.0, 1.0, 0.0)
-                };
 
                 // Flue-pipe extinction droop on pallet closure (`extinction-restart.md`):
                 // gated by `allow_pitch_mod` so wet recordings never detune their room reverb!
@@ -1463,7 +1481,7 @@ impl OrganEngine {
                         PipeFamily::Percussion => 0.0,
                     };
                 }
-                if allow_pitch_mod {
+                if voice_allow_pitch {
                     total_cents += wind_pitch_cents + ext_droop_cents + v.coupling_pull_cents;
                     if v.kind == VoiceKind::Sustain && self.config.natural_variation > 1e-4 {
                         v.wander_phase =
@@ -1518,6 +1536,9 @@ impl OrganEngine {
                     total_brightness_db,
                     rel_decay_mul,
                     apply_spatial_pan,
+                    self.config.enable_spectral_sustain,
+                    voice_rel_dp,
+                    self.config.sample_rate as f64,
                     dst_l,
                     dst_r,
                 );

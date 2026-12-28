@@ -1038,6 +1038,38 @@ fn cmd_ab_kit(
     Ok(())
 }
 
+fn cmd_bench_spectral(odf_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let t0 = Instant::now();
+    let (organ, _) = import_organ(odf_path)?;
+    let mut bank = SampleBank::with_policy(LoadPolicy::HybridStream {
+        attack_preload_ms: 400,
+        release_preload_ms: 300,
+    });
+    bank.load_all_ranks(&organ)?;
+    let load_s = t0.elapsed().as_secs_f64();
+
+    let ta = Instant::now();
+    let (analyzed, eligible, mean_h) = bank.analyze_flue_spectral_sustains(&organ);
+    let ana_s = ta.elapsed().as_secs_f64();
+
+    let model_bytes = analyzed * std::mem::size_of::<schwellwerk_dsp::spectral_sustain::SpectralSustainModel>();
+    println!("=== Hybrid Spectral Flue Sustain Benchmark ===");
+    println!("Organ:          {} ({} ranks)", organ.metadata.name, organ.ranks.len());
+    println!("Load time:      {:.2} s | Parallel analysis: {:.2} s", load_s, ana_s);
+    println!(
+        "Qualified:      {analyzed} / {eligible} eligible flue loops ({:.1}%), mean harmonicity = {:.3}",
+        100.0 * analyzed as f64 / eligible.max(1) as f64,
+        mean_h
+    );
+    println!(
+        "Model RAM:      {:.2} MB ({} B / pipe) vs full sustain loop RAM",
+        model_bytes as f64 / (1024.0 * 1024.0),
+        std::mem::size_of::<schwellwerk_dsp::spectral_sustain::SpectralSustainModel>()
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn cmd_render_midi(
     odf_path: &Path,
     midi_path: &Path,
@@ -1047,6 +1079,9 @@ fn cmd_render_midi(
     pedal_first: bool,
     enable_blower: bool,
     enable_key_action: bool,
+    enable_pipe_coupling: bool,
+    allow_wet_pitch: bool,
+    enable_spectral_sustain: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
     let (organ, _) = import_organ(odf_path)?;
@@ -1056,6 +1091,14 @@ fn cmd_render_midi(
         release_preload_ms: 300,
     });
     bank.load_all_ranks(&organ)?;
+    if enable_spectral_sustain {
+        let ta = Instant::now();
+        let (analyzed, eligible, mean_h) = bank.analyze_flue_spectral_sustains(&organ);
+        println!(
+            "Spectral sustain: analyzed {analyzed}/{eligible} flue pipes (mean harmonicity {mean_h:.3}) in {:.2} s",
+            ta.elapsed().as_secs_f64()
+        );
+    }
     let load_s = t0.elapsed().as_secs_f64();
 
     let sr = 48_000u32;
@@ -1066,8 +1109,11 @@ fn cmd_render_midi(
             sample_rate: sr,
             sync_streaming: true,
             enable_wind_model: true,
+            allow_wet_wind_pitch_mod: allow_wet_pitch,
+            enable_pipe_coupling,
             enable_blower_ambient: enable_blower,
             enable_key_action_noise: enable_key_action,
+            enable_spectral_sustain,
             ..Default::default()
         },
     );
@@ -1279,6 +1325,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let block = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(64);
             cmd_bench_stream(Path::new(&args[2]), block)
         }
+        "bench-spectral" if args.len() >= 3 => cmd_bench_spectral(Path::new(&args[2])),
         "render-demo" if args.len() >= 4 => {
             cmd_render_demo(Path::new(&args[2]), Path::new(&args[3]))
         }
@@ -1288,6 +1335,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut pedal_first = false;
             let mut enable_blower = true;
             let mut enable_key_action = true;
+            let mut enable_pipe_coupling = true;
+            let mut allow_wet_pitch = false;
+            let mut enable_spectral_sustain = false;
             let mut i = 5;
             while i < args.len() {
                 if args[i] == "--stops" && i + 1 < args.len() {
@@ -1305,6 +1355,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else if args[i] == "--no-key-action" {
                     enable_key_action = false;
                     i += 1;
+                } else if args[i] == "--no-pipe-coupling" {
+                    enable_pipe_coupling = false;
+                    i += 1;
+                } else if args[i] == "--allow-wet-pitch" {
+                    allow_wet_pitch = true;
+                    i += 1;
+                } else if args[i] == "--spectral-sustain" {
+                    enable_spectral_sustain = true;
+                    i += 1;
                 } else {
                     i += 1;
                 }
@@ -1318,6 +1377,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 pedal_first,
                 enable_blower,
                 enable_key_action,
+                enable_pipe_coupling,
+                allow_wet_pitch,
+                enable_spectral_sustain,
             )
         }
         "ab-kit" if args.len() >= 4 => {

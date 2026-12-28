@@ -11,6 +11,7 @@ use schwellwerk_core::{PipeFamily, PipeId, WindchestId};
 use schwellwerk_dsp::flush_denormal;
 use schwellwerk_dsp::release_align::adaptive_crossfade_gains;
 use schwellwerk_dsp::resampler::{ResamplerQuality, SincResamplerBank};
+use schwellwerk_dsp::spectral_sustain::SpectralSustainOsc;
 use schwellwerk_dsp::wind::PipeOnsetTransient;
 
 /// Number of recent rendered stereo frames retained by every sustain voice for
@@ -59,6 +60,8 @@ pub struct Voice {
     pub delay_frames: u32,
     /// Per-pipe Koenig (2026) groove-to-foot pneumatic onset transient ODE state.
     pub onset_transient: PipeOnsetTransient,
+    /// Optional hybrid harmonic sustain oscillator for well-behaved flue pipes.
+    pub spectral_osc: SpectralSustainOsc,
     /// Physical flue-pipe extinction droop on pallet closure (`extinction-restart.md`).
     pub extinction_droop_cents: f32,
     pub extinction_tau_s: f32,
@@ -126,6 +129,7 @@ impl Default for Voice {
             loop_index: 0,
             delay_frames: 0,
             onset_transient: PipeOnsetTransient::default(),
+            spectral_osc: SpectralSustainOsc::default(),
             extinction_droop_cents: 0.0,
             extinction_tau_s: 0.0,
             extinction_elapsed_s: 0.0,
@@ -203,6 +207,9 @@ impl Voice {
         self.loop_index = loop_index;
         self.delay_frames = delay_frames;
         self.onset_transient = onset_transient;
+        self.spectral_osc.reset(
+            ((pipe_id.rank as u64) << 16) ^ (pipe_id.index as u64) ^ ((layer_index as u64) << 40),
+        );
         self.extinction_droop_cents = 0.0;
         self.extinction_tau_s = 0.0;
         self.extinction_elapsed_s = 0.0;
@@ -343,6 +350,9 @@ impl Voice {
         brightness_db: f32,
         release_decay_mul: f32,
         apply_spatial_pan: bool,
+        use_spectral_sustain: bool,
+        pressure_rel_dp: f32,
+        engine_sample_rate: f64,
         out_l: &mut [f32],
         out_r: &mut [f32],
     ) -> bool {
@@ -404,6 +414,16 @@ impl Voice {
         let safe_res_hi = res_end.saturating_sub(18) as f64;
         let mut had_underrun = false;
 
+        let spectral_model = if use_spectral_sustain && self.kind == VoiceKind::Sustain {
+            sample.spectral_sustain.as_ref()
+        } else {
+            None
+        };
+        let spectral_inst_f0 = spectral_model
+            .map(|m| m.f0_hz * ratio * (engine_sample_rate / sample.sample_rate.max(1) as f64))
+            .unwrap_or(0.0);
+        let spectral_xfade_step = 1.0_f32 / (0.040 * engine_sample_rate as f32).max(64.0);
+
         // Staging cache for streamed chunks (filled once per chunk instead of once per sample!).
         let mut stage_buf = [0.0_f32; STREAM_STAGE_FRAMES * 2];
         let mut stage_start: usize = 0;
@@ -442,8 +462,36 @@ impl Voice {
                 break;
             }
 
-            // Fast path: phase is safely inside the resident RAM window.
-            let (mut sl, mut sr) = if self.phase >= res_start as f64 && self.phase < safe_res_hi {
+            // Hybrid spectral sustain fast-path: once past `anchor_frame` + 40 ms crossfade,
+            // synthesize steady flue sustain directly from the zero-aliasing harmonic model!
+            let in_spectral = spectral_model.is_some_and(|m| self.phase >= m.anchor_frame as f64);
+            let (mut sl, mut sr) = if let (true, Some(spec)) = (in_spectral, spectral_model) {
+                if self.spectral_osc.blend == 0.0 {
+                    let overshoot = (self.phase - spec.anchor_frame as f64).max(0.0);
+                    self.spectral_osc.phase_rad = (overshoot
+                        * std::f64::consts::TAU
+                        * spec.f0_hz
+                        / sample.sample_rate.max(1) as f64)
+                        .rem_euclid(std::f64::consts::TAU);
+                }
+                let (hl, hr) = self.spectral_osc.step_sample(
+                    spec,
+                    spectral_inst_f0,
+                    engine_sample_rate,
+                    pressure_rel_dp,
+                );
+                let b = (self.spectral_osc.blend + spectral_xfade_step).min(1.0);
+                self.spectral_osc.blend = b;
+                if b >= 0.9999 {
+                    (hl, hr)
+                } else {
+                    let local_phase = (self.phase - res_start as f64)
+                        .clamp(0.0, sample.resident_frames.saturating_sub(1) as f64);
+                    let (wl, wr) =
+                        eval_resident_stereo(sample, resampler, local_phase, ratio, eff_quality);
+                    (wl * (1.0 - b) + hl * b, wr * (1.0 - b) + hr * b)
+                }
+            } else if self.phase >= res_start as f64 && self.phase < safe_res_hi {
                 let local_phase = self.phase - res_start as f64;
                 eval_resident_stereo(sample, resampler, local_phase, ratio, eff_quality)
             } else if let Some(handle) = self.stream {

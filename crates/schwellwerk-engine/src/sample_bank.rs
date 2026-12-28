@@ -16,7 +16,9 @@
 //! Every `LoadedSample` receives a compact `Copy` `SampleId(u32)` index so voices
 //! never clone or drop `Arc` on the real-time audio thread.
 
-use schwellwerk_core::{LoopRegion, OrganDefinition, PipeId, RankId, SampleRef};
+use schwellwerk_core::{LoopRegion, OrganDefinition, PipeFamily, PipeId, RankId, SampleRef};
+use schwellwerk_dsp::coupling::is_celeste_rank_name;
+use schwellwerk_dsp::spectral_sustain::{SpectralSustainModel, analyze_flue_loop};
 use schwellwerk_formats::wav::{
     WavError, WavHeader, read_wav, read_wav_header_and_prefix_with,
 };
@@ -98,6 +100,8 @@ pub struct LoadedSample {
     pub load_release: bool,
     pub midi_unity_note: Option<u8>,
     pub midi_pitch_fraction_cents: Option<f64>,
+    /// Optional offline-analyzed harmonic sustain model for well-behaved flue pipes.
+    pub spectral_sustain: Option<SpectralSustainModel>,
 }
 
 impl LoadedSample {
@@ -203,6 +207,154 @@ impl SampleBank {
     /// Bytes that would have been required if every loaded sample were 100% resident in RAM.
     pub fn full_equivalent_bytes(&self) -> usize {
         self.total_full_equivalent_bytes
+    }
+
+    /// Analyze loaded flue attack loops in parallel across all CPU cores to build compact
+    /// `SpectralSustainModel` harmonic tables (`~540 B` per pipe).
+    ///
+    /// Automatically skips reeds, percussion, celestes, and compound/mixture stops, and
+    /// rejects any pipe whose steady-state loop harmonicity falls below `MIN_HARMONICITY`.
+    /// Returns `(analyzed_count, eligible_count, mean_harmonicity)`.
+    pub fn analyze_flue_spectral_sustains(&mut self, organ: &OrganDefinition) -> (usize, usize, f32) {
+        let base_a4 = organ.metadata.base_pitch_hz;
+        let mut jobs: Vec<(usize, f64)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        for rank in &organ.ranks {
+            if rank.pipe_family != PipeFamily::Flue || is_celeste_rank_name(&rank.name) {
+                continue;
+            }
+            let lower = rank.name.to_ascii_lowercase();
+            // Skip multi-rank compound mixtures / sesquialtera / cornet (inharmonic clusters).
+            if lower.contains("mixtur")
+                || lower.contains("scharf")
+                || lower.contains("zimbel")
+                || lower.contains("cymbel")
+                || lower.contains("plein jeu")
+                || lower.contains("fourniture")
+                || lower.contains("cornet")
+                || lower.contains("sesquialter")
+                || lower.contains("rausch")
+                || lower.contains("progressio")
+                || lower.contains("harmonia")
+            {
+                continue;
+            }
+            for pipe in &rank.pipes {
+                if pipe.is_dummy || pipe.borrowed_from.is_some() {
+                    continue;
+                }
+                let Some(loaded) = self.pipes.get(&pipe.id) else {
+                    continue;
+                };
+                let harm_num = organ
+                    .effective_pipe_voicing(pipe.id)
+                    .map(|v| v.harmonic_number.max(1))
+                    .unwrap_or(8);
+                let approx_f0 = base_a4
+                    * 2.0_f64.powf((pipe.midi_note as f64 - 69.0) / 12.0)
+                    * (harm_num as f64 / 8.0);
+                for layer in &loaded.layers {
+                    for &sid in &layer.attacks {
+                        let idx = sid.0 as usize;
+                        if seen.insert(idx)
+                            && let Some(samp) = self.samples.get(idx)
+                            && samp.spectral_sustain.is_none()
+                            && !samp.loops.is_empty()
+                        {
+                            jobs.push((idx, approx_f0));
+                        }
+                    }
+                }
+            }
+        }
+
+        let eligible = jobs.len();
+        if eligible == 0 {
+            return (0, 0, 0.0);
+        }
+
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 16)
+            .min(eligible);
+        let samples_ref = &self.samples;
+        let next_job = std::sync::atomic::AtomicUsize::new(0);
+        let results: std::sync::Mutex<Vec<(usize, SpectralSustainModel)>> =
+            std::sync::Mutex::new(Vec::new());
+
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let next_ref = &next_job;
+                let jobs_ref = &jobs;
+                let res_ref = &results;
+                scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let j = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if j >= jobs_ref.len() {
+                            break;
+                        }
+                        let (s_idx, approx_f0) = jobs_ref[j];
+                        let samp = &samples_ref[s_idx];
+                        let Some(lp) = samp.loops.first() else {
+                            continue;
+                        };
+                        let lp_start = lp.start as usize;
+                        let lp_end = (lp.end_inclusive as usize + 1).min(samp.resident_end_frame());
+                        if lp_start < samp.resident_start_frame || lp_end <= lp_start + 128 {
+                            continue;
+                        }
+                        let ch = samp.channels.max(1) as usize;
+                        let rel_s = (lp_start - samp.resident_start_frame) * ch;
+                        let rel_e = ((lp_end - samp.resident_start_frame) * ch).min(samp.samples.len());
+                        if rel_e <= rel_s + 128 * ch {
+                            continue;
+                        }
+                        let f0_hint = samp
+                            .midi_unity_note
+                            .map(|mn| {
+                                let frac = samp.midi_pitch_fraction_cents.unwrap_or(0.0);
+                                440.0 * 2.0_f64.powf(((mn as f64 - 69.0) * 100.0 + frac) / 1200.0)
+                            })
+                            .unwrap_or(approx_f0);
+                        if let Some(model) = analyze_flue_loop(
+                            &samp.samples[rel_s..rel_e],
+                            ch,
+                            samp.sample_rate,
+                            f0_hint,
+                            lp_start,
+                        ) {
+                            local.push((s_idx, model));
+                        }
+                    }
+                    if !local.is_empty()
+                        && let Ok(mut g) = res_ref.lock()
+                    {
+                        g.extend(local);
+                    }
+                });
+            }
+        });
+
+        let built = results.into_inner().unwrap_or_default();
+        let analyzed = built.len();
+        let mut sum_h = 0.0_f64;
+        for (s_idx, model) in built {
+            sum_h += model.harmonicity as f64;
+            if let Some(arc) = self.samples.get_mut(s_idx)
+                && let Some(samp_mut) = Arc::get_mut(arc)
+            {
+                samp_mut.spectral_sustain = Some(model);
+            }
+        }
+        let mean_h = if analyzed > 0 {
+            (sum_h / analyzed as f64) as f32
+        } else {
+            0.0
+        };
+        (analyzed, eligible, mean_h)
     }
 
     /// Load all samples for a single physical pipe (if not already loaded).
@@ -499,6 +651,7 @@ fn decode_sample_ref(
                 load_release: sref.load_release,
                 midi_unity_note: wav.midi_unity_note,
                 midi_pitch_fraction_cents: wav.midi_pitch_fraction_cents,
+                spectral_sustain: None,
             })
         }
         LoadPolicy::HybridStream {
@@ -612,6 +765,7 @@ fn decode_sample_ref(
                 load_release: sref.load_release,
                 midi_unity_note,
                 midi_pitch_fraction_cents,
+                spectral_sustain: None,
             })
         }
     }

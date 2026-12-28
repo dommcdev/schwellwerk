@@ -585,6 +585,20 @@ fn acoustics_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
         .on_toggle(move |s: &mut AppState| s.set_key_action_noise_enabled(!key_action_on))
         .build(k);
 
+    let wet_dd_on = s.config.wet_direct_diffuse_enabled;
+    let wet_dd_ctrl = Switch::new(wet_dd_on)
+        .label("Preserve room tail on swell")
+        .hide_label()
+        .on_toggle(move |s: &mut AppState| s.set_wet_direct_diffuse_enabled(!wet_dd_on))
+        .build(k);
+
+    let spectral_on = s.config.spectral_sustain_enabled;
+    let spectral_ctrl = Switch::new(spectral_on)
+        .label("Harmonic flue sustain (experimental)")
+        .hide_label()
+        .on_toggle(move |s: &mut AppState| s.set_spectral_sustain_enabled(!spectral_on))
+        .build(k);
+
     let nat_var = s.config.natural_variation;
     let nat_ctrl = row()
         .gap(8.0)
@@ -844,6 +858,20 @@ fn acoustics_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
                             "Play recorded key-press and key-release tracker action sounds when included in the sample set.",
                             key_action_ctrl,
                             "key action tracker mechanical click attack release noise",
+                        ),
+                        r_sub(
+                            k,
+                            "Preserve room tail on swell",
+                            "Keep reverberation tails ringing naturally in the church when closing the swell shutters on wet recordings.",
+                            wet_dd_ctrl,
+                            "direct diffuse swell box room tail isolation wet organ",
+                        ),
+                        r_sub(
+                            k,
+                            "Harmonic flue sustain (experimental)",
+                            "Resynthesize steady flue sustain harmonically so living wind sag and pipe blending work cleanly on wet sets (reloads on next organ open).",
+                            spectral_ctrl,
+                            "spectral harmonic sustain flue wind pitch wet organ",
                         ),
                         r_sub(
                             k,

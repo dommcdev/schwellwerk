@@ -10,6 +10,7 @@ pub mod eq;
 pub mod release_align;
 pub mod resampler;
 pub mod spatial;
+pub mod spectral_sustain;
 pub mod temperament;
 pub mod tremulant;
 pub mod wind;

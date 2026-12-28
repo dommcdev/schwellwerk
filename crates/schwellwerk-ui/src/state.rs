@@ -1320,6 +1320,22 @@ impl AppState {
         self.save_config();
     }
 
+    pub fn set_wet_direct_diffuse_enabled(&mut self, enabled: bool) {
+        self.config.wet_direct_diffuse_enabled = enabled;
+        if let Some(sess) = &self.session {
+            sess.controller.set_wet_direct_diffuse_enabled(enabled);
+        }
+        self.save_config();
+    }
+
+    pub fn set_spectral_sustain_enabled(&mut self, enabled: bool) {
+        self.config.spectral_sustain_enabled = enabled;
+        if let Some(sess) = &self.session {
+            sess.controller.set_spectral_sustain_enabled(enabled);
+        }
+        self.save_config();
+    }
+
     pub fn set_master_eq(&mut self, params: MasterEqParams, persist: bool) {
         self.config.eq_low_db = params.low_db.clamp(-12.0, 12.0);
         self.config.eq_mid_db = params.mid_db.clamp(-12.0, 12.0);
@@ -1869,6 +1885,9 @@ fn load_organ_worker(path: &Path, cfg: &AppConfig) -> Result<LoadedOrganResult, 
     });
     bank.load_all_ranks(&organ)
         .map_err(|e| format!("Could not load pipe audio: {e}"))?;
+    if cfg.spectral_sustain_enabled {
+        let _ = bank.analyze_flue_spectral_sustains(&organ);
+    }
 
     let resident_mb = bank.resident_bytes() as f64 / (1024.0 * 1024.0);
     let full_equiv_mb = bank.full_equivalent_bytes() as f64 / (1024.0 * 1024.0);
@@ -1886,6 +1905,8 @@ fn load_organ_worker(path: &Path, cfg: &AppConfig) -> Result<LoadedOrganResult, 
             enable_pipe_coupling: cfg.pipe_coupling_enabled,
             enable_blower_ambient: cfg.blower_ambient_enabled,
             enable_key_action_noise: cfg.key_action_noise_enabled,
+            enable_wet_direct_diffuse: cfg.wet_direct_diffuse_enabled,
+            enable_spectral_sustain: cfg.spectral_sustain_enabled,
             wind_strength: cfg.wind_strength,
             enable_room_engine: cfg.room_preset != 0,
             temperament: cfg.temperament_enum(),

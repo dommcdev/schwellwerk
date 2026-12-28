@@ -56,6 +56,8 @@ pub enum AudioCommand {
     SetAllowWetWindPitchMod(bool),
     SetPipeCouplingEnabled(bool),
     SetBlowerAmbientEnabled(bool),
+    SetWetDirectDiffuseEnabled(bool),
+    SetSpectralSustainEnabled(bool),
     SetRoomPreset(u8),
     SetRoomControls(RoomControls), // 0 = Off, 1 = St. Jakobus, 2 = Romantic Cathedral
     SetTemperament(Temperament),
@@ -610,6 +612,18 @@ impl OrganController {
     pub fn set_blower_ambient_enabled(&self, enabled: bool) {
         if let Ok(mut g) = self.router.lock() {
             let _ = g.cmd_tx.push(AudioCommand::SetBlowerAmbientEnabled(enabled));
+        }
+    }
+
+    pub fn set_wet_direct_diffuse_enabled(&self, enabled: bool) {
+        if let Ok(mut g) = self.router.lock() {
+            let _ = g.cmd_tx.push(AudioCommand::SetWetDirectDiffuseEnabled(enabled));
+        }
+    }
+
+    pub fn set_spectral_sustain_enabled(&self, enabled: bool) {
+        if let Ok(mut g) = self.router.lock() {
+            let _ = g.cmd_tx.push(AudioCommand::SetSpectralSustainEnabled(enabled));
         }
     }
 
@@ -1297,6 +1311,12 @@ impl LiveAudioSession {
                             }
                             AudioCommand::SetBlowerAmbientEnabled(on) => {
                                 engine.set_blower_ambient_enabled(on);
+                            }
+                            AudioCommand::SetWetDirectDiffuseEnabled(on) => {
+                                engine.config.enable_wet_direct_diffuse = on;
+                            }
+                            AudioCommand::SetSpectralSustainEnabled(on) => {
+                                engine.config.enable_spectral_sustain = on;
                             }
                             AudioCommand::SetRoomPreset(idx) => {
                                 engine.select_room_preset(idx);
