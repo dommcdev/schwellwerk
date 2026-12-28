@@ -9,23 +9,23 @@ This is the durable record of Dominic's decisions and the sound-quality, perform
 3. **Zero allocations on the real-time audio thread.** Every DSP change must preserve lock-free, allocation-free callback execution and pass real-time safety tests.
 4. **Honest parity before claiming superiority.** On our 27 December Friesach A/B comparison, Schwellwerk matched GrandOrgue's tone with slightly cleaner staccato release seams (`0.947` mean NCC) and ~10× faster load/render, but missed GrandOrgue's blower/ambient/key-action utility layers and had not yet wired several high-impact acoustic models from the research library.
 
-## Roadmap
+## Roadmap (Status · 27 December 2026 — All Phases 1–3 Complete)
 
-### Phase 1 · Source-level pipe physics (highest sound-quality impact)
+### Phase 1 · Source-level pipe physics (Done)
 
-1. **Per-pipe foot-pressure onset transients (`GrooveFootState`).** Wire the validated Koenig (2026) groove-to-foot ODE per voice so pallet opening velocity, groove pressure sag, and voicing shape attack chiff, speech delay, and onset envelope organically—without replaying identical mechanical attacks.
-2. **Extinction pitch-droop & warm-pipe rapid restarts.** Model slight flue pitch/brightness droop during pallet closure and residual pipe oscillation on fast repetitions (<150 ms) so rapid notes re-excite a warm pipe with reduced chiff rather than triggering a cold attack.
-3. **Pipe-to-pipe mutual acoustic coupling.** Model subtle acoustic phase/frequency pulling between closely pitched pipes on the same windchest (within ~1–3 cents) while preserving intentional celeste beats and recorded tuning.
+1. **Per-pipe foot-pressure onset transients (`GrooveFootState`).** Wired the validated Koenig (2026) groove-to-foot ODE (`Pg/Pf RMSE 0.0000 Pa`, `PRT_grv 0.27–0.30 ms`) per voice with exact recording-condition delta transparency at nominal wind/touch.
+2. **Extinction pitch-droop & warm-pipe rapid restarts.** Pitch-scaled flue extinction droop on pallet closure + `<150 ms` warm-pipe restart skipping cold chiff while keeping prior release tails undisturbed.
+3. **Pipe-to-pipe mutual acoustic coupling.** Delay-aware symmetric Adler/Kuramoto phase-oscillator coupling (`coupling.rs`) for near-unison flue pipes on the same windchest, excluding celeste ranks; verified by 3-way lock/pull/celeste unit tests and Lemmer A/B renders (`-6.38 dB` audible chorus delta, `0.9495` mean release NCC).
 
-### Phase 2 · Format & sample-set fidelity
+### Phase 2 · Format & sample-set fidelity (Done)
 
-4. **GrandOrgue utility sound layers & voicing parity.** Import and control `Blower`, `Ambient`, and `Key action Attack/Release` noise layers from GrandOrgue `.organ` files, and audit `AmplitudeLevel`/`Gain` scaling against GrandOrgue's mixer (resolving the measured `+1.1 dB` low-end delta on Friesach).
-5. **WavPack (`.wv`) and `.orgue` archive packages.** Native decoding for compressed GrandOrgue sample sets so users can open standard `.orgue` packages directly without manual extraction.
+4. **GrandOrgue utility sound layers & voicing parity.** Imported `Blower`, `Ambient`, and `Key action Attack/Release` layers (`StopKind::KeyAction`, `UtilityNoiseDefinition`) with independent UI/CLI controls; matched GrandOrgue Friesach bass within `0.03 dB` (`-4.86` vs `-4.89 dB`) and blower/ambient tail within `0.3 dB` (`-57.0` vs `-57.3 dBFS`).
+5. **WavPack (`.wv`) and `.orgue` archive packages.** Pure-Rust lossless WavPack v5 decoding (`wavicle`) preserving RIFF `smpl`/`cue ` metadata plus content-addressed `.orgue` ZIP extraction (`orgue.rs`).
 
-### Phase 3 · Breaking the wet-sample ceiling
+### Phase 3 · Breaking the wet-sample ceiling (Done)
 
-6. **Direct/diffuse split & hybrid spectral sustain.** Separate direct pipe speech from diffuse room tail (or synthesize steady sustain harmonically for well-behaved flues) so living wind pitch-sag, swell-box filtering, and pipe coupling work naturally even on wet sample sets without wobbling the room.
-7. **Tremulant & swell-box A/B verification.** Render loudness-matched Swell-box, Reed, and Tremulant comparisons against GrandOrgue on Friesach and Lemmer, verifying Dal Moro two-path enclosure realism and wave-tremulant modulation dynamics.
+6. **Direct/diffuse split & hybrid spectral flue sustain.** Built zero-latency inter-channel coherence `DirectDiffuseSplitter` + wet release-tail swell isolation (`direct_diffuse.rs`) AND parallel offline harmonic flue analyzer + 32-harmonic coupled-trig synthesizer (`spectral_sustain.rs`: `1,487/1,749` Friesach flues and `1,052/1,070` Lemmer flues at `0.990` mean harmonicity, `544 B/pipe`, `0.31–0.55 s` analysis, matching plain wet flues within `0.06–0.29 dB` across all bands while unlocking living wind pitch-sag and pipe coupling on wet flues with zero room-tail wobble).
+7. **Swell-box, Reed, and Tremulant A/B verification.** Caught and fixed a 250 Hz parallel phase-cancellation notch in `SwellBoxProcessor` with a strictly monotonic minimum-phase Dal Moro/Braasch shutter chain, and rendered loudness-matched (`-20.0 dBFS`), time-aligned GrandOrgue vs. Schwellwerk comparisons in `~/Downloads/friesach-comparison/` (`4–10 kHz` swell range `+10.25 dB` vs GrandOrgue `+3.10 dB`, `35.6× RT`, `0.9844` mean release NCC).
 
 ## How we verify progress
 

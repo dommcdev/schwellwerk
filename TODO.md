@@ -36,7 +36,11 @@ Read [PLAN.md](PLAN.md) and [REFERENCES.md](REFERENCES.md) before starting a tas
 
 ## Phase 3 · Breaking the wet-sample ceiling
 
-- [x] **G · Direct/diffuse separation prototype for wet sample sets.**
-  - Added zero-latency, allocation-free inter-channel coherence `DirectDiffuseSplitter` (`crates/schwellwerk-dsp/src/direct_diffuse.rs`) with guaranteed bit-exact reconstruction (`direct + diffuse == input`) and `>90%` coherent vs. diffuse separation.
-  - Wired **wet-organ release-tail swell isolation** + direct/diffuse ambience sheen into `OrganEngine` (`enable_wet_direct_diffuse`): moving swell shutters after note-off never pumps or muffles already-emitted cathedral reverb tails, while closed sustains retain natural diffuse room spaciousness.
-  - Verified with `perfect_reconstruction_and_coherent_vs_diffuse_separation`, `rt_no_alloc` (0 RT allocations), and Friesach Swell + Reed + Tremulant benchmark (`37.9× RT`, `0.9844` mean release NCC, `0` underruns).
+- [x] **G · Direct/diffuse separation & hybrid spectral flue sustain for wet sample sets.**
+  - Added zero-latency, allocation-free inter-channel coherence `DirectDiffuseSplitter` (`crates/schwellwerk-dsp/src/direct_diffuse.rs`) with bit-exact reconstruction (`direct + diffuse == input`) and wet release-tail swell isolation in `OrganEngine` (`enable_wet_direct_diffuse`).
+  - Added parallel offline harmonic flue analyzer + 32-harmonic coupled-trig synthesizer (`crates/schwellwerk-dsp/src/spectral_sustain.rs`, `SampleBank::analyze_flue_spectral_sustains`, `bench-spectral`, Settings UI toggle `Harmonic flue sustain`): qualifies `1,487/1,749` Friesach flues (`0.55 s`) and `1,052/1,070` Lemmer flues (`0.31 s`) at `0.990` mean harmonicity (`544 B/pipe`), matching plain wet flue bands within `0.06–0.29 dB` (`17.5× RT`, `0.9598` mean release NCC) while unlocking wind pitch-sag, per-partial pressure brightening, and Adler pipe coupling on wet flues with zero room-tail wobble.
+  - Completed full loudness-matched (`-20.0 dBFS`), time-aligned A/B listening suite in `~/Downloads/friesach-comparison/`:
+    - `01_grandorgue_friesach.wav` vs `02_schwellwerk_friesach.wav` (refreshed with Blower/Ambient/KeyAction/GrooveFoot)
+    - `03_grandorgue_swell_reed_trem.wav` vs `04_schwellwerk_swell_reed_trem.wav` & `05_schwellwerk_swell_direct_diffuse.wav` (`4–10 kHz` swell range `+10.25 dB` vs GO `+3.10 dB`)
+    - `06_lemmer_uncoupled.wav` vs `07_lemmer_coupled.wav` (`-6.38 dB` Adler coupling delta)
+    - `08_friesach_plain_flues.wav` vs `09_friesach_spectral_sustain.wav` (plain wet vs hybrid spectral sustain)
