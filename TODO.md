@@ -24,8 +24,10 @@ Read [PLAN.md](PLAN.md) and [REFERENCES.md](REFERENCES.md) before starting a tas
   - Verified against GrandOrgue C++ (`GOPipeConfigNode`, `GOSoundingPipe`, `GOSoundProviderWave`) and loudness-matched Friesach prelude comparison: `20–120 Hz` now matches GrandOrgue within `0.03 dB` (`-4.86 dB` vs `-4.89 dB`) and `22–23.5 s` blower/ambient tail matches within `0.3 dB` (`-57.0 dBFS` vs `-57.3 dBFS`).
   - Excluded silent sustain tails (`BlankLoop.wav` in `Key action ... Release`) from release-alignment NCC telemetry so `mean_release_ncc` accurately reflects musical pipe seams.
 
-- [ ] **E · Swell-box, Reed, and Tremulant Friesach A/B benchmark.**
-  - Render a second matched Friesach comparison pair using Schwellwerk division stops (e.g., `SW Principal 8'`, `SW Trompete harmonique 8'`, `SW Hautbois 8'`) with a full swell-pedal sweep and `Tremulant 2 Man`, comparing GrandOrgue vs. Schwellwerk by ear and spectrum.
+- [x] **E · Swell-box, Reed, and Tremulant Friesach A/B benchmark.**
+  - Added `--tremulants` support to `schwellwerk-cli render-midi` and generated a matched 20 s Romantic Swell-box + Reed + Tremulant excerpt (`~/Downloads/friesach-comparison/swell_reed_trem.mid`, `SW Principal 8'`, `SW Trompete harmonique 8'`, `SW Hautbois 8'`, `Tremulant 2 Man`, full CC 11 swell sweep).
+  - Spectral analysis caught a critical acoustic bug in `SwellBoxProcessor`: the parallel `wall` + `slit` sum created a 250 Hz phase-cancellation notch (`22.57 dB` at 4% vs `17.42 dB` at 0%) and attenuated bass MORE than treble at partial openings (`60–250 Hz: +9.06 dB` vs `4–10 kHz: +3.42 dB`).
+  - Replaced with a minimum-phase series Dal Moro/Braasch shutter chain + clean DRR split (`crates/schwellwerk-dsp/src/enclosure.rs`), verified with a new `swell_box_is_monotonic_in_frequency_and_position` test, `bench-swell`, and re-render on Friesach (`60–250 Hz: +4.03 dB` -> `4–10 kHz: +11.61 dB`, `39.2× RT`, `0.9844` mean release NCC, saved to `~/Downloads/friesach-comparison/04_schwellwerk_swell_reed_trem.wav`).
 
 - [ ] **F · WavPack (`.wv`) and `.orgue` package support.**
   - Add native WavPack decoding and zip-backed `.orgue` archive reading in `schwellwerk-formats` so compressed GrandOrgue sample sets load directly.

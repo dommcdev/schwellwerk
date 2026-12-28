@@ -84,23 +84,7 @@ impl BiquadCoeffs {
         }
     }
 
-    /// 1st-order high-pass bilinear filter (+20 dB/decade below `fc`, 0 dB above),
-    /// matching single-slit `ka = 1` radiation transition (Dal Moro 2023 Fig. 3.14).
-    fn one_pole_highpass(sample_rate: f32, freq_hz: f32) -> Self {
-        let fc = freq_hz.clamp(15.0, sample_rate * 0.45);
-        let k = (std::f32::consts::PI * fc / sample_rate).tan();
-        let inv = 1.0 / (1.0 + k);
-        Self {
-            b0: inv,
-            b1: -inv,
-            b2: 0.0,
-            a1: (k - 1.0) * inv,
-            a2: 0.0,
-        }
-    }
-
-    /// 1st-order low-pass bilinear filter (phase-orthogonal to `one_pole_highpass`,
-    /// eliminating cross-path phase cancellation when wall and slit paths sum in parallel).
+    /// 1st-order low-pass bilinear filter for upper-HF wooden shutter absorption.
     fn one_pole_lowpass(sample_rate: f32, freq_hz: f32) -> Self {
         let fc = freq_hz.clamp(40.0, sample_rate * 0.45);
         let k = (std::f32::consts::PI * fc / sample_rate).tan();
@@ -153,7 +137,7 @@ impl Default for SwellBoxParams {
             min_wall_gain: 0.22,
             wall_hf_isolation_db: -20.0,
             wall_corner_hz: 420.0,
-            opening_gamma: 0.35,
+            opening_gamma: 0.36,
             internal_buildup_db: 4.5,
             internal_buildup_hz: 500.0,
             min_slit_half_width_m: 0.018,
@@ -170,24 +154,18 @@ pub struct SwellBoxProcessor {
     pub params: SwellBoxParams,
     target_pos: f32,
     current_pos: f32,
-    // Pre-split internal cavity buildup shelf
-    cavity_coeffs: BiquadCoeffs,
-    cavity_l: BiquadState,
-    cavity_r: BiquadState,
-    // Wall-leakage mass-law path (shelf + LP)
+    // Minimum-phase shutter isolation chain (high-shelf + upper-HF 1-pole LP)
     wall_shelf_coeffs: BiquadCoeffs,
     wall_lp_coeffs: BiquadCoeffs,
     wall_shelf_l: BiquadState,
     wall_shelf_r: BiquadState,
     wall_lp_l: BiquadState,
     wall_lp_r: BiquadState,
-    // Aperture / slit diffraction path (+20 dB/dec HP below ka = 1)
-    slit_hp_coeffs: BiquadCoeffs,
-    slit_l: BiquadState,
-    slit_r: BiquadState,
-    // Cached path mix weights
-    wall_weight: f32,
-    slit_weight: f32,
+    // Cached minimum-phase gains & direct/diffuse split weights (eliminates parallel
+    // wall+slit phase-cancellation notches while preserving monotonic HF > LF isolation).
+    broadband_gain: f32,
+    direct_scale: f32,
+    diffuse_scale: f32,
     open_bypass_weight: f32,
 }
 
@@ -226,20 +204,15 @@ impl SwellBoxProcessor {
             params,
             target_pos: pos,
             current_pos: pos,
-            cavity_coeffs: BiquadCoeffs::default(),
-            cavity_l: BiquadState::default(),
-            cavity_r: BiquadState::default(),
             wall_shelf_coeffs,
             wall_lp_coeffs,
             wall_shelf_l: BiquadState::default(),
             wall_shelf_r: BiquadState::default(),
             wall_lp_l: BiquadState::default(),
             wall_lp_r: BiquadState::default(),
-            slit_hp_coeffs: BiquadCoeffs::default(),
-            slit_l: BiquadState::default(),
-            slit_r: BiquadState::default(),
-            wall_weight: 0.0,
-            slit_weight: 0.0,
+            broadband_gain: 1.0,
+            direct_scale: 1.0,
+            diffuse_scale: 1.0,
             open_bypass_weight: 1.0,
         };
         s.update_filters();
@@ -279,34 +252,35 @@ impl SwellBoxProcessor {
         let open_frac = self.effective_open_fraction(theta);
         let closed_frac = 1.0 - open_frac;
 
-        // 1. Internal cavity pressure buildup (+0 dB open -> +internal_buildup_db closed).
-        //    Applied upstream of the wall/slit split so closing shutters naturally
-        //    raises internal mid/HF SPL (Dal Moro Table 4.6).
-        let buildup_db = self.params.internal_buildup_db * closed_frac.powf(1.2);
-        self.cavity_coeffs = BiquadCoeffs::high_shelf(
-            self.sample_rate,
-            self.params.internal_buildup_hz,
-            buildup_db,
-            0.65,
-        );
+        // Minimum-phase series swell-box transfer (Dal Moro 2023 / Braasch 2008):
+        // Guarantees strict monotonicity in both frequency (HF IL >= LF IL at every pedal angle)
+        // and pedal travel (opening always reduces IL), with zero parallel phase-cancellation dips.
+        //
+        // 1. Broadband LF transmission: min_wall_gain (closed) -> 1.0 (open).
+        self.broadband_gain =
+            self.params.min_wall_gain + (1.0 - self.params.min_wall_gain) * open_frac;
 
-        // 2. Slit/aperture diffraction high-pass (ka = 1 sweeps down as shutters open).
-        let slit_fc = self.slit_cutoff_hz(theta);
-        self.slit_hp_coeffs = BiquadCoeffs::one_pole_highpass(self.sample_rate, slit_fc);
+        // 2. Frequency-dependent shutter isolation:
+        //    High-shelf attenuates mids/highs by `wall_hf_isolation_db * closed_frac`
+        //    with corner sweeping gently upward as shutters open.
+        let shelf_db = self.params.wall_hf_isolation_db * closed_frac;
+        let shelf_fc = (self.params.wall_corner_hz * (1.0 + 2.5 * open_frac)).clamp(200.0, 2800.0);
+        self.wall_shelf_coeffs =
+            BiquadCoeffs::high_shelf(self.sample_rate, shelf_fc, shelf_db, 0.58);
 
-        // 3. Parallel energy-conserving path weights:
-        //    - At theta = 0: pure wall path (`min_wall_gain * H_wall`), slit = 0.
-        //    - At small theta (cracked slit): slit opens rapidly (`open_frac`), collapsing HF IL.
-        //    - As theta -> 1: smoothly hands over to exact unity bypass (`open_bypass_weight -> 1`).
-        let full_open_blend = ((theta - 0.80) / 0.20).clamp(0.0, 1.0);
-        let active_box = 1.0 - full_open_blend;
+        // 3. Upper-HF wooden shutter absorption (1-pole LP sweeping from 1.2 kHz closed to 18 kHz open).
+        let lp_fc = (1200.0 * (18000.0 / 1200.0_f32).powf(open_frac))
+            .clamp(900.0, self.sample_rate * 0.45);
+        self.wall_lp_coeffs = BiquadCoeffs::one_pole_lowpass(self.sample_rate, lp_fc);
 
-        self.open_bypass_weight = full_open_blend;
-        // Physical wall area scales linearly as (1 - theta), not (1 - A_eff):
-        // cracking a tiny slit never reduces low-frequency transmission through the wooden walls.
-        self.wall_weight = active_box * (1.0 - theta) * self.params.min_wall_gain;
-        // Scale slit path so open_frac=1 reaches unity at HF and smoothly hands to bypass.
-        self.slit_weight = active_box * open_frac;
+        // 4. Direct-to-diffuse DRR shift for dry/spatial room routing (Dal Moro pp. 70-72):
+        //    Closing shutters drops directional direct energy faster than omnidirectional
+        //    wall/case leakage feeding the reverberant nave.
+        self.direct_scale = 0.35 + 0.65 * open_frac;
+        self.diffuse_scale = 1.0 + 0.25 * closed_frac;
+
+        // Smooth handover to exact bit-transparent bypass near theta = 1.0.
+        self.open_bypass_weight = ((theta - 0.92) / 0.08).clamp(0.0, 1.0);
     }
 
     /// Process a stereo buffer in-place (standard single-bus / wet-sample mode).
@@ -326,8 +300,7 @@ impl SwellBoxProcessor {
             return;
         }
 
-        let prev_wall = self.wall_weight;
-        let prev_slit = self.slit_weight;
+        let prev_gain = self.broadband_gain;
         let prev_bypass = self.open_bypass_weight;
 
         if (self.current_pos - prev_pos).abs() > 1e-6 {
@@ -337,33 +310,23 @@ impl SwellBoxProcessor {
         let inv_n = 1.0 / n as f32;
         for i in 0..n {
             let frac = i as f32 * inv_n;
-            let w_wall = prev_wall + (self.wall_weight - prev_wall) * frac;
-            let w_slit = prev_slit + (self.slit_weight - prev_slit) * frac;
+            let gain = prev_gain + (self.broadband_gain - prev_gain) * frac;
             let w_byp = prev_bypass + (self.open_bypass_weight - prev_bypass) * frac;
 
             let xl = left[i];
             let xr = right[i];
 
-            // Internal cavity pressure buildup.
-            let cav_l = self.cavity_coeffs.process(&mut self.cavity_l, xl);
-            let cav_r = self.cavity_coeffs.process(&mut self.cavity_r, xr);
-
-            // Wall transmission path (mass-law shelf + Butterworth LP).
-            let wl = self.wall_lp_coeffs.process(
+            let fl = self.wall_lp_coeffs.process(
                 &mut self.wall_lp_l,
-                self.wall_shelf_coeffs.process(&mut self.wall_shelf_l, cav_l),
-            );
-            let wr = self.wall_lp_coeffs.process(
+                self.wall_shelf_coeffs.process(&mut self.wall_shelf_l, xl),
+            ) * gain;
+            let fr = self.wall_lp_coeffs.process(
                 &mut self.wall_lp_r,
-                self.wall_shelf_coeffs.process(&mut self.wall_shelf_r, cav_r),
-            );
+                self.wall_shelf_coeffs.process(&mut self.wall_shelf_r, xr),
+            ) * gain;
 
-            // Aperture/slit diffraction path (+20 dB/dec below ka=1).
-            let sl = self.slit_hp_coeffs.process(&mut self.slit_l, cav_l);
-            let sr = self.slit_hp_coeffs.process(&mut self.slit_r, cav_r);
-
-            left[i] = w_byp * xl + w_wall * wl + w_slit * sl;
-            right[i] = w_byp * xr + w_wall * wr + w_slit * sr;
+            left[i] = w_byp * xl + (1.0 - w_byp) * fl;
+            right[i] = w_byp * xr + (1.0 - w_byp) * fr;
         }
     }
 
@@ -405,8 +368,9 @@ impl SwellBoxProcessor {
             return;
         }
 
-        let prev_wall = self.wall_weight;
-        let prev_slit = self.slit_weight;
+        let prev_gain = self.broadband_gain;
+        let prev_dir = self.direct_scale;
+        let prev_dif = self.diffuse_scale;
         let prev_bypass = self.open_bypass_weight;
         if (self.current_pos - prev_pos).abs() > 1e-6 {
             self.update_filters();
@@ -415,35 +379,28 @@ impl SwellBoxProcessor {
         let inv_n = 1.0 / n as f32;
         for i in 0..n {
             let frac = i as f32 * inv_n;
-            let w_wall = prev_wall + (self.wall_weight - prev_wall) * frac;
-            let w_slit = prev_slit + (self.slit_weight - prev_slit) * frac;
+            let gain = prev_gain + (self.broadband_gain - prev_gain) * frac;
+            let s_dir = prev_dir + (self.direct_scale - prev_dir) * frac;
+            let s_dif = prev_dif + (self.diffuse_scale - prev_dif) * frac;
             let w_byp = prev_bypass + (self.open_bypass_weight - prev_bypass) * frac;
 
             let xl = in_l[i];
             let xr = in_r[i];
 
-            let cav_l = self.cavity_coeffs.process(&mut self.cavity_l, xl);
-            let cav_r = self.cavity_coeffs.process(&mut self.cavity_r, xr);
-
-            let wl = self.wall_lp_coeffs.process(
+            let fl = self.wall_lp_coeffs.process(
                 &mut self.wall_lp_l,
-                self.wall_shelf_coeffs.process(&mut self.wall_shelf_l, cav_l),
-            );
-            let wr = self.wall_lp_coeffs.process(
+                self.wall_shelf_coeffs.process(&mut self.wall_shelf_l, xl),
+            ) * gain;
+            let fr = self.wall_lp_coeffs.process(
                 &mut self.wall_lp_r,
-                self.wall_shelf_coeffs.process(&mut self.wall_shelf_r, cav_r),
-            );
+                self.wall_shelf_coeffs.process(&mut self.wall_shelf_r, xr),
+            ) * gain;
 
-            let sl = self.slit_hp_coeffs.process(&mut self.slit_l, cav_l);
-            let sr = self.slit_hp_coeffs.process(&mut self.slit_r, cav_r);
+            direct_l[i] = w_byp * xl + (1.0 - w_byp) * fl * s_dir;
+            direct_r[i] = w_byp * xr + (1.0 - w_byp) * fr * s_dir;
 
-            // Direct sound beams primarily through the open aperture (+ weak wall direct leakage).
-            direct_l[i] = w_byp * xl + 0.55 * w_wall * wl + w_slit * sl;
-            direct_r[i] = w_byp * xr + 0.55 * w_wall * wr + w_slit * sr;
-
-            // Diffuse nave send collects full wall/top/side leakage + aperture energy -> lower DRR when closed.
-            diffuse_l[i] = w_byp * xl + 1.35 * w_wall * wl + w_slit * sl;
-            diffuse_r[i] = w_byp * xr + 1.35 * w_wall * wr + w_slit * sr;
+            diffuse_l[i] = w_byp * xl + (1.0 - w_byp) * fl * s_dif;
+            diffuse_r[i] = w_byp * xr + (1.0 - w_byp) * fr * s_dif;
         }
     }
 }
@@ -528,5 +485,31 @@ mod tests {
             drr_closed < drr_open - 4.0,
             "closing box should drop DRR by >4 dB for distance perception (open={drr_open:.2} dB, closed={drr_closed:.2} dB)"
         );
+    }
+
+    #[test]
+    fn swell_box_is_monotonic_in_frequency_and_position() {
+        let p = SwellBoxParams::default();
+        // At every partial shutter position, HF insertion loss must exceed LF insertion loss
+        // (never a tinny high-pass!), and opening the pedal must monotonically reduce IL.
+        for &theta in &[0.0_f32, 0.04, 0.25, 0.50, 0.75] {
+            let il_125 = measure_insertion_loss_db(p, theta, 125.0);
+            let il_1000 = measure_insertion_loss_db(p, theta, 1000.0);
+            let il_4000 = measure_insertion_loss_db(p, theta, 4000.0);
+            assert!(
+                il_4000 >= il_1000 && il_1000 >= il_125,
+                "expected monotonic HF >= mid >= LF IL at theta={theta}: 125Hz={il_125:.2}, 1k={il_1000:.2}, 4k={il_4000:.2}"
+            );
+        }
+        for &freq in &[125.0_f32, 250.0, 1000.0, 4000.0] {
+            let il_0 = measure_insertion_loss_db(p, 0.0, freq);
+            let il_4 = measure_insertion_loss_db(p, 0.04, freq);
+            let il_50 = measure_insertion_loss_db(p, 0.50, freq);
+            let il_100 = measure_insertion_loss_db(p, 1.0, freq);
+            assert!(
+                il_0 > il_4 && il_4 > il_50 && il_50 > il_100,
+                "expected monotonic IL decrease with opening at {freq}Hz: 0%={il_0:.2}, 4%={il_4:.2}, 50%={il_50:.2}, 100%={il_100:.2}"
+            );
+        }
     }
 }

@@ -1043,6 +1043,7 @@ fn cmd_render_midi(
     midi_path: &Path,
     out_wav: &Path,
     stop_filter: Option<&[String]>,
+    trem_filter: Option<&[String]>,
     pedal_first: bool,
     enable_blower: bool,
     enable_key_action: bool,
@@ -1124,6 +1125,27 @@ fn cmd_render_midi(
                 engine.set_stop(st.id, true);
             }
         }
+    }
+
+    if let Some(tfilters) = trem_filter {
+        let mut t_engaged = Vec::new();
+        for f in tfilters {
+            let fl = f.trim().to_lowercase();
+            if fl.is_empty() {
+                continue;
+            }
+            if let Some(tr) = organ
+                .tremulants
+                .iter()
+                .find(|t| t.name.to_lowercase().contains(&fl) || t.id.to_string() == fl)
+            {
+                engine.set_tremulant(tr.id, true);
+                t_engaged.push(format!("[{}] {}", tr.id, tr.name));
+            } else {
+                eprintln!("Warning: tremulant filter '{f}' matched no tremulant");
+            }
+        }
+        println!("Engaged {} tremulants: {}", t_engaged.len(), t_engaged.join(", "));
     }
 
     // Build sequential MIDI channel -> manual map.
@@ -1262,6 +1284,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         "render-midi" if args.len() >= 5 => {
             let mut stop_filter: Option<Vec<String>> = None;
+            let mut trem_filter: Option<Vec<String>> = None;
             let mut pedal_first = false;
             let mut enable_blower = true;
             let mut enable_key_action = true;
@@ -1269,6 +1292,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             while i < args.len() {
                 if args[i] == "--stops" && i + 1 < args.len() {
                     stop_filter = Some(args[i + 1].split(',').map(|s| s.to_string()).collect());
+                    i += 2;
+                } else if args[i] == "--tremulants" && i + 1 < args.len() {
+                    trem_filter = Some(args[i + 1].split(',').map(|s| s.to_string()).collect());
                     i += 2;
                 } else if args[i] == "--pedal-first" {
                     pedal_first = true;
@@ -1288,6 +1314,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Path::new(&args[3]),
                 Path::new(&args[4]),
                 stop_filter.as_deref(),
+                trem_filter.as_deref(),
                 pedal_first,
                 enable_blower,
                 enable_key_action,
