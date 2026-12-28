@@ -63,6 +63,10 @@ pub struct Voice {
     pub extinction_droop_cents: f32,
     pub extinction_tau_s: f32,
     pub extinction_elapsed_s: f32,
+    /// When true (wet-organ release tail), this voice already captured the swell-box state at
+    /// note-off and bypasses the moving live enclosure so closing shutters never muffles room decay.
+    pub bypass_live_enclosure: bool,
+    pub release_swell_bright_db: f32,
     /// Slow thermal/turbulence pitch wander phase & rate (rad/s), phase-locked across perspectives.
     pub wander_phase: f64,
     pub wander_rate_rad_s: f64,
@@ -125,6 +129,8 @@ impl Default for Voice {
             extinction_droop_cents: 0.0,
             extinction_tau_s: 0.0,
             extinction_elapsed_s: 0.0,
+            bypass_live_enclosure: false,
+            release_swell_bright_db: 0.0,
             wander_phase: 0.0,
             wander_rate_rad_s: 3.0,
             coupling_phase_rad: 0.0,
@@ -200,6 +206,8 @@ impl Voice {
         self.extinction_droop_cents = 0.0;
         self.extinction_tau_s = 0.0;
         self.extinction_elapsed_s = 0.0;
+        self.bypass_live_enclosure = false;
+        self.release_swell_bright_db = 0.0;
         self.wander_phase = wander_phase;
         self.wander_rate_rad_s = wander_rate_rad_s;
         self.coupling_phase_rad = wander_phase;

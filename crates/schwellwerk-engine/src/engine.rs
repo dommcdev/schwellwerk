@@ -20,6 +20,7 @@ use schwellwerk_dsp::cents_to_ratio;
 use schwellwerk_dsp::coupling::{
     CouplingConfig, CouplingNode, is_celeste_rank_name, step_coupling_block,
 };
+use schwellwerk_dsp::direct_diffuse::DirectDiffuseSplitter;
 use schwellwerk_dsp::enclosure::SwellBoxProcessor;
 use schwellwerk_dsp::eq::{MasterEq, MasterEqParams};
 use schwellwerk_dsp::release_align::{ReleaseAlignConfig, align_release_multichannel};
@@ -58,6 +59,9 @@ pub struct EngineConfig {
     pub enable_blower_ambient: bool,
     /// Enable mechanical key-action attack/release noise layers when provided by the ODF.
     pub enable_key_action_noise: bool,
+    /// Enable lightweight Direct/Diffuse separation and release-tail swell isolation on wet
+    /// sample sets so moving swell shutters never muffle already-emitted cathedral reverb.
+    pub enable_wet_direct_diffuse: bool,
     /// Scales wind sag response (`0.0` = rock-solid electric, `1.0` = natural, `2.0` = historic flexible).
     pub wind_strength: f32,
     /// Enable persistent spatial room engine (early reflections + FDN late field).
@@ -104,6 +108,7 @@ impl Default for EngineConfig {
             enable_pipe_coupling: true,
             enable_blower_ambient: true,
             enable_key_action_noise: true,
+            enable_wet_direct_diffuse: true,
             wind_strength: 1.0,
             enable_room_engine: false,
             temperament: Temperament::Original,
@@ -174,6 +179,8 @@ pub struct OrganEngine {
     pipe_voicing: std::collections::HashMap<PipeId, PipeVoicingOverride>,
     /// Per-windchest architectural depth scaling `(dir_scale, dif_scale)` for 3-D division placement.
     wc_depth_scales: Vec<(f32, f32)>,
+    /// Per-windchest zero-latency Direct/Diffuse coherence splitters for wet-sample physics.
+    wc_splitters: Vec<DirectDiffuseSplitter>,
     enclosures: BTreeMap<EnclosureId, SwellBoxProcessor>,
     tremulants: BTreeMap<TremulantId, TremulantState>,
     /// Pre-allocated per-pipe last release timestamp (output frames) for hot-restrike attack selection.
@@ -195,6 +202,8 @@ pub struct OrganEngine {
     /// Reusable per-windchest scratch buffers (zero allocation in `render_block`).
     scratch_l: Vec<f32>,
     scratch_r: Vec<f32>,
+    rel_scratch_l: Vec<f32>,
+    rel_scratch_r: Vec<f32>,
     dir_l: Vec<f32>,
     dir_r: Vec<f32>,
     dif_l: Vec<f32>,
@@ -329,6 +338,10 @@ impl OrganEngine {
             })
             .collect();
 
+        let wc_splitters: Vec<DirectDiffuseSplitter> = (0..organ.windchests.len().max(1))
+            .map(|_| DirectDiffuseSplitter::new(config.sample_rate as f32, 15.0))
+            .collect();
+
         let master_eq = MasterEq::new(config.sample_rate as f64);
 
         let mut engine = Self {
@@ -354,6 +367,7 @@ impl OrganEngine {
             coupling_config: CouplingConfig::default(),
             pipe_voicing,
             wc_depth_scales,
+            wc_splitters,
             enclosures,
             tremulants,
             last_release_frame,
@@ -368,6 +382,8 @@ impl OrganEngine {
             perspective_gains: [1.0; 8],
             scratch_l: vec![0.0; 2048],
             scratch_r: vec![0.0; 2048],
+            rel_scratch_l: vec![0.0; 2048],
+            rel_scratch_r: vec![0.0; 2048],
             dir_l: vec![0.0; 2048],
             dir_r: vec![0.0; 2048],
             dif_l: vec![0.0; 2048],
@@ -1102,6 +1118,38 @@ impl OrganEngine {
                 pipe_family == PipeFamily::Reed,
                 pipe_family == PipeFamily::Percussion,
             );
+            // Wet-organ release-tail swell isolation: capture the windchest's current enclosure
+            // state at note-off so the cathedral reverb tail decays naturally in the nave even
+            // if the organist sweeps the swell pedal immediately after releasing the key!
+            let is_wet_enclosed = self.config.enable_wet_direct_diffuse
+                && self.organ.metadata.acoustics == AcousticsKind::Wet
+                && self
+                    .organ
+                    .windchest(windchest_id)
+                    .is_some_and(|w| !w.enclosures.is_empty());
+            let (rel_swell_gain, rel_swell_bright_db) = if is_wet_enclosed {
+                let mut g = 1.0_f32;
+                let mut b_db = 0.0_f32;
+                if let Some(wc) = self.organ.windchest(windchest_id) {
+                    for &enc_id in &wc.enclosures {
+                        if let Some(enc) = self.enclosures.get(&enc_id) {
+                            let theta = enc.current_position();
+                            if theta < 0.999 {
+                                let open_eff = enc.effective_open_fraction(theta);
+                                let closed_eff = 1.0 - open_eff;
+                                let min_g = enc.params.min_wall_gain;
+                                g *= min_g + (1.0 - min_g) * open_eff;
+                                b_db += (enc.params.wall_hf_isolation_db * 0.45 * closed_eff)
+                                    .clamp(-12.0, 0.0);
+                            }
+                        }
+                    }
+                }
+                (g, b_db)
+            } else {
+                (1.0, 0.0)
+            };
+
             let rel_slot = self.allocate_voice_slot();
             let start_phase = (cue + alignment.offset_frames) as f64;
             self.voices[rel_slot].start_release(
@@ -1117,7 +1165,7 @@ impl OrganEngine {
                 stream,
                 start_phase,
                 base_ratio,
-                gain * staccato_scale * rel_rank_gain,
+                gain * staccato_scale * rel_rank_gain * rel_swell_gain,
                 pan_l,
                 pan_r,
                 xfade_frames,
@@ -1125,6 +1173,8 @@ impl OrganEngine {
                 droop_cents,
                 droop_tau_s,
             );
+            self.voices[rel_slot].bypass_live_enclosure = is_wet_enclosed;
+            self.voices[rel_slot].release_swell_bright_db = rel_swell_bright_db;
         }
     }
 
@@ -1144,6 +1194,8 @@ impl OrganEngine {
         if self.scratch_l.len() < n {
             self.scratch_l.resize(n, 0.0);
             self.scratch_r.resize(n, 0.0);
+            self.rel_scratch_l.resize(n, 0.0);
+            self.rel_scratch_r.resize(n, 0.0);
             self.dir_l.resize(n, 0.0);
             self.dir_r.resize(n, 0.0);
             self.dif_l.resize(n, 0.0);
@@ -1252,6 +1304,19 @@ impl OrganEngine {
 
             self.scratch_l[..n].fill(0.0);
             self.scratch_r[..n].fill(0.0);
+            let wc_has_enclosure = self
+                .organ
+                .windchests
+                .get(wc_idx)
+                .is_some_and(|w| !w.enclosures.is_empty());
+            let isolate_wet_rel = self.config.enable_wet_direct_diffuse
+                && self.organ.metadata.acoustics == AcousticsKind::Wet
+                && wc_has_enclosure
+                && !use_room;
+            if isolate_wet_rel {
+                self.rel_scratch_l[..n].fill(0.0);
+                self.rel_scratch_r[..n].fill(0.0);
+            }
 
             // Pipe-to-pipe mutual acoustic coupling ("Mitnahme") for near-unison flue pipes on
             // this windchest (excludes celeste ranks; gated by `allow_pitch_mod` for wet safety).
@@ -1426,7 +1491,8 @@ impl OrganEngine {
                 };
 
                 let total_amp = wind_amp * wc_trem_amp * persp_g * rv_gain;
-                let total_brightness_db = wind_bright_db + ext_bright_db + rv.brightness_db;
+                let total_brightness_db =
+                    wind_bright_db + ext_bright_db + rv.brightness_db + v.release_swell_bright_db;
 
                 let apply_spatial_pan =
                     use_room || self.organ.metadata.acoustics != AcousticsKind::Wet;
@@ -1436,6 +1502,11 @@ impl OrganEngine {
                 } else {
                     let tau_s = 0.06 + 1.80 * rel_scale * rel_scale;
                     (-1.0 / (tau_s * self.config.sample_rate as f32)).exp()
+                };
+                let (dst_l, dst_r) = if isolate_wet_rel && v.bypass_live_enclosure {
+                    (&mut self.rel_scratch_l[..n], &mut self.rel_scratch_r[..n])
+                } else {
+                    (&mut self.scratch_l[..n], &mut self.scratch_r[..n])
                 };
                 let underrun = v.render_add(
                     &self.samples,
@@ -1447,8 +1518,8 @@ impl OrganEngine {
                     total_brightness_db,
                     rel_decay_mul,
                     apply_spatial_pan,
-                    &mut self.scratch_l[..n],
-                    &mut self.scratch_r[..n],
+                    dst_l,
+                    dst_r,
                 );
                 if underrun {
                     self.metrics.stream_underruns += 1;
@@ -1497,15 +1568,73 @@ impl OrganEngine {
                 }
             } else {
                 if let Some(wc) = self.organ.windchest(wc_id) {
-                    for &enc_id in &wc.enclosures {
-                        if let Some(enc) = self.enclosures.get_mut(&enc_id) {
-                            enc.process_stereo(&mut self.scratch_l[..n], &mut self.scratch_r[..n]);
+                    if isolate_wet_rel
+                        && let Some(splitter) = self.wc_splitters.get_mut(wc_idx)
+                    {
+                        // Direct/Diffuse wet-sample swell processing:
+                        // Filter direct pipe speech fully through the Dal Moro swell box, while
+                        // preserving a natural diffuse cathedral ambience floor around the closed box!
+                        let any_partially_closed = wc.enclosures.iter().any(|eid| {
+                            self.enclosures
+                                .get(eid)
+                                .is_some_and(|e| e.current_position() < 0.999)
+                        });
+                        if any_partially_closed {
+                            splitter.split_stereo(
+                                &self.scratch_l[..n],
+                                &self.scratch_r[..n],
+                                &mut self.dir_l[..n],
+                                &mut self.dir_r[..n],
+                                &mut self.dif_l[..n],
+                                &mut self.dif_r[..n],
+                            );
+                            // Keep a subtle diffuse ambience sheen (~25% un-muffled room glow) while
+                            // routing the full sustain through the Dal Moro swell box so closed reeds
+                            // retain deep HF attenuation without sounding claustrophobic or dry.
+                            let mut dif_sheen = 0.0_f32;
+                            for &enc_id in &wc.enclosures {
+                                if let Some(enc) = self.enclosures.get_mut(&enc_id) {
+                                    let theta = enc.current_position();
+                                    let open_eff = enc.effective_open_fraction(theta);
+                                    let min_g = enc.params.min_wall_gain;
+                                    enc.process_stereo(&mut self.scratch_l[..n], &mut self.scratch_r[..n]);
+                                    dif_sheen = dif_sheen.max(
+                                        0.22 * (1.0 - open_eff) * (min_g + (1.0 - min_g) * open_eff),
+                                    );
+                                }
+                            }
+                            for i in 0..n {
+                                left[i] += self.scratch_l[i] + self.dif_l[i] * dif_sheen + self.rel_scratch_l[i];
+                                right[i] += self.scratch_r[i] + self.dif_r[i] * dif_sheen + self.rel_scratch_r[i];
+                            }
+                        } else {
+                            // Fully open: advance enclosure slews & bit-transparent sum!
+                            for &enc_id in &wc.enclosures {
+                                if let Some(enc) = self.enclosures.get_mut(&enc_id) {
+                                    enc.process_stereo(&mut self.scratch_l[..n], &mut self.scratch_r[..n]);
+                                }
+                            }
+                            for i in 0..n {
+                                left[i] += self.scratch_l[i] + self.rel_scratch_l[i];
+                                right[i] += self.scratch_r[i] + self.rel_scratch_r[i];
+                            }
+                        }
+                    } else {
+                        for &enc_id in &wc.enclosures {
+                            if let Some(enc) = self.enclosures.get_mut(&enc_id) {
+                                enc.process_stereo(&mut self.scratch_l[..n], &mut self.scratch_r[..n]);
+                            }
+                        }
+                        for i in 0..n {
+                            left[i] += self.scratch_l[i];
+                            right[i] += self.scratch_r[i];
                         }
                     }
-                }
-                for i in 0..n {
-                    left[i] += self.scratch_l[i];
-                    right[i] += self.scratch_r[i];
+                } else {
+                    for i in 0..n {
+                        left[i] += self.scratch_l[i];
+                        right[i] += self.scratch_r[i];
+                    }
                 }
             }
         }

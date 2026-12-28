@@ -4,6 +4,7 @@
 //! and lock-free.
 
 pub mod coupling;
+pub mod direct_diffuse;
 pub mod enclosure;
 pub mod eq;
 pub mod release_align;

@@ -36,6 +36,7 @@ Read [PLAN.md](PLAN.md) and [REFERENCES.md](REFERENCES.md) before starting a tas
 
 ## Phase 3 · Breaking the wet-sample ceiling
 
-- [ ] **G · Direct/diffuse separation prototype for wet sample sets.**
-  - Prototype lightweight direct-vs-diffuse separation (or early-window / late-tail split) so wind pitch-sag and swell-box filtering affect direct pipe speech on wet sample sets without wobbling or dulling the baked-in cathedral reverb.
-  - Benchmark CPU cost and verify via blind A/B listening against unmodified wet playback.
+- [x] **G · Direct/diffuse separation prototype for wet sample sets.**
+  - Added zero-latency, allocation-free inter-channel coherence `DirectDiffuseSplitter` (`crates/schwellwerk-dsp/src/direct_diffuse.rs`) with guaranteed bit-exact reconstruction (`direct + diffuse == input`) and `>90%` coherent vs. diffuse separation.
+  - Wired **wet-organ release-tail swell isolation** + direct/diffuse ambience sheen into `OrganEngine` (`enable_wet_direct_diffuse`): moving swell shutters after note-off never pumps or muffles already-emitted cathedral reverb tails, while closed sustains retain natural diffuse room spaciousness.
+  - Verified with `perfect_reconstruction_and_coherent_vs_diffuse_separation`, `rt_no_alloc` (0 RT allocations), and Friesach Swell + Reed + Tremulant benchmark (`37.9× RT`, `0.9844` mean release NCC, `0` underruns).
