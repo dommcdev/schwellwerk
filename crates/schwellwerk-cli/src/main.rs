@@ -1044,6 +1044,8 @@ fn cmd_render_midi(
     out_wav: &Path,
     stop_filter: Option<&[String]>,
     pedal_first: bool,
+    enable_blower: bool,
+    enable_key_action: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
     let (organ, _) = import_organ(odf_path)?;
@@ -1063,14 +1065,19 @@ fn cmd_render_midi(
             sample_rate: sr,
             sync_streaming: true,
             enable_wind_model: true,
+            enable_blower_ambient: enable_blower,
+            enable_key_action_noise: enable_key_action,
             ..Default::default()
         },
     );
 
     if let Some(filters) = stop_filter {
-        // Disengage all first, then engage matching stops (by numeric ID or substring).
+        // Disengage all musical stops first (leaving KeyAction utility layers untouched),
+        // then engage matching stops (by numeric ID or substring).
         for st in &organ.stops {
-            engine.set_stop(st.id, false);
+            if st.kind == schwellwerk_core::StopKind::Musical {
+                engine.set_stop(st.id, false);
+            }
         }
         let mut engaged = Vec::new();
         for f in filters {
@@ -1088,7 +1095,7 @@ fn cmd_render_midi(
             if let Some(st) = organ
                 .stops
                 .iter()
-                .find(|s| s.name.to_lowercase().contains(&fl))
+                .find(|s| s.kind == schwellwerk_core::StopKind::Musical && s.name.to_lowercase().contains(&fl))
             {
                 engine.set_stop(st.id, true);
                 engaged.push(format!("[{}] {}", st.id, st.name));
@@ -1097,13 +1104,21 @@ fn cmd_render_midi(
             }
         }
         println!("Engaged {} stops: {}", engaged.len(), engaged.join(", "));
-    } else if !organ.stops.iter().any(|s| s.default_engaged) {
+    } else if !organ
+        .stops
+        .iter()
+        .any(|s| s.kind == schwellwerk_core::StopKind::Musical && s.default_engaged)
+    {
         // Engage a balanced default registration if none are engaged by default.
         for m in &organ.manuals {
             for st in organ
                 .stops
                 .iter()
-                .filter(|s| s.manual_id == m.id && !s.mappings.is_empty())
+                .filter(|s| {
+                    s.kind == schwellwerk_core::StopKind::Musical
+                        && s.manual_id == m.id
+                        && !s.mappings.is_empty()
+                })
                 .take(3)
             {
                 engine.set_stop(st.id, true);
@@ -1248,6 +1263,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "render-midi" if args.len() >= 5 => {
             let mut stop_filter: Option<Vec<String>> = None;
             let mut pedal_first = false;
+            let mut enable_blower = true;
+            let mut enable_key_action = true;
             let mut i = 5;
             while i < args.len() {
                 if args[i] == "--stops" && i + 1 < args.len() {
@@ -1255,6 +1272,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     i += 2;
                 } else if args[i] == "--pedal-first" {
                     pedal_first = true;
+                    i += 1;
+                } else if args[i] == "--no-blower" {
+                    enable_blower = false;
+                    i += 1;
+                } else if args[i] == "--no-key-action" {
+                    enable_key_action = false;
                     i += 1;
                 } else {
                     i += 1;
@@ -1266,6 +1289,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Path::new(&args[4]),
                 stop_filter.as_deref(),
                 pedal_first,
+                enable_blower,
+                enable_key_action,
             )
         }
         "ab-kit" if args.len() >= 4 => {

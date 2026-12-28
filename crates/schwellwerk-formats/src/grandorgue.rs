@@ -13,8 +13,8 @@ use crate::hauptwerk::{HauptwerkError, ImportReport};
 use schwellwerk_core::{
     AcousticsKind, CombinationDefinition, CouplerDefinition, CouplerKind, EnclosureDefinition,
     ManualDefinition, OrganDefinition, PipeDefinition, PipeFamily, PipeId, RankDefinition,
-    SampleRef, StopDefinition, StopRankMapping, TremulantDefinition, TremulantKind, VoicingParams,
-    WindchestDefinition,
+    SampleRef, StopDefinition, StopKind, StopRankMapping, TremulantDefinition, TremulantKind,
+    UtilityNoiseDefinition, UtilityNoiseKind, VoicingParams, WindchestDefinition,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -452,12 +452,75 @@ pub fn import_grandorgue_organ(
             let stop_name = get_str(ssec, "Name")
                 .unwrap_or(&format!("Stop {sid}"))
                 .to_owned();
-            // Skip hidden 1-pipe mechanical noise helper stops (e.g. coupler clack noise).
+            // Handle hidden 1-pipe utility stops: import continuous Blower & Ambient layers
+            // cleanly into `organ.utility_noises`, while skipping mechanical stop-draw clacks.
             let n_logical_pipes = get_u32(ssec, "NumberOfLogicalPipes", 0);
             let s_ranks = get_u32(ssec, "NumberOfRanks", 0);
+            let lower_name = stop_name.to_ascii_lowercase();
             if !displayed && s_ranks == 0 && n_logical_pipes <= 1 {
+                let raw_pipe = get_str(ssec, "Pipe001").unwrap_or("");
+                let lower_pipe = raw_pipe.to_ascii_lowercase();
+                let utility_kind = if lower_name.contains("blower") || lower_pipe.contains("blower") {
+                    Some(UtilityNoiseKind::Blower)
+                } else if lower_name.contains("ambient") || lower_pipe.contains("ambient") {
+                    Some(UtilityNoiseKind::Ambient)
+                } else {
+                    None
+                };
+                if let Some(ukind) = utility_kind
+                    && n_logical_pipes == 1
+                    && !raw_pipe.is_empty()
+                    && !raw_pipe.eq_ignore_ascii_case("DUMMY")
+                {
+                    let rid = next_rank_id;
+                    next_rank_id += 1;
+                    let wc_id = get_u32(ssec, "WindchestGroup", 1).max(1) as u16;
+                    let mut voicing = parse_voicing(ssec, "");
+                    voicing.accepts_retuning = false;
+                    let pipes = parse_pipes_from_section(
+                        ssec,
+                        base_dir,
+                        rid,
+                        60,
+                        1,
+                        &mut pending_refs,
+                        &mut report,
+                    );
+                    let pipe_id = PipeId { rank: rid, index: 0 };
+                    organ.ranks.push(RankDefinition {
+                        id: rid,
+                        name: stop_name.clone(),
+                        first_midi_note: 60,
+                        windchest_id: wc_id,
+                        voicing,
+                        pipe_family: PipeFamily::Percussion,
+                        pipes,
+                    });
+                    report.ranks_imported += 1;
+                    // Check linked [Switch###] DefaultToEngaged if present (Friesach convention).
+                    let sw_id = get_u32(ssec, "Switch001", 0);
+                    let default_enabled = if sw_id > 0 {
+                        sections
+                            .get(&format!("switch{sw_id:03}"))
+                            .map(|sw| get_bool(sw, "DefaultToEngaged", true))
+                            .unwrap_or(true)
+                    } else {
+                        get_bool(ssec, "DefaultToEngaged", true)
+                    };
+                    organ.utility_noises.push(UtilityNoiseDefinition {
+                        kind: ukind,
+                        name: stop_name,
+                        pipe_id,
+                        default_enabled,
+                    });
+                }
                 continue;
             }
+            let stop_kind = if !displayed && lower_name.contains("key action") {
+                StopKind::KeyAction
+            } else {
+                StopKind::Musical
+            };
 
             let mut mappings = Vec::new();
             if s_ranks > 0 {
@@ -539,12 +602,15 @@ pub fn import_grandorgue_organ(
                     id: sid,
                     name: stop_name,
                     manual_id,
+                    kind: stop_kind,
                     default_engaged: get_bool(ssec, "DefaultToEngaged", false),
                     store_in_divisional: get_bool(ssec, "StoreInDivisional", true),
                     store_in_general: get_bool(ssec, "StoreInGeneral", true),
                     mappings,
                 });
-                report.stops_imported += 1;
+                if stop_kind == StopKind::Musical {
+                    report.stops_imported += 1;
+                }
             }
         }
 
@@ -783,5 +849,99 @@ StopNumber002=002
         );
         assert_eq!(organ.combinations[0].name, "Pleno");
         assert_eq!(organ.combinations[0].stops, vec![(1, true), (2, true)]);
+    }
+
+    #[test]
+    fn imports_blower_ambient_and_key_action_utility_layers_separately() {
+        let dir = std::env::temp_dir().join("sw_go_util_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let odf_path = dir.join("UtilOrgan.organ");
+        let odf = r#"
+[Organ]
+ChurchName=Utility Test Organ
+NumberOfManuals=1
+HasPedals=N
+NumberOfWindchestGroups=1
+NumberOfRanks=1
+
+[WindchestGroup001]
+Name=Main
+
+[Switch001]
+Name=Blower
+DefaultToEngaged=Y
+
+[Switch002]
+Name=Ambient
+DefaultToEngaged=N
+
+[Rank001]
+Name=Principal 8'
+NumberOfLogicalPipes=2
+FirstMidiNoteNumber=60
+WindchestGroup=1
+Pipe001=p1.wav
+Pipe002=p2.wav
+
+[Manual001]
+Name=Hauptwerk
+NumberOfLogicalKeys=2
+FirstAccessibleKeyLogicalKeyNumber=1
+FirstAccessibleKeyMIDINoteNumber=60
+NumberOfAccessibleKeys=2
+NumberOfStops=4
+Stop001=001
+Stop002=002
+Stop003=003
+Stop004=004
+
+[Stop001]
+Name=Principal 8'
+NumberOfRanks=1
+Rank001=001
+
+[Stop002]
+Name=Key action Manual 1 Attack
+Displayed=N
+DefaultToEngaged=Y
+NumberOfLogicalPipes=2
+NumberOfAccessiblePipes=2
+WindchestGroup=1
+Percussive=Y
+Pipe001=ka1.wav
+Pipe002=ka2.wav
+
+[Stop003]
+Name=Stop attack noise Blower
+Displayed=N
+Switch001=001
+NumberOfLogicalPipes=1
+NumberOfAccessiblePipes=1
+WindchestGroup=1
+Pipe001=Noises\Blower.wav
+
+[Stop004]
+Name=Stop attack noise Ambient noise
+Displayed=N
+Switch001=002
+NumberOfLogicalPipes=1
+NumberOfAccessiblePipes=1
+WindchestGroup=1
+Pipe001=Noises\Ambient.wav
+"#;
+        std::fs::write(&odf_path, odf).unwrap();
+        let (organ, report) = import_grandorgue_organ(&odf_path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Only 1 musical stop counted in report; KeyAction tagged separately; Blower + Ambient in utility_noises.
+        assert_eq!(report.stops_imported, 1);
+        assert_eq!(organ.stops.len(), 2);
+        assert_eq!(organ.stops[0].kind, StopKind::Musical);
+        assert_eq!(organ.stops[1].kind, StopKind::KeyAction);
+        assert_eq!(organ.utility_noises.len(), 2);
+        assert_eq!(organ.utility_noises[0].kind, UtilityNoiseKind::Blower);
+        assert!(organ.utility_noises[0].default_enabled);
+        assert_eq!(organ.utility_noises[1].kind, UtilityNoiseKind::Ambient);
+        assert!(!organ.utility_noises[1].default_enabled);
     }
 }

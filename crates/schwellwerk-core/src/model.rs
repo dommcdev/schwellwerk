@@ -347,11 +347,39 @@ pub struct StopRankMapping {
     pub first_key_index: u16,
 }
 
+/// Classification of a stop so hidden mechanical/utility layers stay decoupled from
+/// musical registration, stop counts, and General Cancel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum StopKind {
+    /// Normal musical speaking stop drawn by the organist.
+    #[default]
+    Musical,
+    /// Hidden per-key mechanical action noise (e.g., GrandOrgue `Key action ... Attack/Release`).
+    KeyAction,
+}
+
+/// Continuous utility noise layer (motor blower or ambient church room tone).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UtilityNoiseKind {
+    Blower,
+    Ambient,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UtilityNoiseDefinition {
+    pub kind: UtilityNoiseKind,
+    pub name: String,
+    pub pipe_id: PipeId,
+    pub default_enabled: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StopDefinition {
     pub id: StopId,
     pub name: String,
     pub manual_id: ManualId,
+    #[serde(default)]
+    pub kind: StopKind,
     pub default_engaged: bool,
     pub store_in_divisional: bool,
     pub store_in_general: bool,
@@ -510,6 +538,10 @@ pub struct OrganDefinition {
     pub couplers: Vec<CouplerDefinition>,
     #[serde(default)]
     pub combinations: Vec<CombinationDefinition>,
+    /// Continuous utility noise layers (blower motor, room ambience) controlled
+    /// independently of musical stop registration.
+    #[serde(default)]
+    pub utility_noises: Vec<UtilityNoiseDefinition>,
 }
 
 impl OrganDefinition {

@@ -571,6 +571,20 @@ fn acoustics_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
         .on_toggle(move |s: &mut AppState| s.set_pipe_coupling_enabled(!coupling_on))
         .build(k);
 
+    let blower_on = s.config.blower_ambient_enabled;
+    let blower_ctrl = Switch::new(blower_on)
+        .label("Blower & room ambience")
+        .hide_label()
+        .on_toggle(move |s: &mut AppState| s.set_blower_ambient_enabled(!blower_on))
+        .build(k);
+
+    let key_action_on = s.config.key_action_noise_enabled;
+    let key_action_ctrl = Switch::new(key_action_on)
+        .label("Mechanical key action")
+        .hide_label()
+        .on_toggle(move |s: &mut AppState| s.set_key_action_noise_enabled(!key_action_on))
+        .build(k);
+
     let nat_var = s.config.natural_variation;
     let nat_ctrl = row()
         .gap(8.0)
@@ -816,6 +830,20 @@ fn acoustics_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
                             "Nearby unison flue pipes gently pull together acoustically while keeping celeste beats intact.",
                             coupling_ctrl,
                             "pipe coupling synchronization mitnahme unison chorus blending",
+                        ),
+                        r_sub(
+                            k,
+                            "Blower & room ambience",
+                            "Play the organ's recorded wind blower and church room tone when included in the sample set.",
+                            blower_ctrl,
+                            "blower motor ambient room noise wind utility layer",
+                        ),
+                        r_sub(
+                            k,
+                            "Mechanical key action",
+                            "Play recorded key-press and key-release tracker action sounds when included in the sample set.",
+                            key_action_ctrl,
+                            "key action tracker mechanical click attack release noise",
                         ),
                         r_sub(
                             k,

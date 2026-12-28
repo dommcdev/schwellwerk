@@ -97,6 +97,7 @@ fn build_synthetic_organ(atk_path: &std::path::Path, rel_path: &std::path::Path)
         id: 1,
         name: "Principal 8'".into(),
         manual_id: 1,
+        kind: schwellwerk_core::StopKind::Musical,
         default_engaged: true,
         store_in_divisional: true,
         store_in_general: true,

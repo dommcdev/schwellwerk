@@ -19,9 +19,10 @@ Read [PLAN.md](PLAN.md) and [REFERENCES.md](REFERENCES.md) before starting a tas
 
 ## Phase 2 · Format & sample-set fidelity
 
-- [ ] **D · GrandOrgue utility layers & voicing gain parity.**
-  - Import Friesach's `Blower`, `Ambient`, and `Key action Attack/Release` noise layers cleanly in `schwellwerk-formats/src/grandorgue.rs` with independent console/settings toggles so users can hear authentic blower and key-action sound without breaking stop counts.
-  - Audit `AmplitudeLevel` and `Gain` math in `grandorgue.rs` against `~/dev/external/grandorgue` to explain and fix the `+1.1 dB` bass difference measured on Friesach (`20–120 Hz: -5.6 dB` vs GO `-6.7 dB`).
+- [x] **D · GrandOrgue utility layers & voicing gain parity.**
+  - Imported continuous `Blower` and `Ambient` utility noise layers into `OrganDefinition::utility_noises` and classified hidden `Key action ...` stops as `StopKind::KeyAction` (preserved across General Cancel & combinations, hidden from musical stop counts/UI, and controlled independently via `Blower & room ambience` and `Mechanical key action` toggles in `EngineConfig`, `realtime.rs`, CLI, and Settings UI).
+  - Verified against GrandOrgue C++ (`GOPipeConfigNode`, `GOSoundingPipe`, `GOSoundProviderWave`) and loudness-matched Friesach prelude comparison: `20–120 Hz` now matches GrandOrgue within `0.03 dB` (`-4.86 dB` vs `-4.89 dB`) and `22–23.5 s` blower/ambient tail matches within `0.3 dB` (`-57.0 dBFS` vs `-57.3 dBFS`).
+  - Excluded silent sustain tails (`BlankLoop.wav` in `Key action ... Release`) from release-alignment NCC telemetry so `mean_release_ncc` accurately reflects musical pipe seams.
 
 - [ ] **E · Swell-box, Reed, and Tremulant Friesach A/B benchmark.**
   - Render a second matched Friesach comparison pair using Schwellwerk division stops (e.g., `SW Principal 8'`, `SW Trompete harmonique 8'`, `SW Hautbois 8'`) with a full swell-pedal sweep and `Tremulant 2 Man`, comparing GrandOrgue vs. Schwellwerk by ear and spectrum.

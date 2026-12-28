@@ -1304,6 +1304,22 @@ impl AppState {
         self.save_config();
     }
 
+    pub fn set_blower_ambient_enabled(&mut self, enabled: bool) {
+        self.config.blower_ambient_enabled = enabled;
+        if let Some(sess) = &self.session {
+            sess.controller.set_blower_ambient_enabled(enabled);
+        }
+        self.save_config();
+    }
+
+    pub fn set_key_action_noise_enabled(&mut self, enabled: bool) {
+        self.config.key_action_noise_enabled = enabled;
+        if let Some(sess) = &self.session {
+            sess.controller.set_key_action_noise_enabled(enabled);
+        }
+        self.save_config();
+    }
+
     pub fn set_master_eq(&mut self, params: MasterEqParams, persist: bool) {
         self.config.eq_low_db = params.low_db.clamp(-12.0, 12.0);
         self.config.eq_mid_db = params.mid_db.clamp(-12.0, 12.0);
@@ -1868,6 +1884,8 @@ fn load_organ_worker(path: &Path, cfg: &AppConfig) -> Result<LoadedOrganResult, 
             enable_wind_model: cfg.wind_enabled,
             allow_wet_wind_pitch_mod: cfg.allow_wet_wind_pitch_mod,
             enable_pipe_coupling: cfg.pipe_coupling_enabled,
+            enable_blower_ambient: cfg.blower_ambient_enabled,
+            enable_key_action_noise: cfg.key_action_noise_enabled,
             wind_strength: cfg.wind_strength,
             enable_room_engine: cfg.room_preset != 0,
             temperament: cfg.temperament_enum(),
@@ -1911,11 +1929,15 @@ fn load_organ_worker(path: &Path, cfg: &AppConfig) -> Result<LoadedOrganResult, 
             .map(|s| s.to_owned());
     }
 
-    let any_engaged = organ.stops.iter().any(|s| s.default_engaged);
+    let any_engaged = organ
+        .stops
+        .iter()
+        .any(|s| s.kind == schwellwerk_core::StopKind::Musical && s.default_engaged);
     if !any_engaged
         && let Some(stop) = organ.stops.iter().find(|s| {
             let l = s.name.to_lowercase();
-            s.manual_id == 1
+            s.kind == schwellwerk_core::StopKind::Musical
+                && s.manual_id == 1
                 && !s.mappings.is_empty()
                 && (l.contains("principal") || l.contains("prinzipal") || l.contains("fl"))
         })

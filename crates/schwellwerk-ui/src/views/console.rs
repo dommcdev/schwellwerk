@@ -467,7 +467,11 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         let stops: Vec<_> = organ
             .stops
             .iter()
-            .filter(|st| st.manual_id == mid && !st.mappings.is_empty())
+            .filter(|st| {
+                st.kind == schwellwerk_core::StopKind::Musical
+                    && st.manual_id == mid
+                    && !st.mappings.is_empty()
+            })
             .collect();
         let couplers: Vec<_> = organ
             .couplers

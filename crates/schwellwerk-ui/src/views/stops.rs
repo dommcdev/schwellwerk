@@ -365,7 +365,11 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         for st in organ
             .stops
             .iter()
-            .filter(|st| st.manual_id == mid && !st.mappings.is_empty())
+            .filter(|st| {
+                st.kind == schwellwerk_core::StopKind::Musical
+                    && st.manual_id == mid
+                    && !st.mappings.is_empty()
+            })
         {
             let sid = st.id;
             let on = s.is_stop_on(sid);

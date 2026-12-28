@@ -133,7 +133,11 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 text(format!(
                     "{} manuals · {} stops · {} ranks · {} pipes · {} combinations",
                     organ.manuals.len(),
-                    organ.stops.len(),
+                    organ
+                        .stops
+                        .iter()
+                        .filter(|s| s.kind == schwellwerk_core::StopKind::Musical)
+                        .count(),
                     organ.ranks.len(),
                     organ.ranks.iter().map(|r| r.pipes.len()).sum::<usize>(),
                     organ.combinations.len(),

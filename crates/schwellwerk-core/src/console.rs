@@ -317,8 +317,32 @@ impl ConsoleState {
 
     /// Clear all hand-drawn stops (general cancel).
     pub fn general_cancel(&mut self, organ: &OrganDefinition) -> Vec<ConsoleAction> {
-        self.stops_engaged.clear();
+        // Preserve hidden mechanical KeyAction utility stops across General Cancel.
+        self.stops_engaged.retain(|sid| {
+            organ
+                .stop(*sid)
+                .is_some_and(|s| s.kind == crate::StopKind::KeyAction)
+        });
         self.couplers_engaged.clear();
+        self.reconcile_pipes(organ)
+    }
+
+    /// Enable or disable all hidden mechanical `KeyAction` utility stops independently of
+    /// musical registration.
+    pub fn set_key_action_noise_enabled(
+        &mut self,
+        organ: &OrganDefinition,
+        enabled: bool,
+    ) -> Vec<ConsoleAction> {
+        for st in &organ.stops {
+            if st.kind == crate::StopKind::KeyAction {
+                if enabled {
+                    self.stops_engaged.insert(st.id);
+                } else {
+                    self.stops_engaged.remove(&st.id);
+                }
+            }
+        }
         self.reconcile_pipes(organ)
     }
 
@@ -332,6 +356,12 @@ impl ConsoleState {
             return self.general_cancel(organ);
         }
         for &(sid, on) in &combo.stops {
+            if organ
+                .stop(sid)
+                .is_some_and(|s| s.kind == crate::StopKind::KeyAction)
+            {
+                continue;
+            }
             if on {
                 self.stops_engaged.insert(sid);
             } else {
@@ -375,6 +405,7 @@ impl ConsoleState {
             stops: organ
                 .stops
                 .iter()
+                .filter(|s| s.kind == crate::StopKind::Musical)
                 .map(|s| (s.id, self.stops_engaged.contains(&s.id)))
                 .collect(),
             couplers: organ
@@ -400,7 +431,11 @@ impl ConsoleState {
             stops: organ
                 .stops
                 .iter()
-                .filter(|s| s.manual_id == manual_id && s.store_in_divisional)
+                .filter(|s| {
+                    s.kind == crate::StopKind::Musical
+                        && s.manual_id == manual_id
+                        && s.store_in_divisional
+                })
                 .map(|s| (s.id, self.stops_engaged.contains(&s.id)))
                 .collect(),
             couplers: organ
@@ -711,6 +746,7 @@ mod tests {
                     id: 1,
                     name: "Great Principal 8'".into(),
                     manual_id: 1,
+                    kind: crate::StopKind::Musical,
                     default_engaged: true,
                     store_in_divisional: true,
                     store_in_general: true,
@@ -725,6 +761,7 @@ mod tests {
                     id: 2,
                     name: "Swell Borrowed 8'".into(),
                     manual_id: 2,
+                    kind: crate::StopKind::Musical,
                     default_engaged: true,
                     store_in_divisional: true,
                     store_in_general: true,
@@ -795,6 +832,7 @@ mod tests {
                 },
             ],
             combinations: Vec::new(),
+            utility_noises: Vec::new(),
         }
     }
 

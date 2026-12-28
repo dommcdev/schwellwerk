@@ -54,6 +54,10 @@ pub struct EngineConfig {
     /// Enable Adler-style pipe-to-pipe mutual acoustic coupling between near-unison flue pipes
     /// on the same windchest (excludes celeste ranks; gated off on wet sets unless allowed).
     pub enable_pipe_coupling: bool,
+    /// Enable continuous blower motor & room ambience utility layers when provided by the ODF.
+    pub enable_blower_ambient: bool,
+    /// Enable mechanical key-action attack/release noise layers when provided by the ODF.
+    pub enable_key_action_noise: bool,
     /// Scales wind sag response (`0.0` = rock-solid electric, `1.0` = natural, `2.0` = historic flexible).
     pub wind_strength: f32,
     /// Enable persistent spatial room engine (early reflections + FDN late field).
@@ -98,6 +102,8 @@ impl Default for EngineConfig {
             enable_wind_model: true,
             allow_wet_wind_pitch_mod: false,
             enable_pipe_coupling: true,
+            enable_blower_ambient: true,
+            enable_key_action_noise: true,
             wind_strength: 1.0,
             enable_room_engine: false,
             temperament: Temperament::Original,
@@ -325,7 +331,7 @@ impl OrganEngine {
 
         let master_eq = MasterEq::new(config.sample_rate as f64);
 
-        Self {
+        let mut engine = Self {
             organ,
             console,
             samples,
@@ -370,7 +376,47 @@ impl OrganEngine {
             room_dir_r: vec![0.0; 2048],
             room_dif_l: vec![0.0; 2048],
             room_dif_r: vec![0.0; 2048],
+        };
+        if !engine.config.enable_key_action_noise {
+            engine.set_key_action_noise_enabled(false);
         }
+        if engine.config.enable_blower_ambient {
+            engine.set_blower_ambient_enabled(true);
+        }
+        engine
+    }
+
+    /// Enable or disable continuous blower & room ambience utility layers (RT-safe, zero alloc).
+    pub fn set_blower_ambient_enabled(&mut self, enabled: bool) {
+        self.config.enable_blower_ambient = enabled;
+        let mut pipe_ids = [PipeId { rank: 0, index: 0 }; 16];
+        let mut count = 0usize;
+        for u in &self.organ.utility_noises {
+            if count < 16 && (!enabled || u.default_enabled) {
+                pipe_ids[count] = u.pipe_id;
+                count += 1;
+            }
+        }
+        for &pid in &pipe_ids[..count] {
+            let already_on = self
+                .voices
+                .iter()
+                .any(|v| v.active && v.kind == VoiceKind::Sustain && v.pipe_id == pid && v.fade_len == 0);
+            if enabled && !already_on {
+                self.trigger_pipe_on(pid, 100);
+            } else if !enabled && already_on {
+                self.trigger_pipe_off(pid);
+            }
+        }
+    }
+
+    /// Enable or disable mechanical key-action attack/release utility stops.
+    pub fn set_key_action_noise_enabled(&mut self, enabled: bool) {
+        self.config.enable_key_action_noise = enabled;
+        let actions = self
+            .console
+            .set_key_action_noise_enabled(&self.organ, enabled);
+        self.apply_actions(&actions);
     }
 
     pub fn set_stop(&mut self, stop: StopId, engaged: bool) {
@@ -547,13 +593,21 @@ impl OrganEngine {
         self.apply_actions(&actions);
     }
 
-    /// Allocation-free RT-safe panic: smoothly fades out all active voices without
+    /// Allocation-free RT-safe panic: smoothly fades out all active musical voices without
     /// touching `self.console` (used by the live audio thread where `ConsoleRouter` owns console state).
     pub fn all_notes_off_voices(&mut self) {
         let fade = ((0.020 * self.config.sample_rate as f32) as usize).max(64);
         for v in &mut self.voices {
             if v.active && (v.fade_len == 0 || v.fade_in) {
-                v.begin_fade_out(fade, 0.5);
+                let is_utility = self.config.enable_blower_ambient
+                    && self
+                        .organ
+                        .utility_noises
+                        .iter()
+                        .any(|u| u.pipe_id == v.pipe_id);
+                if !is_utility {
+                    v.begin_fade_out(fade, 0.5);
+                }
             }
         }
     }
@@ -982,13 +1036,18 @@ impl OrganEngine {
             let ch = release.channels.max(1) as usize;
             let rel_slice = release.resident_slice_from(cue);
 
-            let alignment = if valid_tail >= 16 && ch >= 2 {
-                align_release_multichannel(
+            let tail_energy: f32 = tail_buf[..valid_tail * 2].iter().map(|s| s * s).sum();
+            let alignment = if valid_tail >= 16 && ch >= 2 && tail_energy > 1e-8 {
+                let a = align_release_multichannel(
                     &tail_buf[..valid_tail * 2],
                     rel_slice,
                     2,
                     ReleaseAlignConfig::default(),
-                )
+                );
+                self.metrics.total_releases_aligned += 1;
+                self.metrics.sum_release_ncc += a.correlation as f64;
+                self.metrics.min_release_ncc = self.metrics.min_release_ncc.min(a.correlation);
+                a
             } else {
                 schwellwerk_dsp::release_align::ReleaseAlignment {
                     offset_frames: 0,
@@ -997,10 +1056,6 @@ impl OrganEngine {
                     linear_fade_blend: 0.0,
                 }
             };
-
-            self.metrics.total_releases_aligned += 1;
-            self.metrics.sum_release_ncc += alignment.correlation as f64;
-            self.metrics.min_release_ncc = self.metrics.min_release_ncc.min(alignment.correlation);
 
             let xfade_ms = release
                 .release_crossfade_ms

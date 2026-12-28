@@ -55,6 +55,7 @@ pub enum AudioCommand {
     SetWindStrength(f32),
     SetAllowWetWindPitchMod(bool),
     SetPipeCouplingEnabled(bool),
+    SetBlowerAmbientEnabled(bool),
     SetRoomPreset(u8),
     SetRoomControls(RoomControls), // 0 = Off, 1 = St. Jakobus, 2 = Romantic Cathedral
     SetTemperament(Temperament),
@@ -603,6 +604,20 @@ impl OrganController {
     pub fn set_pipe_coupling_enabled(&self, enabled: bool) {
         if let Ok(mut g) = self.router.lock() {
             let _ = g.cmd_tx.push(AudioCommand::SetPipeCouplingEnabled(enabled));
+        }
+    }
+
+    pub fn set_blower_ambient_enabled(&self, enabled: bool) {
+        if let Ok(mut g) = self.router.lock() {
+            let _ = g.cmd_tx.push(AudioCommand::SetBlowerAmbientEnabled(enabled));
+        }
+    }
+
+    pub fn set_key_action_noise_enabled(&self, enabled: bool) {
+        if let Ok(mut g) = self.router.lock() {
+            let r = &mut *g;
+            let actions = r.console.set_key_action_noise_enabled(&r.organ, enabled);
+            r.push_actions(&actions);
         }
     }
 
@@ -1279,6 +1294,9 @@ impl LiveAudioSession {
                             }
                             AudioCommand::SetPipeCouplingEnabled(on) => {
                                 engine.config.enable_pipe_coupling = on;
+                            }
+                            AudioCommand::SetBlowerAmbientEnabled(on) => {
+                                engine.set_blower_ambient_enabled(on);
                             }
                             AudioCommand::SetRoomPreset(idx) => {
                                 engine.select_room_preset(idx);
