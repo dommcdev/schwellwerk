@@ -24,7 +24,8 @@ use schwellwerk_formats::wav::{
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -35,6 +36,74 @@ pub enum SampleBankError {
         #[source]
         source: WavError,
     },
+    #[error("organ loading cancelled")]
+    Cancelled,
+}
+
+/// Thread-safe progress & cancellation handle for asynchronous organ loading.
+#[derive(Debug, Default)]
+pub struct LoadProgress {
+    completed: AtomicUsize,
+    total: AtomicUsize,
+    cancelled: AtomicBool,
+    stage: Mutex<String>,
+}
+
+impl LoadProgress {
+    pub fn new(initial_stage: impl Into<String>) -> Arc<Self> {
+        Arc::new(Self {
+            completed: AtomicUsize::new(0),
+            total: AtomicUsize::new(0),
+            cancelled: AtomicBool::new(false),
+            stage: Mutex::new(initial_stage.into()),
+        })
+    }
+
+    pub fn set_stage(&self, stage: impl Into<String>) {
+        if let Ok(mut g) = self.stage.lock() {
+            *g = stage.into();
+        }
+    }
+
+    pub fn stage(&self) -> String {
+        self.stage
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_total(&self, total: usize) {
+        self.completed.store(0, Ordering::Relaxed);
+        self.total.store(total, Ordering::Release);
+    }
+
+    pub fn inc_completed(&self) {
+        self.completed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn counts(&self) -> (usize, usize) {
+        let total = self.total.load(Ordering::Acquire);
+        let done = self.completed.load(Ordering::Relaxed).min(total);
+        (done, total)
+    }
+
+    /// Returns `Some(0.0..=1.0)` when a determinate total is known, or `None` for indeterminate phases.
+    pub fn fraction(&self) -> Option<f32> {
+        let (done, total) = self.counts();
+        if total == 0 {
+            None
+        } else {
+            Some((done as f32 / total as f32).clamp(0.0, 1.0))
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
 }
 
 /// Compact `Copy` handle into `SampleBank::samples` — zero atomic refcounting on RT thread.
@@ -436,6 +505,16 @@ impl SampleBank {
     /// in parallel across CPU cores with single-open header+prefix reads while
     /// preserving 100% deterministic `SampleId` assignment.
     pub fn load_all_ranks(&mut self, organ: &OrganDefinition) -> Result<usize, SampleBankError> {
+        self.load_all_ranks_with_progress(organ, None)
+    }
+
+    /// Load all ranks in the organ while reporting per-sample progress and honouring
+    /// cooperative cancellation via `LoadProgress`.
+    pub fn load_all_ranks_with_progress(
+        &mut self,
+        organ: &OrganDefinition,
+        progress: Option<&LoadProgress>,
+    ) -> Result<usize, SampleBankError> {
         // 1. Collect all unloaded physical pipes and their sample jobs in deterministic order.
         struct PipePlan {
             pipe_id: PipeId,
@@ -516,6 +595,13 @@ impl SampleBank {
         if jobs.is_empty() {
             return Ok(0);
         }
+        if let Some(p) = progress {
+            if p.is_cancelled() {
+                return Err(SampleBankError::Cancelled);
+            }
+            p.set_total(jobs.len());
+            p.set_stage("Loading pipes…");
+        }
 
         // 2. Decode all samples in parallel across worker threads (zero external deps).
         let base_id = self.samples.len() as u32;
@@ -529,19 +615,25 @@ impl SampleBank {
         let mut results: Vec<Option<Result<LoadedSample, SampleBankError>>> =
             (0..jobs.len()).map(|_| None).collect();
 
-        let next_idx = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|scope| {
-            // Partition results mutably via chunks or collect per-thread vecs to avoid unsafe.
             let chunk_size = jobs.len().div_ceil(num_threads);
             let mut handles = Vec::with_capacity(num_threads);
-            let _ = &next_idx;
             for (t_idx, res_chunk) in results.chunks_mut(chunk_size).enumerate() {
                 let start = t_idx * chunk_size;
                 let jobs_slice = &jobs[start..start + res_chunk.len()];
                 handles.push(scope.spawn(move || {
                     for (local_i, &(sref, is_release)) in jobs_slice.iter().enumerate() {
+                        if let Some(p) = progress
+                            && p.is_cancelled()
+                        {
+                            res_chunk[local_i] = Some(Err(SampleBankError::Cancelled));
+                            return;
+                        }
                         let id = SampleId(base_id + (start + local_i) as u32);
                         res_chunk[local_i] = Some(decode_sample_ref(id, sref, is_release, policy));
+                        if let Some(p) = progress {
+                            p.inc_completed();
+                        }
                     }
                 }));
             }
@@ -550,10 +642,16 @@ impl SampleBank {
             }
         });
 
+        if let Some(p) = progress
+            && p.is_cancelled()
+        {
+            return Err(SampleBankError::Cancelled);
+        }
+
         // 3. Commit decoded samples in deterministic order.
         let mut job_ids = Vec::with_capacity(jobs.len());
         for res in results {
-            let sample = res.expect("all jobs completed")?;
+            let sample = res.ok_or(SampleBankError::Cancelled)??;
             let id = sample.id;
             self.total_resident_bytes += sample.samples.len() * size_of::<f32>();
             self.total_full_equivalent_bytes +=

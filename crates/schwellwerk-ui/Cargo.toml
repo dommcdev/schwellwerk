@@ -1,6 +1,6 @@
 [package]
 name = "schwellwerk-ui"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Native Rune interface for Schwellwerk virtual pipe organ"
@@ -13,6 +13,7 @@ schwellwerk-formats = { path = "../schwellwerk-formats" }
 schwellwerk-engine = { path = "../schwellwerk-engine" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp"] }
 
 # Pinned to anomalyco/rune matching grandorgue-rune.
 rune = { git = "https://github.com/anomalyco/rune", rev = "0d44733ce9b0e345f991afca745373a445ff5479", features = ["native-file-dialog"] }

@@ -15,8 +15,9 @@
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use schwellwerk_core::{
-    AcousticsKind, CombinationDefinition, CouplerDefinition, CouplerKind, EnclosureDefinition,
-    ManualDefinition, OrganDefinition, PipeDefinition, PipeFamily, PipeId, PipeLayerDefinition,
+    AcousticsKind, CombinationDefinition, ConsolePanelDefinition, CouplerDefinition, CouplerKind,
+    EnclosureDefinition, ManualDefinition, OrganDefinition, PanelControlDefinition,
+    PanelControlTarget, PanelImageLayer, PipeDefinition, PipeFamily, PipeId, PipeLayerDefinition,
     RankDefinition, SampleRef, StopDefinition, StopRankMapping, TremulantDefinition, TremulantKind,
     VoicingParams, WindchestDefinition, WindchestPhysics,
 };
@@ -97,7 +98,58 @@ fn expand_compact_tag<'a>(object_type: &str, tag: &'a str) -> &'a str {
         ("Keyboard", "e") => "AccessibleForInput",
         ("Keyboard", "h") => "KeyGen_NumberOfKeys",
         ("Keyboard", "i") => "KeyGen_MIDINoteNumberOfFirstKey",
+        ("Keyboard", "j") => "KeyImageSetID",
+        ("Keyboard", "k") => "DisplayPageID",
+        ("Keyboard", "l") => "DispPos_LeftPixels",
+        ("Keyboard", "m") => "DispPos_TopPixels",
         ("Keyboard", "x") => "Hint_PrimaryAssociatedDivisionID",
+
+        ("DisplayPage", "a") => "DisplayPageID",
+        ("DisplayPage", "b") => "Name",
+
+        ("ImageSet", "a") => "ImageSetID",
+        ("ImageSet", "b") => "Name",
+        ("ImageSet", "c") => "InstallationPackageID",
+
+        ("ImageSetElement", "a") => "ImageSetID",
+        ("ImageSetElement", "b") => "ImageNumber",
+        ("ImageSetElement", "c") => "Name",
+        ("ImageSetElement", "d") => "ImageFilename",
+
+        ("ImageSetInstance", "a") => "ImageSetInstanceID",
+        ("ImageSetInstance", "b") => "Name",
+        ("ImageSetInstance", "c") => "ImageSetID",
+        ("ImageSetInstance", "e") => "DisplayPageID",
+        ("ImageSetInstance", "f") => "DisplayLayer",
+        ("ImageSetInstance", "g") => "DispPos_LeftPixels",
+        ("ImageSetInstance", "h") => "DispPos_TopPixels",
+        ("ImageSetInstance", "i") => "DispPos_WidthPixels",
+        ("ImageSetInstance", "j") => "DispPos_HeightPixels",
+
+        ("KeyImageSet", "a") => "KeyImageSetID",
+        ("KeyImageSet", "c") => "CF_ImageSetID",
+        ("KeyImageSet", "d") => "D_ImageSetID",
+        ("KeyImageSet", "e") => "EB_ImageSetID",
+        ("KeyImageSet", "f") => "G_ImageSetID",
+        ("KeyImageSet", "g") => "A_ImageSetID",
+        ("KeyImageSet", "h") => "TopNatural_ImageSetID",
+        ("KeyImageSet", "i") => "Sharp_ImageSetID",
+        ("KeyImageSet", "q") => "PitchNoSharpPixels",
+        ("KeyImageSet", "r") => "PitchCFToSharpPixels",
+        ("KeyImageSet", "s") => "PitchDAToSharpPixels",
+        ("KeyImageSet", "t") => "PitchGToSharpPixels",
+        ("KeyImageSet", "u") => "PitchSharpToDGPixels",
+        ("KeyImageSet", "v") => "PitchSharpToEBPixels",
+        ("KeyImageSet", "w") => "PitchSharpToAPixels",
+
+        ("TextInstance", "a") => "TextInstanceID",
+        ("TextInstance", "d") => "Text",
+        ("TextInstance", "e") => "DisplayPageID",
+        ("TextInstance", "k") => "ImageSetInstanceID",
+
+        ("ContinuousControl", "a") => "ContinuousControlID",
+        ("ContinuousControl", "b") => "Name",
+        ("ContinuousControl", "j") => "ImageSetInstanceID",
 
         ("Stop", "a") => "StopID",
         ("Stop", "b") => "Name",
@@ -193,6 +245,7 @@ fn expand_compact_tag<'a>(object_type: &str, tag: &'a str) -> &'a str {
 
         ("Tremulant", "a") => "TremulantID",
         ("Tremulant", "b") => "Name",
+        ("Tremulant", "c") => "ControllingSwitchID",
         ("Tremulant", "d") => "FrequencyWhenEngagedHz",
         ("Tremulant", "f") => "StartRatePercent",
         ("Tremulant", "g") => "StopRatePercent",
@@ -200,6 +253,9 @@ fn expand_compact_tag<'a>(object_type: &str, tag: &'a str) -> &'a str {
         ("Switch", "a") => "SwitchID",
         ("Switch", "b") => "Name",
         ("Switch", "e") => "DefaultToEngaged",
+        ("Switch", "k") => "ImageSetInstanceID",
+        ("Switch", "l") => "DisplayImageNumWhenEngaged",
+        ("Switch", "m") => "DisplayImageNumWhenDisengaged",
 
         ("SwitchLinkage", "a") => "SourceSwitchID",
         ("SwitchLinkage", "b") => "DestSwitchID",
@@ -1404,7 +1460,496 @@ fn build_full_or_compact_organ(
         }
     }
 
+    // 13. Graphical DisplayPages (console artwork, interactive stops, pistons, pedals, keyboards)
+    organ.panels = build_hauptwerk_panels(
+        tables,
+        base_dir,
+        &organ,
+        &div_to_manual,
+        &switch_to_stop,
+        &switch_to_coupler,
+        &switch_adj,
+    );
+
     Ok((organ, report))
+}
+
+fn build_hauptwerk_panels(
+    tables: &HashMap<String, Vec<Row>>,
+    base_dir: &Path,
+    organ: &OrganDefinition,
+    div_to_manual: &HashMap<u32, u16>,
+    switch_to_stop: &HashMap<u32, u16>,
+    switch_to_coupler: &HashMap<u32, u16>,
+    switch_adj: &HashMap<u32, Vec<u32>>,
+) -> Vec<ConsolePanelDefinition> {
+    let Some(display_pages) = tables.get("DisplayPage") else {
+        return Vec::new();
+    };
+    if display_pages.is_empty() {
+        return Vec::new();
+    }
+
+    // ImageSetID -> InstallationPackageID
+    let mut imgset_pkg: HashMap<u32, String> = HashMap::new();
+    for row in tables.get("ImageSet").into_iter().flatten() {
+        if let Some(id) = parse_u32(row, "ImageSetID") {
+            let pkg = row
+                .get("InstallationPackageID")
+                .cloned()
+                .unwrap_or_default();
+            imgset_pkg.insert(id, pkg);
+        }
+    }
+
+    // ImageSetID -> sorted Vec<(image_number_1based, resolved_path)>
+    let mut imgset_elements: HashMap<u32, Vec<(u32, PathBuf)>> = HashMap::new();
+    for row in tables.get("ImageSetElement").into_iter().flatten() {
+        let Some(set_id) = parse_u32(row, "ImageSetID") else {
+            continue;
+        };
+        let Some(raw_fn) = row.get("ImageFilename") else {
+            continue;
+        };
+        if raw_fn.trim().is_empty() {
+            continue;
+        }
+        let img_num = parse_u32(row, "ImageNumber").unwrap_or(1);
+        let pkg = imgset_pkg
+            .get(&set_id)
+            .map(|s| s.as_str())
+            .filter(|s| !s.is_empty());
+        let resolved = resolve_hw_path(base_dir, pkg, raw_fn);
+        imgset_elements
+            .entry(set_id)
+            .or_default()
+            .push((img_num, resolved));
+    }
+    for elems in imgset_elements.values_mut() {
+        elems.sort_by_key(|(n, _)| *n);
+    }
+
+    let get_img = |set_id: u32, img_num: u32| -> Option<PathBuf> {
+        let elems = imgset_elements.get(&set_id)?;
+        elems
+            .iter()
+            .find(|(n, _)| *n == img_num)
+            .or_else(|| elems.get(img_num.saturating_sub(1) as usize))
+            .map(|(_, p)| p.clone())
+    };
+
+    // ImageSetInstanceID -> Row
+    let mut instances: HashMap<u32, &Row> = HashMap::new();
+    for row in tables.get("ImageSetInstance").into_iter().flatten() {
+        if let Some(id) = parse_u32(row, "ImageSetInstanceID") {
+            instances.insert(id, row);
+        }
+    }
+
+    // Switch -> Tremulant / Combination / GC / Setter maps
+    let mut switch_to_trem: HashMap<u32, u16> = HashMap::new();
+    for row in tables.get("Tremulant").into_iter().flatten() {
+        if let (Some(tid), Some(sw)) = (
+            parse_u32(row, "TremulantID"),
+            parse_u32(row, "ControllingSwitchID"),
+        ) {
+            switch_to_trem.insert(sw, tid as u16);
+        }
+    }
+    let mut switch_to_combo: HashMap<u32, (u32, bool)> = HashMap::new();
+    for row in tables.get("Combination").into_iter().flatten() {
+        if let (Some(cid), Some(sw)) = (
+            parse_u32(row, "CombinationID"),
+            parse_u32(row, "ActivatingSwitchID"),
+        ) {
+            let ctype = parse_u32(row, "CombinationTypeCode").unwrap_or(2);
+            let is_gc = ctype == 6
+                || row
+                    .get("Name")
+                    .map(|n| n.to_ascii_lowercase().contains("cancel"))
+                    .unwrap_or(false);
+            switch_to_combo.insert(sw, (cid, is_gc));
+        }
+    }
+
+    // Resolve any UI SwitchID through SwitchLinkage BFS (up to depth 4) to a canonical organ target.
+    let resolve_switch_target = |start_sw: u32, sw_name: &str| -> Option<PanelControlTarget> {
+        let check = |sw: u32| -> Option<PanelControlTarget> {
+            if let Some(&sid) = switch_to_stop.get(&sw) {
+                return Some(PanelControlTarget::Stop(sid));
+            }
+            if let Some(&cid) = switch_to_coupler.get(&sw) {
+                return Some(PanelControlTarget::Coupler(cid));
+            }
+            if let Some(&tid) = switch_to_trem.get(&sw) {
+                return Some(PanelControlTarget::Tremulant(tid));
+            }
+            if let Some(&(comb_id, is_gc)) = switch_to_combo.get(&sw) {
+                return Some(if is_gc {
+                    PanelControlTarget::GeneralCancel
+                } else {
+                    PanelControlTarget::Combination(comb_id)
+                });
+            }
+            None
+        };
+        if let Some(t) = check(start_sw) {
+            return Some(t);
+        }
+        let mut visited = HashSet::new();
+        let mut q = VecDeque::new();
+        visited.insert(start_sw);
+        q.push_back((start_sw, 0u8));
+        while let Some((cur, dist)) = q.pop_front() {
+            if dist >= 4 {
+                continue;
+            }
+            for &nxt in switch_adj.get(&cur).into_iter().flatten() {
+                if let Some(t) = check(nxt) {
+                    return Some(t);
+                }
+                if visited.insert(nxt) {
+                    q.push_back((nxt, dist + 1));
+                }
+            }
+        }
+        let lower = sw_name.to_ascii_lowercase();
+        if lower.contains("setter") || lower.contains("capture") {
+            return Some(PanelControlTarget::Setter);
+        }
+        if lower.contains("_gc") || lower.contains("general cancel") {
+            return Some(PanelControlTarget::GeneralCancel);
+        }
+        None
+    };
+
+    // Build Enclosure -> ImageSetInstance bindings from ContinuousControl rows named `*EnclIn_<id>`
+    // or matching Enclosure.ShutterPositionContinuousControlID.
+    let mut encl_instances: Vec<(u32, u16, String)> = Vec::new();
+    let mut seen_encl_page: HashSet<(u32, u16)> = HashSet::new();
+    for row in tables.get("ContinuousControl").into_iter().flatten() {
+        let Some(inst_id) = parse_u32(row, "ImageSetInstanceID") else {
+            continue;
+        };
+        let name = row.get("Name").map(|s| s.as_str()).unwrap_or("");
+        if name.contains("EnclOut_") {
+            continue;
+        }
+        let mut matched_eid = None;
+        for enc in &organ.enclosures {
+            if name.contains(&format!("EnclIn_{}", enc.id))
+                || name.contains(&format!("Encl_{}", enc.id))
+            {
+                matched_eid = Some((enc.id, enc.name.clone()));
+                break;
+            }
+        }
+        if let Some((eid, ename)) = matched_eid
+            && let Some(inst) = instances.get(&inst_id)
+            && let Some(page_id) = parse_u32(inst, "DisplayPageID")
+            && seen_encl_page.insert((page_id, eid))
+        {
+            encl_instances.push((inst_id, eid, ename));
+        }
+    }
+
+    // KeyImageSet table
+    let mut key_image_sets: HashMap<u32, &Row> = HashMap::new();
+    for row in tables.get("KeyImageSet").into_iter().flatten() {
+        if let Some(id) = parse_u32(row, "KeyImageSetID") {
+            key_image_sets.insert(id, row);
+        }
+    }
+
+    // TextInstance overlays attached to ImageSetInstances (e.g. "Set", "1".."8", "C" on pistons)
+    let mut text_by_instance: HashMap<u32, String> = HashMap::new();
+    for row in tables.get("TextInstance").into_iter().flatten() {
+        if let (Some(inst_id), Some(txt)) = (
+            parse_u32(row, "ImageSetInstanceID"),
+            row.get("Text"),
+        ) {
+            let trimmed = txt.trim();
+            if !trimmed.is_empty() {
+                text_by_instance.insert(inst_id, trimmed.to_owned());
+            }
+        }
+    }
+
+    let mut panels = Vec::new();
+    for dp in display_pages {
+        let Some(page_id) = parse_u32(dp, "DisplayPageID") else {
+            continue;
+        };
+        let page_name = dp
+            .get("Name")
+            .cloned()
+            .unwrap_or_else(|| format!("Page {page_id}"));
+
+        let mut width = 0.0_f32;
+        let mut height = 0.0_f32;
+        let mut backgrounds = Vec::new();
+
+        // Collect background ImageSetInstances on this page (DisplayLayer == 1 or name contains Bkgnd)
+        for inst in instances.values() {
+            if parse_u32(inst, "DisplayPageID") != Some(page_id) {
+                continue;
+            }
+            let layer = parse_u32(inst, "DisplayLayer").unwrap_or(10);
+            let name = inst.get("Name").map(|s| s.as_str()).unwrap_or("");
+            if layer <= 2 || name.to_ascii_lowercase().contains("bkgnd") {
+                if let Some(set_id) = parse_u32(inst, "ImageSetID")
+                    && let Some(path) = get_img(set_id, 1)
+                {
+                    let x = parse_f64(inst, "DispPos_LeftPixels", 0.0) as f32;
+                    let y = parse_f64(inst, "DispPos_TopPixels", 0.0) as f32;
+                    let w = parse_u32(inst, "DispPos_WidthPixels").map(|v| v as f32);
+                    let h = parse_u32(inst, "DispPos_HeightPixels").map(|v| v as f32);
+                    if let Some(vw) = w {
+                        width = width.max(x + vw);
+                    }
+                    if let Some(vh) = h {
+                        height = height.max(y + vh);
+                    }
+                    backgrounds.push(PanelImageLayer {
+                        path,
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                    });
+                }
+            }
+        }
+
+        let mut controls = Vec::new();
+
+        // Interactive Switches (Stops, Couplers, Tremulants, Pistons, GC, Setter)
+        for sw in tables.get("Switch").into_iter().flatten() {
+            let Some(sw_id) = parse_u32(sw, "SwitchID") else {
+                continue;
+            };
+            let Some(inst_id) = parse_u32(sw, "ImageSetInstanceID") else {
+                continue;
+            };
+            let Some(inst) = instances.get(&inst_id) else {
+                continue;
+            };
+            if parse_u32(inst, "DisplayPageID") != Some(page_id) {
+                continue;
+            }
+            let Some(set_id) = parse_u32(inst, "ImageSetID") else {
+                continue;
+            };
+            let sw_name = sw.get("Name").map(|s| s.as_str()).unwrap_or("");
+            let Some(target) = resolve_switch_target(sw_id, sw_name) else {
+                continue;
+            };
+            let on_num = parse_u32(sw, "DisplayImageNumWhenEngaged").unwrap_or(2);
+            let off_num = parse_u32(sw, "DisplayImageNumWhenDisengaged").unwrap_or(1);
+            let img_on = get_img(set_id, on_num);
+            let img_off = get_img(set_id, off_num);
+            if img_on.is_none() && img_off.is_none() {
+                continue;
+            }
+            let x = parse_f64(inst, "DispPos_LeftPixels", 0.0) as f32;
+            let y = parse_f64(inst, "DispPos_TopPixels", 0.0) as f32;
+            let w = parse_u32(inst, "DispPos_WidthPixels").map(|v| v as f32);
+            let h = parse_u32(inst, "DispPos_HeightPixels").map(|v| v as f32);
+            let label = match &target {
+                PanelControlTarget::Stop(sid) => organ
+                    .stop(*sid)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_else(|| sw_name.to_owned()),
+                PanelControlTarget::Coupler(cid) => organ
+                    .couplers
+                    .iter()
+                    .find(|c| c.id == *cid)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| sw_name.to_owned()),
+                PanelControlTarget::Tremulant(tid) => organ
+                    .tremulants
+                    .iter()
+                    .find(|t| t.id == *tid)
+                    .map(|t| t.name.clone())
+                    .unwrap_or_else(|| sw_name.to_owned()),
+                PanelControlTarget::Combination(cid) => organ
+                    .combinations
+                    .iter()
+                    .find(|c| c.id == *cid)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| sw_name.to_owned()),
+                PanelControlTarget::GeneralCancel => "General Cancel".into(),
+                PanelControlTarget::Setter => "Save combination".into(),
+                _ => sw_name.to_owned(),
+            };
+            controls.push(PanelControlDefinition {
+                label,
+                target,
+                x,
+                y,
+                width: w,
+                height: h,
+                hit_rect: None,
+                image_off: img_off,
+                image_on: img_on,
+                stage_images: Vec::new(),
+                overlay_text: text_by_instance.get(&inst_id).cloned(),
+                z_order: 10,
+            });
+        }
+
+        // Enclosures on this DisplayPage
+        for &(inst_id, eid, ref ename) in &encl_instances {
+            let Some(inst) = instances.get(&inst_id) else {
+                continue;
+            };
+            if parse_u32(inst, "DisplayPageID") != Some(page_id) {
+                continue;
+            }
+            let Some(set_id) = parse_u32(inst, "ImageSetID") else {
+                continue;
+            };
+            let Some(elems) = imgset_elements.get(&set_id) else {
+                continue;
+            };
+            let stages: Vec<PathBuf> = elems.iter().map(|(_, p)| p.clone()).collect();
+            if stages.is_empty() {
+                continue;
+            }
+            let x = parse_f64(inst, "DispPos_LeftPixels", 0.0) as f32;
+            let y = parse_f64(inst, "DispPos_TopPixels", 0.0) as f32;
+            controls.push(PanelControlDefinition {
+                label: ename.clone(),
+                target: PanelControlTarget::Enclosure(eid),
+                x,
+                y,
+                width: parse_u32(inst, "DispPos_WidthPixels").map(|v| v as f32),
+                height: parse_u32(inst, "DispPos_HeightPixels").map(|v| v as f32),
+                hit_rect: None,
+                image_off: stages.first().cloned(),
+                image_on: stages.last().cloned(),
+                stage_images: stages,
+                overlay_text: None,
+                z_order: 10,
+            });
+        }
+
+        // Keyboards on this DisplayPage (deduplicated per manual_id, preferring InputKbd)
+        let mut placed_manuals: HashSet<u16> = HashSet::new();
+        for kbd in tables.get("Keyboard").into_iter().flatten() {
+            if parse_u32(kbd, "DisplayPageID") != Some(page_id) {
+                continue;
+            }
+            let kname = kbd.get("Name").map(|s| s.as_str()).unwrap_or("");
+            if kname.contains("OutputKbd") {
+                continue;
+            }
+            let Some(kis_id) = parse_u32(kbd, "KeyImageSetID") else {
+                continue;
+            };
+            let Some(kis) = key_image_sets.get(&kis_id) else {
+                continue;
+            };
+            let div_id = parse_u32(kbd, "Hint_PrimaryAssociatedDivisionID").unwrap_or(1);
+            let manual_id = div_to_manual.get(&div_id).copied().unwrap_or(div_id as u16);
+            if !placed_manuals.insert(manual_id) {
+                continue;
+            }
+            let num_keys = parse_u32(kbd, "KeyGen_NumberOfKeys").unwrap_or(0);
+            let first_midi = parse_u32(kbd, "KeyGen_MIDINoteNumberOfFirstKey").unwrap_or(36) as u8;
+            let start_x = parse_f64(kbd, "DispPos_LeftPixels", 0.0) as f32;
+            let start_y = parse_f64(kbd, "DispPos_TopPixels", 0.0) as f32;
+            let p_no_sharp = parse_f64(kis, "PitchNoSharpPixels", 16.0).max(4.0) as f32;
+            let p_cf_sharp = parse_f64(kis, "PitchCFToSharpPixels", 10.0) as f32;
+            let p_da_sharp = parse_f64(kis, "PitchDAToSharpPixels", p_cf_sharp as f64) as f32;
+            let p_g_sharp = parse_f64(kis, "PitchGToSharpPixels", p_cf_sharp as f64) as f32;
+            let p_sharp_dg = parse_f64(kis, "PitchSharpToDGPixels", 7.0) as f32;
+            let p_sharp_eb = parse_f64(kis, "PitchSharpToEBPixels", p_sharp_dg as f64) as f32;
+            let p_sharp_a = parse_f64(kis, "PitchSharpToAPixels", p_sharp_dg as f64) as f32;
+
+            let mut cur_x = start_x;
+            for k in 0..num_keys {
+                let midi = (first_midi as u32 + k).min(127) as u8;
+                let pc = midi % 12;
+                let is_last = k + 1 == num_keys;
+                let (is_sharp, set_key, advance_after) = match pc {
+                    0 | 5 => (
+                        false,
+                        if is_last { "TopNatural_ImageSetID" } else { "CF_ImageSetID" },
+                        p_cf_sharp,
+                    ),
+                    1 | 6 => (true, "Sharp_ImageSetID", p_sharp_dg),
+                    2 => (
+                        false,
+                        if is_last { "TopNatural_ImageSetID" } else { "D_ImageSetID" },
+                        p_da_sharp,
+                    ),
+                    3 | 10 => (true, "Sharp_ImageSetID", p_sharp_eb),
+                    4 | 11 => (
+                        false,
+                        if is_last { "TopNatural_ImageSetID" } else { "EB_ImageSetID" },
+                        p_no_sharp,
+                    ),
+                    7 => (
+                        false,
+                        if is_last { "TopNatural_ImageSetID" } else { "G_ImageSetID" },
+                        p_g_sharp,
+                    ),
+                    8 => (true, "Sharp_ImageSetID", p_sharp_a),
+                    _ => (
+                        false,
+                        if is_last { "TopNatural_ImageSetID" } else { "A_ImageSetID" },
+                        p_da_sharp,
+                    ),
+                };
+                let set_id = parse_u32(kis, set_key)
+                    .or_else(|| parse_u32(kis, "CF_ImageSetID"))
+                    .unwrap_or(0);
+                let img_off = get_img(set_id, 1);
+                let img_on = get_img(set_id, 2).or_else(|| img_off.clone());
+                let x = cur_x;
+                cur_x += advance_after;
+                if img_off.is_some() || img_on.is_some() {
+                    controls.push(PanelControlDefinition {
+                        label: format!("Key {midi}"),
+                        target: PanelControlTarget::ManualKey {
+                            manual_id,
+                            midi_note: midi,
+                        },
+                        x,
+                        y: start_y,
+                        width: None,
+                        height: None,
+                        hit_rect: None,
+                        image_off: img_off,
+                        image_on: img_on,
+                        stage_images: Vec::new(),
+                        overlay_text: None,
+                        z_order: if is_sharp { 2 } else { 1 },
+                    });
+                }
+            }
+        }
+
+        if width <= 0.0 {
+            width = 1280.0;
+        }
+        if height <= 0.0 {
+            height = 720.0;
+        }
+        if !backgrounds.is_empty() || !controls.is_empty() {
+            controls.sort_by_key(|c| c.z_order);
+            panels.push(ConsolePanelDefinition {
+                name: page_name,
+                width,
+                height,
+                backgrounds,
+                controls,
+            });
+        }
+    }
+
+    panels
 }
 
 /// Compile a Hauptwerk CODM (`.CustomOrgan_Hauptwerk_xml`, `FileFormat="CustomOrgan"`)

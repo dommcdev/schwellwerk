@@ -281,6 +281,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .key("diagnostics")
         .w_full()
         .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
         .items_center()
         .fill(k.c.bg_base)
         .scroll(ScrollSpec::default())

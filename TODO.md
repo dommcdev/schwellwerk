@@ -44,3 +44,15 @@ Read [PLAN.md](PLAN.md) and [REFERENCES.md](REFERENCES.md) before starting a tas
     - `03_grandorgue_swell_reed_trem.wav` vs `04_schwellwerk_swell_reed_trem.wav` & `05_schwellwerk_swell_direct_diffuse.wav` (`4–10 kHz` swell range `+10.25 dB` vs GO `+3.10 dB`)
     - `06_lemmer_uncoupled.wav` vs `07_lemmer_coupled.wav` (`-6.38 dB` Adler coupling delta)
     - `08_friesach_plain_flues.wav` vs `09_friesach_spectral_sustain.wav` (plain wet vs hybrid spectral sustain)
+
+## Phase 4 · UI/UX Craft & Photorealistic Console
+
+- [x] **H · Graphical organ console panels (GrandOrgue + Hauptwerk XML).**
+  - Added `ConsolePanelDefinition` / `PanelControlDefinition` to `schwellwerk-core::model` and parsed real organ artwork in `grandorgue.rs` (Friesach Console + Left Jamb + Right Jamb + Info, zero missing assets) and `hauptwerk.rs` (Lemmer `Console orig` + `Console extend` with exact `KeyImageSet` key spacing and `TextInstance` piston labels, zero missing assets).
+  - Built `panel_view.rs` with per-control `rune::memo`, aspect-preserving scaling, drag glissandi, wheel/drag swell shoes, right-click MIDI Learn, multi-panel pill switcher, and `Controls` fallback toggle.
+
+- [x] **I · Determinate loading progress & cooperative cancel.**
+  - Added `LoadProgress` + `SampleBank::load_all_ranks_with_progress` + parallel panel image decoding + floating `dialogs::loading_card` with live percentage & `Cancel` (`Esc`), keeping the previous organ untouched until replacement succeeds.
+
+- [x] **J · Square-inch UI/UX overhaul, Settings scroll fix & headless visual audit.**
+  - Strict No-Organ vs. Organ-Open toolbar separation, icon-backed Audio & Keyboard popovers with humanized device names (`names.rs`), hidden single-tab strip for zero double-header clutter, pruned internal DSP knobs from Settings, tightened copy across all views, fixed Settings scrolling (`settings_content_scrolls_cleanly_on_wheel_events`) and responsive `.flex_wrap()`, and verified all 12 GPU-rendered screenshots across Friesach, Lemmer, dark and light themes with zero compiler or a11y warnings.

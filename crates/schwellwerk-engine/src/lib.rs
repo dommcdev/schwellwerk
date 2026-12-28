@@ -14,6 +14,9 @@ pub use realtime::{
     MidiEnclosureBinding, MidiEventKind, MidiEventRecord, MidiManualBinding, MidiTrigger,
     OrganController, RealtimeError, list_audio_output_devices, list_midi_input_ports,
 };
-pub use sample_bank::{LoadPolicy, LoadedPipeSamples, LoadedSample, SampleBank, SampleId};
+pub use sample_bank::{
+    LoadPolicy, LoadProgress, LoadedPipeSamples, LoadedSample, SampleBank, SampleBankError,
+    SampleId,
+};
 pub use streaming::{STREAM_RING_FRAMES, StreamHandle, StreamPool};
 pub use voice::{Voice, VoiceKind};

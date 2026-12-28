@@ -698,6 +698,7 @@ mod tests {
             },
             voicing: VoicingParams::default(),
             perspective_names: Vec::new(),
+            panels: Vec::new(),
             manuals: vec![
                 ManualDefinition {
                     id: 1,

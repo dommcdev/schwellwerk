@@ -492,6 +492,82 @@ pub struct CombinationDefinition {
     pub couplers: Vec<(CouplerId, bool)>,
 }
 
+/// Static background or decorative bitmap placed on a graphical organ console panel.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PanelImageLayer {
+    pub path: PathBuf,
+    pub x: f32,
+    pub y: f32,
+    /// Explicit draw width in panel coordinates (`None` = image natural pixel width).
+    pub width: Option<f32>,
+    /// Explicit draw height in panel coordinates (`None` = image natural pixel height).
+    pub height: Option<f32>,
+}
+
+/// Organ control bound to an interactive region on a graphical console panel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PanelControlTarget {
+    Stop(StopId),
+    Coupler(CouplerId),
+    Tremulant(TremulantId),
+    Enclosure(EnclosureId),
+    Combination(u32),
+    GeneralCancel,
+    Setter,
+    Blower,
+    /// Single playable key on a manual (`manual_id`, `midi_note`).
+    ManualKey {
+        manual_id: ManualId,
+        midi_note: u8,
+    },
+}
+
+/// Interactive rectangular hit region in local coordinates relative to the control's `(x, y)`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PanelHitRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// One interactive control on a graphical console panel (drawstop, piston, coupler tab,
+/// tremulant, multi-stage swell shoe, or manual key).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PanelControlDefinition {
+    pub label: String,
+    pub target: PanelControlTarget,
+    pub x: f32,
+    pub y: f32,
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    /// Optional hit rectangle relative to `(x, y)` (`None` = full drawn image bounds).
+    pub hit_rect: Option<PanelHitRect>,
+    /// Disengaged / off / key-up bitmap (or stage 0 for enclosures).
+    pub image_off: Option<PathBuf>,
+    /// Engaged / on / key-down bitmap.
+    pub image_on: Option<PathBuf>,
+    /// Ordered animation frames (closed -> open) for continuous controls like swell shoes.
+    #[serde(default)]
+    pub stage_images: Vec<PathBuf>,
+    /// Optional centered text label rendered on top of blank button bitmaps (e.g. Hauptwerk pistons).
+    #[serde(default)]
+    pub overlay_text: Option<String>,
+    /// Draw & hit-test z-order (higher renders and hit-tests on top, e.g. sharp keys over naturals).
+    #[serde(default)]
+    pub z_order: i16,
+}
+
+/// One graphical console panel imported from a GrandOrgue `.organ` panel or Hauptwerk `DisplayPage`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConsolePanelDefinition {
+    pub name: String,
+    pub width: f32,
+    pub height: f32,
+    pub backgrounds: Vec<PanelImageLayer>,
+    pub controls: Vec<PanelControlDefinition>,
+}
+
 fn default_base_pitch_hz() -> f64 {
     440.0
 }
@@ -542,6 +618,9 @@ pub struct OrganDefinition {
     /// independently of musical stop registration.
     #[serde(default)]
     pub utility_noises: Vec<UtilityNoiseDefinition>,
+    /// Graphical console panels (console artwork + interactive drawstops, keys, pedals).
+    #[serde(default)]
+    pub panels: Vec<ConsolePanelDefinition>,
 }
 
 impl OrganDefinition {

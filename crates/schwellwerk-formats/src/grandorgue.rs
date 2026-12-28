@@ -11,10 +11,11 @@
 
 use crate::hauptwerk::{HauptwerkError, ImportReport};
 use schwellwerk_core::{
-    AcousticsKind, CombinationDefinition, CouplerDefinition, CouplerKind, EnclosureDefinition,
-    ManualDefinition, OrganDefinition, PipeDefinition, PipeFamily, PipeId, RankDefinition,
-    SampleRef, StopDefinition, StopKind, StopRankMapping, TremulantDefinition, TremulantKind,
-    UtilityNoiseDefinition, UtilityNoiseKind, VoicingParams, WindchestDefinition,
+    AcousticsKind, CombinationDefinition, ConsolePanelDefinition, CouplerDefinition, CouplerKind,
+    EnclosureDefinition, ManualDefinition, OrganDefinition, PanelControlDefinition,
+    PanelControlTarget, PanelHitRect, PanelImageLayer, PipeDefinition, PipeFamily, PipeId,
+    RankDefinition, SampleRef, StopDefinition, StopKind, StopRankMapping, TremulantDefinition,
+    TremulantKind, UtilityNoiseDefinition, UtilityNoiseKind, VoicingParams, WindchestDefinition,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -746,7 +747,439 @@ pub fn import_grandorgue_organ(
         report.combinations_imported += 1;
     }
 
+    // 8. Graphical console panels ([Organ] main console + [Panel001..N])
+    organ.panels = parse_grandorgue_panels(&sections, organ_sec, base_dir, &organ);
+
     Ok((organ, report))
+}
+
+fn parse_hit_rect(sec: &Section, prefix: &str) -> Option<PanelHitRect> {
+    let w = get_f64(sec, &format!("{prefix}MouseRectWidth"), 0.0) as f32;
+    let h = get_f64(sec, &format!("{prefix}MouseRectHeight"), 0.0) as f32;
+    if w > 0.0 && h > 0.0 {
+        Some(PanelHitRect {
+            x: get_f64(sec, &format!("{prefix}MouseRectLeft"), 0.0) as f32,
+            y: get_f64(sec, &format!("{prefix}MouseRectTop"), 0.0) as f32,
+            width: w,
+            height: h,
+        })
+    } else {
+        None
+    }
+}
+
+fn parse_go_image_path(sec: &Section, key: &str, base_dir: &Path) -> Option<PathBuf> {
+    let raw = get_str(sec, key)?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    Some(resolve_go_path(base_dir, raw))
+}
+
+fn parse_go_manual_keys(
+    msec: &Section,
+    manual_id: u16,
+    first_midi: u8,
+    base_dir: &Path,
+) -> Vec<PanelControlDefinition> {
+    let mut controls = Vec::new();
+    if !get_bool(msec, "Displayed", false) {
+        return controls;
+    }
+    let Some(pos_x) = get_str(msec, "PositionX").and_then(|s| s.parse::<f32>().ok()) else {
+        return controls;
+    };
+    let Some(pos_y) = get_str(msec, "PositionY").and_then(|s| s.parse::<f32>().ok()) else {
+        return controls;
+    };
+    let display_keys = get_u32(msec, "DisplayKeys", 0);
+    if display_keys == 0 {
+        return controls;
+    }
+    let disp_first_midi = get_u32(msec, "DisplayFirstNote", first_midi as u32).min(127) as u8;
+    let mut cursor_x = 0.0_f32;
+
+    for k in 1..=display_keys {
+        let kprefix = format!("Key{k:03}");
+        let img_off = parse_go_image_path(msec, &format!("{kprefix}ImageOff"), base_dir);
+        let img_on = parse_go_image_path(msec, &format!("{kprefix}ImageOn"), base_dir);
+        let offset_x = get_f64(msec, &format!("{kprefix}Offset"), 0.0) as f32;
+        let offset_y = get_f64(msec, &format!("{kprefix}YOffset"), 0.0) as f32;
+        let width_step = get_f64(msec, &format!("{kprefix}Width"), 0.0) as f32;
+        let midi_note = (disp_first_midi as u32 + (k - 1)).min(127) as u8;
+        let is_sharp = matches!(midi_note % 12, 1 | 3 | 6 | 8 | 10);
+        let x = pos_x + cursor_x + offset_x;
+        let y = pos_y + offset_y;
+        cursor_x += width_step;
+
+        if img_off.is_none() && img_on.is_none() {
+            continue;
+        }
+        controls.push(PanelControlDefinition {
+            label: format!("Key {midi_note}"),
+            target: PanelControlTarget::ManualKey {
+                manual_id,
+                midi_note,
+            },
+            x,
+            y,
+            width: None,
+            height: None,
+            hit_rect: parse_hit_rect(msec, &kprefix),
+            image_off: img_off,
+            image_on: img_on,
+            stage_images: Vec::new(),
+            overlay_text: None,
+            z_order: if is_sharp { 2 } else { 1 },
+        });
+    }
+    controls
+}
+
+fn parse_grandorgue_panels(
+    sections: &HashMap<String, Section>,
+    organ_sec: &Section,
+    base_dir: &Path,
+    organ: &OrganDefinition,
+) -> Vec<ConsolePanelDefinition> {
+    // 1. Identify which [Switch###] drives each Stop, Coupler, Tremulant, or Blower.
+    let mut blower_switches: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    for (sec_name, sec) in sections {
+        if let Some(num_str) = sec_name.strip_prefix("switch")
+            && let Ok(sw_id) = num_str.parse::<u32>()
+        {
+            let name = get_str(sec, "Name").unwrap_or("").to_ascii_lowercase();
+            if name.contains("blower") || name.contains("wind") && name.contains("motor") {
+                blower_switches.insert(sw_id);
+            }
+        }
+    }
+
+    let mut switch_targets: HashMap<u32, (PanelControlTarget, String)> = HashMap::new();
+    for &sw_id in &blower_switches {
+        let name = sections
+            .get(&format!("switch{sw_id:03}"))
+            .and_then(|s| get_str(s, "Name"))
+            .unwrap_or("Blower")
+            .to_owned();
+        switch_targets.insert(sw_id, (PanelControlTarget::Blower, name));
+    }
+    for st in &organ.stops {
+        if st.kind != StopKind::Musical {
+            continue;
+        }
+        if let Some(ssec) = sections.get(&format!("stop{:03}", st.id)) {
+            let sw_count = get_u32(ssec, "SwitchCount", 0);
+            for k in 1..=sw_count {
+                let sw_id = get_u32(ssec, &format!("Switch{k:03}"), 0);
+                if sw_id > 0 && !blower_switches.contains(&sw_id) {
+                    switch_targets
+                        .entry(sw_id)
+                        .or_insert_with(|| (PanelControlTarget::Stop(st.id), st.name.clone()));
+                }
+            }
+        }
+    }
+    for cp in &organ.couplers {
+        if let Some(csec) = sections.get(&format!("coupler{:03}", cp.id)) {
+            let sw_count = get_u32(csec, "SwitchCount", 0);
+            for k in 1..=sw_count {
+                let sw_id = get_u32(csec, &format!("Switch{k:03}"), 0);
+                if sw_id > 0 && !blower_switches.contains(&sw_id) {
+                    switch_targets
+                        .entry(sw_id)
+                        .or_insert_with(|| (PanelControlTarget::Coupler(cp.id), cp.name.clone()));
+                }
+            }
+        }
+    }
+    for tr in &organ.tremulants {
+        if let Some(tsec) = sections.get(&format!("tremulant{:03}", tr.id)) {
+            let sw_count = get_u32(tsec, "SwitchCount", 0);
+            for k in 1..=sw_count {
+                let sw_id = get_u32(tsec, &format!("Switch{k:03}"), 0);
+                if sw_id > 0 && !blower_switches.contains(&sw_id) {
+                    switch_targets
+                        .entry(sw_id)
+                        .or_insert_with(|| (PanelControlTarget::Tremulant(tr.id), tr.name.clone()));
+                }
+            }
+        }
+    }
+
+    let mut panels = Vec::new();
+
+    // Helper to build a stateful control from a section with PositionX/Y + ImageOn/Off.
+    let make_button = |sec: &Section,
+                       label: String,
+                       target: PanelControlTarget|
+     -> Option<PanelControlDefinition> {
+        let pos_x = get_str(sec, "PositionX")?.parse::<f32>().ok()?;
+        let pos_y = get_str(sec, "PositionY")?.parse::<f32>().ok()?;
+        let image_on = parse_go_image_path(sec, "ImageOn", base_dir);
+        let image_off = parse_go_image_path(sec, "ImageOff", base_dir);
+        if image_on.is_none() && image_off.is_none() {
+            return None;
+        }
+        Some(PanelControlDefinition {
+            label,
+            target,
+            x: pos_x,
+            y: pos_y,
+            width: None,
+            height: None,
+            hit_rect: parse_hit_rect(sec, ""),
+            image_off,
+            image_on,
+            stage_images: Vec::new(),
+            overlay_text: get_str(sec, "DispLabelText")
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            z_order: 10,
+        })
+    };
+
+    let make_enclosure = |sec: &Section, eid: u16, label: String| -> Option<PanelControlDefinition> {
+        let pos_x = get_str(sec, "PositionX")?.parse::<f32>().ok()?;
+        let pos_y = get_str(sec, "PositionY")?.parse::<f32>().ok()?;
+        let count = get_u32(sec, "BitmapCount", 0);
+        let mut stages = Vec::with_capacity(count as usize);
+        for b in 1..=count {
+            if let Some(p) = parse_go_image_path(sec, &format!("Bitmap{b:03}"), base_dir) {
+                stages.push(p);
+            }
+        }
+        if stages.is_empty() {
+            return None;
+        }
+        let first = stages.first().cloned();
+        let last = stages.last().cloned();
+        Some(PanelControlDefinition {
+            label,
+            target: PanelControlTarget::Enclosure(eid),
+            x: pos_x,
+            y: pos_y,
+            width: None,
+            height: None,
+            hit_rect: parse_hit_rect(sec, ""),
+            image_off: first,
+            image_on: last,
+            stage_images: stages,
+            overlay_text: None,
+            z_order: 10,
+        })
+    };
+
+    // 2. Main Console Panel (Panel 0)
+    let main_w = get_f64(organ_sec, "DispScreenSizeHoriz", 0.0) as f32;
+    let main_h = get_f64(organ_sec, "DispScreenSizeVert", 0.0) as f32;
+    let mut main_bgs = Vec::new();
+    let num_main_imgs = get_u32(organ_sec, "NumberOfImages", 0);
+    for idx in 1..=num_main_imgs {
+        if let Some(isec) = sections.get(&format!("image{idx:03}"))
+            && let Some(path) = parse_go_image_path(isec, "Image", base_dir)
+        {
+            main_bgs.push(PanelImageLayer {
+                path,
+                x: get_f64(isec, "PositionX", 0.0) as f32,
+                y: get_f64(isec, "PositionY", 0.0) as f32,
+                width: None,
+                height: None,
+            });
+        }
+    }
+    let mut main_controls = Vec::new();
+
+    // Displayed switches (used by Friesach and modern GO sets for Stops/Couplers/Tremulants/Blower)
+    let num_switches = get_u32(organ_sec, "NumberOfSwitches", 0);
+    for sw_id in 1..=num_switches {
+        if let Some(sw_sec) = sections.get(&format!("switch{sw_id:03}"))
+            && get_bool(sw_sec, "Displayed", false)
+            && let Some((target, label)) = switch_targets.get(&sw_id)
+            && let Some(ctrl) = make_button(sw_sec, label.clone(), target.clone())
+        {
+            main_controls.push(ctrl);
+        }
+    }
+    // Directly displayed Stops, Couplers, Tremulants, Enclosures
+    for st in &organ.stops {
+        if st.kind != StopKind::Musical {
+            continue;
+        }
+        if let Some(sec) = sections.get(&format!("stop{:03}", st.id))
+            && get_bool(sec, "Displayed", false)
+            && let Some(ctrl) = make_button(sec, st.name.clone(), PanelControlTarget::Stop(st.id))
+        {
+            main_controls.push(ctrl);
+        }
+    }
+    for cp in &organ.couplers {
+        if let Some(sec) = sections.get(&format!("coupler{:03}", cp.id))
+            && get_bool(sec, "Displayed", false)
+            && let Some(ctrl) =
+                make_button(sec, cp.name.clone(), PanelControlTarget::Coupler(cp.id))
+        {
+            main_controls.push(ctrl);
+        }
+    }
+    for tr in &organ.tremulants {
+        if let Some(sec) = sections.get(&format!("tremulant{:03}", tr.id))
+            && get_bool(sec, "Displayed", false)
+            && let Some(ctrl) =
+                make_button(sec, tr.name.clone(), PanelControlTarget::Tremulant(tr.id))
+        {
+            main_controls.push(ctrl);
+        }
+    }
+    for enc in &organ.enclosures {
+        if let Some(sec) = sections.get(&format!("enclosure{:03}", enc.id))
+            && get_bool(sec, "Displayed", false)
+            && let Some(ctrl) = make_enclosure(sec, enc.id, enc.name.clone())
+        {
+            main_controls.push(ctrl);
+        }
+    }
+    // Displayed Manuals
+    for m in &organ.manuals {
+        if let Some(msec) = sections.get(&format!("manual{:03}", m.id)) {
+            main_controls.extend(parse_go_manual_keys(
+                msec,
+                m.id,
+                m.first_midi_note,
+                base_dir,
+            ));
+        }
+    }
+
+    if main_w > 0.0 && main_h > 0.0 && (!main_bgs.is_empty() || !main_controls.is_empty()) {
+        main_controls.sort_by_key(|c| c.z_order);
+        panels.push(ConsolePanelDefinition {
+            name: "Console".into(),
+            width: main_w,
+            height: main_h,
+            backgrounds: main_bgs,
+            controls: main_controls,
+        });
+    }
+
+    // 3. Additional Panels ([Panel001..N])
+    let num_panels = get_u32(organ_sec, "NumberOfPanels", 0);
+    for p_idx in 1..=num_panels {
+        let pkey = format!("panel{p_idx:03}");
+        let Some(psec) = sections.get(&pkey) else {
+            continue;
+        };
+        let pw = get_f64(psec, "DispScreenSizeHoriz", main_w as f64) as f32;
+        let ph = get_f64(psec, "DispScreenSizeVert", main_h as f64) as f32;
+        if pw <= 0.0 || ph <= 0.0 {
+            continue;
+        }
+        let pname = get_str(psec, "Name")
+            .unwrap_or(&format!("Panel {p_idx}"))
+            .to_owned();
+
+        let mut bgs = Vec::new();
+        let n_imgs = get_u32(psec, "NumberOfImages", 0);
+        for i in 1..=n_imgs {
+            if let Some(isec) = sections.get(&format!("{pkey}image{i:03}"))
+                && let Some(path) = parse_go_image_path(isec, "Image", base_dir)
+            {
+                bgs.push(PanelImageLayer {
+                    path,
+                    x: get_f64(isec, "PositionX", 0.0) as f32,
+                    y: get_f64(isec, "PositionY", 0.0) as f32,
+                    width: None,
+                    height: None,
+                });
+            }
+        }
+
+        let mut controls = Vec::new();
+        let n_sw = get_u32(psec, "NumberOfSwitches", 0);
+        for i in 1..=n_sw {
+            let sw_id = get_u32(psec, &format!("Switch{i:03}"), 0);
+            if sw_id > 0
+                && let Some((target, label)) = switch_targets.get(&sw_id)
+                && let Some(p_sw_sec) = sections
+                    .get(&format!("{pkey}switch{sw_id:03}"))
+                    .or_else(|| sections.get(&format!("{pkey}switch{i:03}")))
+                && let Some(ctrl) = make_button(p_sw_sec, label.clone(), target.clone())
+            {
+                controls.push(ctrl);
+            }
+        }
+        let n_st = get_u32(psec, "NumberOfStops", 0);
+        for i in 1..=n_st {
+            let sid = get_u32(psec, &format!("Stop{i:03}"), 0) as u16;
+            if sid > 0
+                && let Some(st) = organ.stop(sid)
+                && let Some(p_st_sec) = sections
+                    .get(&format!("{pkey}stop{sid:03}"))
+                    .or_else(|| sections.get(&format!("{pkey}stop{i:03}")))
+                && let Some(ctrl) =
+                    make_button(p_st_sec, st.name.clone(), PanelControlTarget::Stop(sid))
+            {
+                controls.push(ctrl);
+            }
+        }
+        let n_cp = get_u32(psec, "NumberOfCouplers", 0);
+        for i in 1..=n_cp {
+            let cid = get_u32(psec, &format!("Coupler{i:03}"), 0) as u16;
+            if cid > 0
+                && let Some(cp) = organ.couplers.iter().find(|c| c.id == cid)
+                && let Some(p_cp_sec) = sections
+                    .get(&format!("{pkey}coupler{cid:03}"))
+                    .or_else(|| sections.get(&format!("{pkey}coupler{i:03}")))
+                && let Some(ctrl) =
+                    make_button(p_cp_sec, cp.name.clone(), PanelControlTarget::Coupler(cid))
+            {
+                controls.push(ctrl);
+            }
+        }
+        let n_tr = get_u32(psec, "NumberOfTremulants", 0);
+        for i in 1..=n_tr {
+            let tid = get_u32(psec, &format!("Tremulant{i:03}"), 0) as u16;
+            if tid > 0
+                && let Some(tr) = organ.tremulants.iter().find(|t| t.id == tid)
+                && let Some(p_tr_sec) = sections
+                    .get(&format!("{pkey}tremulant{tid:03}"))
+                    .or_else(|| sections.get(&format!("{pkey}tremulant{i:03}")))
+                && let Some(ctrl) = make_button(
+                    p_tr_sec,
+                    tr.name.clone(),
+                    PanelControlTarget::Tremulant(tid),
+                )
+            {
+                controls.push(ctrl);
+            }
+        }
+        let n_enc = get_u32(psec, "NumberOfEnclosures", 0);
+        for i in 1..=n_enc {
+            let eid = get_u32(psec, &format!("Enclosure{i:03}"), 0) as u16;
+            if eid > 0
+                && let Some(enc) = organ.enclosures.iter().find(|e| e.id == eid)
+                && let Some(p_e_sec) = sections
+                    .get(&format!("{pkey}enclosure{eid:03}"))
+                    .or_else(|| sections.get(&format!("{pkey}enclosure{i:03}")))
+                && let Some(ctrl) = make_enclosure(p_e_sec, eid, enc.name.clone())
+            {
+                controls.push(ctrl);
+            }
+        }
+
+        if !bgs.is_empty() || !controls.is_empty() {
+            controls.sort_by_key(|c| c.z_order);
+            panels.push(ConsolePanelDefinition {
+                name: pname,
+                width: pw,
+                height: ph,
+                backgrounds: bgs,
+                controls,
+            });
+        }
+    }
+
+    panels
 }
 
 #[cfg(test)]

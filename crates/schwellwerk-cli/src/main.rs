@@ -65,6 +65,29 @@ fn cmd_inspect(odf_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     println!("Couplers:    {}", report.couplers_imported);
     println!("Combinations:{}", report.combinations_imported);
     println!("Perspectives:{} ({:?})", report.perspectives_imported, organ.perspective_names);
+    println!("Panels:      {}", organ.panels.len());
+    for p in &organ.panels {
+        let missing_bg = p.backgrounds.iter().filter(|b| !b.path.exists()).count();
+        let missing_ctrl = p
+            .controls
+            .iter()
+            .filter(|c| {
+                c.image_off.as_ref().is_some_and(|x| !x.exists())
+                    || c.image_on.as_ref().is_some_and(|x| !x.exists())
+                    || c.stage_images.iter().any(|x| !x.exists())
+            })
+            .count();
+        println!(
+            "  - {:20} {:.0}x{:.0} bgs={} controls={} (missing_bg={}, missing_ctrl={})",
+            p.name,
+            p.width,
+            p.height,
+            p.backgrounds.len(),
+            p.controls.len(),
+            missing_bg,
+            missing_ctrl
+        );
+    }
     println!(
         "Pipes:       {} ({} attacks, {} releases, {} 3D-pos, {} wind-flow, {} dummy)",
         report.total_pipes,

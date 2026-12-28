@@ -1,23 +1,15 @@
 # Schwellwerk UI/UX Design Specification
 
-Schwellwerk's interface combines **GNOME Human Interface Guidelines (HIG)** discipline with **paid macOS pro-audio craft** (MainStage, Logic Pro, Things 3, Linear): calm, legible, immediate, and usable by an organist who barely knows what MIDI or audio buffers are.
+Schwellwerk combines **Apple macOS pro-audio craft** (Logic Pro, MainStage) with **GNOME Human Interface Guidelines (HIG)** discipline and **Gestalt visual hierarchy**: calm, uncluttered, legible, and immediately playable by an organist who does not want to fight audio/MIDI jargon.
 
 ## Core Design Principles
 
-1. **Instrument first, quiet chrome.** Neutral surfaces with one semantic accent — warm organ brass (`#D9A441` dark / `#A8701A` light) — reserved strictly for active stops, chosen controls, and live interaction states.
-2. **Strict 4-step typographic scale.** Page title (`20px/600`), muted sentence-case group header (`13px/500`), row label (`14px/400`), muted secondary/hint text (`13px/400`). No ALL-CAPS labels, no decorative badges, no technical jargon on primary surfaces.
-3. **Boxed lists & spacing cadence.** Related controls share one rounded surface (`10px` radius) separated by `1px` inset hairlines, `48–56px` row height, `16px` horizontal padding, `8px` title-to-box gap, `26–28px` between groups.
-4. **Plain human language.** Speak in musical and physical terms, never engineering internals:
-   - `Response speed`: **Fastest / Fast / Balanced / Safe** (never raw buffer frames on primary screens).
-   - `Natural wind sag` (never "Coupled pneumatic wind network validated against Koenig 2026").
-   - `Room acoustics`: **Organ's own recording / Warm parish church / Large cathedral** (never "8-channel unitary Hadamard FDN").
-   - `Silence` (calm button, never an alarming red `Panic` button in resting state).
-   - `Keyboard` / `No keyboard` (never `MIDI` / `No MIDI` in the main toolbar).
-5. **Aggressive progressive disclosure.** Daily musical controls stay front-and-center; technical settings (pitch resampler quality, custom WAV room recording, file locations, raw MIDI channel/CC/note numbers) sit cleanly inside collapsed **Advanced** / **Edit manually** disclosures, still searchable across all Settings pages.
-6. **Guided, zero-jargon MIDI Learn sheet.** Clicking **Assign…** on any manual opens a dedicated sheet with **two large, unmistakable side-by-side primary action cards**:
-   - **Detect keyboard** (*Press any key*) — binds a full keyboard or pedalboard on a single press.
-   - **Detect key range** (*Press lowest, then highest key*) — 2-step guided capture for split keyboards (e.g. Pedal + Great on one controller) or compact 49/61/76-key keyboards, with visual keyboard zone preview.
-   - Expression pedals open a matching **Detect expression pedal** (*Move pedal from closed to open*) sheet with a live calibrated travel bar and instant **Reverse direction** toggle.
-   - Manual channel, range, transpose, and CC editing lives quietly inside a collapsed **Edit manually** disclosure at the bottom of the sheet.
-7. **No engineering HUD on performance screens.** Voice counts, stream slots, callback microseconds, wind pressure in Pascals, and RAM savings belong in **Menu → Diagnostics**, never permanently stamped across the bottom of the playing window. Surface issues inline only when something actually needs attention, with a one-click fix.
-8. **First-class empty states & immediate feedback.** Empty Library invites action with a single primary **Open organ…** CTA. Settings apply live with zero `OK`/`Apply` walls.
+1. **Instrument first, quiet chrome.** Neutral matte surfaces with one warm organ-brass accent (`#D9A441` dark / `#A8701A` light) reserved strictly for active stops, chosen states, and live interaction. When only a single pane and single tab are open, the workspace tab strip hides so Library and photorealistic Console artwork own the window cleanly.
+2. **Strict state separation in the toolbar (`48px`).**
+   - **No organ open:** App menu + `Schwellwerk` wordmark on the left; icon-backed **Audio**, **Keyboard**, and **Settings** controls on the right. Zero disabled organ controls (no Play MIDI, Record, Panic, Volume, Transpose, or meters).
+   - **Organ open:** App menu + Organ switcher + `Console | Stops` segmented toggle on the left; width-responsive Volume + meters (and Transpose when wide or non-zero) in the center; live Recording/MIDI pills only while active + Audio/Keyboard popovers + icon-only Panic (`Esc`, "Stop all notes") + Settings on the right.
+3. **Humanized device names on demand.** Audio outputs and MIDI keyboards display concise icon + status in the toolbar (`Audio`, `Keyboard` / `2 keyboards` / `No keyboard`), humanized hardware names (`names.rs`) inside anchored popovers and Settings, and raw backend identifiers only in **Diagnostics**.
+4. **Photorealistic console artwork by default.** GrandOrgue `.organ` panels (`Console`, `Left Jamb`, `Right Jamb`, `Info`) and Hauptwerk XML `DisplayPage`s (including `KeyImageSet` exact spacing and `TextInstance` piston labels) render aspect-preserved with per-control `rune::memo` caching, mouse/drag glissandi, wheel swell-shoe control, and right-click MIDI Learn. A clean **Controls** toggle is always one click away and serves as the fallback for organs without artwork.
+5. **Single authoritative loading progress.** Opening an organ presents one centered floating progress card with a determinate progress bar, concise phase text (`Reading organ…`, `Loading pipes…`, `Preparing console…`, `Starting audio…`), percentage, and working **Cancel** (`Esc`), while keeping any previously open organ alive until the replacement succeeds.
+6. **Ruthlessly pruned, scrollable Settings.** Four quiet sections (`Audio`, `Keyboards`, `Sound`, `General`) with live search and exact vertical rail alignment. Physics-grounded acoustics (wind sag, pipe coupling, onset transients, direct/diffuse swell isolation) run automatically under the hood; only genuine user-facing hardware/musical controls appear on primary screens, with optional tuning/EQ/IR controls tucked under collapsed **Advanced** disclosures. Every flex ancestor carries `.min_h(0.0)` and shares the top-level overlay layer so Settings scrolls reliably at any window height.
+7. **Minimal, defensible copy.** Sentence case everywhere, zero tutorial paragraphs in page headers, zero redundant subtitles repeating row labels, and zero engineering HUDs on performance screens.

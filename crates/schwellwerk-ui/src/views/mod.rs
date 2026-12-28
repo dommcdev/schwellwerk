@@ -1,9 +1,11 @@
-//! Top-level views, overlays (guided MIDI sheet), and plain-language file dialogs.
+//! Top-level views, overlays (loading card, guided MIDI sheet), and file dialogs.
 
 pub mod console;
 pub mod diagnostics;
+pub mod dialogs;
 pub mod library;
 pub mod midi_sheet;
+pub mod panel_view;
 pub mod settings;
 pub mod stops;
 pub mod toolbar;
@@ -73,7 +75,7 @@ pub fn pick_ir_file_dialog(s: &AppState, tx: &mut Tx) {
         .filter(|d| d.is_dir())
         .or_else(|| Some(s.xdg.ir_dir()).filter(|d| d.is_dir()));
     let options = rune::FileDialogOptions {
-        title: "Choose Room Recording (WAV)".into(),
+        title: "Choose Room Recording".into(),
         directory: dir,
         ..Default::default()
     }
@@ -102,15 +104,18 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let k = style::kit(cx.system_dark());
     let mut layer = Vec::new();
 
-    let bar = toolbar::view(s, k, &mut layer);
+    let bar = toolbar::view(s, cx, k, &mut layer);
     let dock = workspace_view::view(s, cx, &mut layer);
-    let foot = status_footer(s, k);
+    let foot = alert_footer(s, k);
     midi_sheet::view(s, k, &mut layer);
+    dialogs::loading_card(s, k, &mut layer);
 
     let root = col()
         .key("root")
         .w_full()
         .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
         .fill(k.c.bg_base)
         .on_drop_files(|s: &mut AppState, paths: &[PathBuf], _tx: &mut Tx| {
             if let Some(p) = paths.iter().find(|p| {
@@ -131,98 +136,127 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     rune_kit::root(root, layer)
 }
 
-/// Quiet, conditional status strip — stays completely out of the way while playing,
-/// appearing only when loading, showing a brief confirmation, or reporting a real issue.
-fn status_footer(s: &AppState, k: &rune_kit::Kit) -> Option<El> {
+/// Conditional alert strip — completely absent during normal use, surfacing only
+/// actionable errors, audio dropouts, or active one-press MIDI learning.
+fn alert_footer(s: &AppState, k: &rune_kit::Kit) -> Option<El> {
     let has_dropouts = s.session.is_some()
         && (s.telemetry.deadline_misses > 0 || s.telemetry.stream_underruns > 0);
-    if s.error_message.is_none()
-        && s.loading_label.is_none()
-        && s.status_message.is_none()
-        && !has_dropouts
-    {
+    if s.error_message.is_none() && s.control_learn.is_none() && !has_dropouts {
         return None;
     }
 
-    let mut left = row().gap(8.0).center_y().grow(1.0).min_w(0.0);
+    let mut bar = row()
+        .key("alert-footer")
+        .w_full()
+        .h(30.0)
+        .px(14.0)
+        .gap(12.0)
+        .center_y()
+        .fill(k.c.bg_deep)
+        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak);
+
+    if let Some((_, label, _)) = &s.control_learn {
+        bar = bar
+            .child(style::dot(k.c.text_accent, 7.0))
+            .child(
+                text(format!("Press a MIDI button or pedal to assign to {label}…"))
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_base)
+                    .grow(1.0)
+                    .truncate(),
+            )
+            .child(
+                row()
+                    .key("footer-cancel-learn")
+                    .h(22.0)
+                    .px(8.0)
+                    .center_y()
+                    .radius(5.0)
+                    .hover_fill(k.c.hover)
+                    .role("button")
+                    .focusable(true)
+                    .on_press(|s: &mut AppState| s.cancel_control_midi_learn())
+                    .child(
+                        text("Cancel")
+                            .font(k.ty.text_xsmall_medium)
+                            .color(k.c.text_muted),
+                    ),
+            );
+        return Some(bar);
+    }
+
     if let Some(err) = &s.error_message {
-        left = left
+        bar = bar
             .child(style::dot(Color::srgb(style::BAD), 7.0))
             .child(
                 text(err.clone())
                     .font(k.ty.text_xsmall)
                     .color(Color::srgb(style::BAD))
+                    .grow(1.0)
                     .truncate(),
-            );
-    } else if let Some(loading) = &s.loading_label {
-        left = left
-            .child(style::dot(k.c.text_accent, 7.0))
+            )
             .child(
-                text(loading.clone())
-                    .font(k.ty.text_xsmall)
-                    .color(k.c.text_accent)
-                    .truncate(),
+                row()
+                    .key("footer-open-diag")
+                    .h(22.0)
+                    .px(8.0)
+                    .center_y()
+                    .radius(5.0)
+                    .hover_fill(k.c.hover)
+                    .role("button")
+                    .focusable(true)
+                    .on_press(|s: &mut AppState, tx: &mut Tx| s.open_tab(Tab::Diagnostics, tx))
+                    .child(
+                        text("Diagnostics")
+                            .font(k.ty.text_xsmall_medium)
+                            .color(k.c.text_muted),
+                    ),
+            )
+            .child(
+                row()
+                    .key("footer-dismiss-err")
+                    .h(22.0)
+                    .px(8.0)
+                    .center_y()
+                    .radius(5.0)
+                    .hover_fill(k.c.hover)
+                    .role("button")
+                    .focusable(true)
+                    .on_press(|s: &mut AppState| s.error_message = None)
+                    .child(
+                        text("Dismiss")
+                            .font(k.ty.text_xsmall)
+                            .color(k.c.text_muted),
+                    ),
             );
-    } else if let Some(msg) = &s.status_message {
-        left = left.child(
-            text(msg.clone())
-                .font(k.ty.text_xsmall)
-                .color(k.c.text_muted)
-                .truncate(),
-        );
+        return Some(bar);
     }
 
-    let right = has_dropouts.then(|| {
-        row()
-            .key("footer-dropout-warn")
-            .h(20.0)
-            .px(8.0)
-            .gap(6.0)
-            .center_y()
-            .radius(5.0)
-            .hover_fill(k.c.hover)
-            .role("button")
-            .focusable(true)
-            .help("Audio dropouts detected — open Audio settings to try a safer response speed")
-            .on_press(|s: &mut AppState, tx: &mut Tx| s.open_settings("audio", tx))
-            .child(style::dot(k.c.text_accent, 6.0))
-            .child(
-                text("Audio dropouts — adjust speed")
-                    .font(k.ty.text_xsmall)
-                    .color(k.c.text_accent),
-            )
-    });
-
-    let diag_btn = s.error_message.is_some().then(|| {
-        row()
-            .key("footer-open-diag")
-            .h(20.0)
-            .px(8.0)
-            .center_y()
-            .radius(5.0)
-            .hover_fill(k.c.hover)
-            .role("button")
-            .focusable(true)
-            .on_press(|s: &mut AppState, tx: &mut Tx| s.open_tab(Tab::Diagnostics, tx))
-            .child(
-                text("Diagnostics")
-                    .font(k.ty.text_xsmall)
-                    .color(k.c.text_muted),
-            )
-    });
-
-    Some(
-        row()
-            .key("status-footer")
-            .w_full()
-            .h(28.0)
-            .px(12.0)
-            .gap(12.0)
-            .center_y()
-            .fill(k.c.bg_deep)
-            .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak)
-            .child(left)
-            .children(right)
-            .children(diag_btn),
-    )
+    bar = bar
+        .child(style::dot(k.c.text_accent, 7.0))
+        .child(
+            text("Audio dropouts detected")
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_accent)
+                .grow(1.0)
+                .truncate(),
+        )
+        .child(
+            row()
+                .key("footer-dropout-fix")
+                .h(22.0)
+                .px(8.0)
+                .center_y()
+                .radius(5.0)
+                .hover_fill(k.c.hover)
+                .role("button")
+                .focusable(true)
+                .on_press(|s: &mut AppState, tx: &mut Tx| s.open_settings("audio", tx))
+                .child(
+                    text("Adjust speed")
+                        .font(k.ty.text_xsmall_medium)
+                        .color(k.c.text_accent),
+                ),
+        );
+    Some(bar)
 }

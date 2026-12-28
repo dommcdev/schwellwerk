@@ -10,22 +10,23 @@ use crate::workspace::{Tab, Workspace};
 use rune::{TextEdit, Tx};
 use rune_kit::SelectState;
 use schwellwerk_core::{
-    CouplerId, EnclosureId, ManualId, OrganDefinition, PipeId, PipeVoicingOverride, RankId,
-    RankVoicingOverride, StopId, TremulantId,
+    CouplerId, EnclosureId, ManualId, OrganDefinition, PanelControlTarget, PipeId,
+    PipeVoicingOverride, RankId, RankVoicingOverride, StopId, TremulantId,
 };
 use schwellwerk_dsp::eq::MasterEqParams;
 use schwellwerk_dsp::resampler::ResamplerQuality;
 use schwellwerk_dsp::spatial::RoomControls;
 use schwellwerk_dsp::temperament::Temperament;
 use schwellwerk_engine::{
-    EngineConfig, EngineTelemetry, LiveAudioSession, LoadPolicy, MidiControlAction,
+    EngineConfig, EngineTelemetry, LiveAudioSession, LoadPolicy, LoadProgress, MidiControlAction,
     MidiControlBinding, MidiEnclosureBinding, MidiEventKind, MidiManualBinding, MidiTrigger,
-    OrganEngine, SampleBank, list_audio_output_devices, list_midi_input_ports,
+    OrganEngine, SampleBank, SampleBankError, list_audio_output_devices, list_midi_input_ports,
 };
 use schwellwerk_formats::midi::{MidiSong, MidiTrackMsg, parse_midi_file};
 use schwellwerk_formats::{ImportReport, import_organ, wav::read_wav};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 
@@ -82,7 +83,12 @@ pub fn format_midi_note(note: u8) -> String {
 
 /// Friendly human summary of a manual's current keyboard assignment.
 pub fn format_manual_binding(b: &MidiManualBinding) -> String {
-    let dev = b.device_name.as_deref().unwrap_or("Any keyboard");
+    let dev = b
+        .device_name
+        .as_deref()
+        .map(crate::names::midi_short)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Any keyboard".into());
     let range = if b.is_full_range() {
         "Full keyboard".to_owned()
     } else {
@@ -101,9 +107,14 @@ pub fn format_manual_binding(b: &MidiManualBinding) -> String {
 
 /// Friendly human summary of an enclosure's current expression pedal assignment.
 pub fn format_enclosure_binding(b: &MidiEnclosureBinding) -> String {
-    let dev = b.device_name.as_deref().unwrap_or("Any controller");
+    let dev = b
+        .device_name
+        .as_deref()
+        .map(crate::names::midi_short)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Any controller".into());
     let dir = if b.reversed { " · Reversed" } else { "" };
-    format!("{dev} · Pedal CC {}{dir}", b.cc)
+    format!("{dev} · CC {}{dir}", b.cc)
 }
 
 pub struct LoadedOrganResult {
@@ -115,6 +126,7 @@ pub struct LoadedOrganResult {
     pub resident_mb: f64,
     pub full_equiv_mb: f64,
     pub custom_ir_loaded: Option<String>,
+    pub panel_images: HashMap<PathBuf, (u32, u32, Vec<u8>)>,
 }
 
 pub struct AppState {
@@ -152,11 +164,25 @@ pub struct AppState {
     pub full_equiv_mb: f64,
     pub active_custom_ir_label: Option<String>,
 
-    // Async loading status
-    pub loading_label: Option<String>,
-    load_rx: Option<Receiver<Result<LoadedOrganResult, String>>>,
+    // Async loading status (with determinate progress & cooperative cancellation)
+    pub loading_organ_name: Option<String>,
+    pub loading_progress: Option<Arc<LoadProgress>>,
+    load_rx: Option<Receiver<Result<LoadedOrganResult, LoadError>>>,
     pub status_message: Option<String>,
     pub error_message: Option<String>,
+
+    // Graphical console panels (decoded organ artwork + interactive drag state)
+    pub panel_pixels: HashMap<PathBuf, rune::Pixels>,
+    pub panel_pixels_version: u64,
+    pub active_panel_index: usize,
+    /// When `false` and the organ provides console artwork, render the photorealistic organ console.
+    /// When `true` (or when the organ has no artwork), render the clean modern Controls view.
+    pub console_mode_controls: bool,
+    pub held_panel_notes: HashSet<(ManualId, u8)>,
+    pub active_panel_drag_key: Option<(ManualId, u8)>,
+    pub active_panel_drag_enclosure: Option<(EnclosureId, f32, f32)>,
+    /// Currently open Library row overflow menu index (if any).
+    pub library_row_menu: Option<usize>,
 
     // Detected audio/MIDI endpoints & live MIDI activity monitor
     pub audio_devices: Vec<String>,
@@ -241,10 +267,19 @@ impl AppState {
             resident_mb: 0.0,
             full_equiv_mb: 0.0,
             active_custom_ir_label: None,
-            loading_label: None,
+            loading_organ_name: None,
+            loading_progress: None,
             load_rx: None,
             status_message: None,
             error_message: None,
+            panel_pixels: HashMap::new(),
+            panel_pixels_version: 0,
+            active_panel_index: 0,
+            console_mode_controls: false,
+            held_panel_notes: HashSet::new(),
+            active_panel_drag_key: None,
+            active_panel_drag_enclosure: None,
+            library_row_menu: None,
             audio_devices: Vec::new(),
             midi_ports: Vec::new(),
             connected_midi: Vec::new(),
@@ -344,30 +379,29 @@ impl AppState {
     }
 
     pub fn start_load_organ(&mut self, path: PathBuf) {
-        if self.loading_label.is_some() {
+        if self.loading_progress.is_some() {
             return;
         }
-        self.session = None;
-        self.held_ui_notes.clear();
-        self.midi_sheet = None;
-        self.combination_set_mode = false;
-        self.active_general_slot = None;
-        self.active_sequencer_step = None;
-        self.crescendo_pos = 0.0;
-        self.crescendo_base_stops = None;
-        self.active_midi_notes_ui.clear();
-        self.midi_playing = false;
-        self.is_recording = false;
-        self.recorded_secs = 0.0;
-        self.audio_needs_apply = false;
+        self.menu_open = None;
+        self.library_row_menu = None;
         self.error_message = None;
         self.status_message = None;
-        let name = path
-            .file_stem()
-            .and_then(|n| n.to_str())
-            .unwrap_or("organ")
-            .to_owned();
-        self.loading_label = Some(format!("Loading {name}…"));
+        let name = self
+            .config
+            .library
+            .iter()
+            .find(|e| e.path == path)
+            .map(|e| e.name.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| {
+                path.file_stem()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Organ")
+                    .to_owned()
+            });
+        let progress = LoadProgress::new("Reading organ…");
+        self.loading_organ_name = Some(name);
+        self.loading_progress = Some(progress.clone());
 
         let cfg = self.config.clone();
         let waker = self.waker.clone();
@@ -378,13 +412,20 @@ impl AppState {
         std::thread::Builder::new()
             .name("schwellwerk-loader".into())
             .spawn(move || {
-                let res = load_organ_worker(&path, &cfg);
+                let res = load_organ_worker(&path, &cfg, &progress);
                 let _ = tx.send(res);
                 if let Some(w) = waker {
                     w();
                 }
             })
             .ok();
+    }
+
+    pub fn cancel_load(&mut self) {
+        if let Some(p) = &self.loading_progress {
+            p.cancel();
+            p.set_stage("Cancelling…");
+        }
     }
 
     pub fn reload_organ(&mut self) {
@@ -399,6 +440,13 @@ impl AppState {
         self.organ_path = None;
         self.import_report = None;
         self.user_memory = OrganUserMemory::default();
+        self.panel_pixels.clear();
+        self.panel_pixels_version += 1;
+        self.active_panel_index = 0;
+        self.console_mode_controls = false;
+        self.held_panel_notes.clear();
+        self.active_panel_drag_key = None;
+        self.active_panel_drag_enclosure = None;
         self.held_ui_notes.clear();
         self.midi_sheet = None;
         self.combination_set_mode = false;
@@ -419,10 +467,10 @@ impl AppState {
         self.clip_hold_l = 0.0;
         self.clip_hold_r = 0.0;
         self.ws.close_organ_tabs();
-        self.status_message = Some("Organ closed.".into());
+        self.status_message = None;
     }
 
-    /// Poll background load completions, 30 Hz telemetry, level meters, and guided MIDI Learn.
+    /// Poll background load completions, progress animation, 30 Hz telemetry, meters, and MIDI Learn.
     pub fn poll(&mut self, now: f64) -> bool {
         self.now_secs = now;
         let mut changed = false;
@@ -436,9 +484,28 @@ impl AppState {
             && let Ok(result) = rx.try_recv()
         {
             self.load_rx = None;
-            self.loading_label = None;
+            self.loading_organ_name = None;
+            self.loading_progress = None;
             match result {
                 Ok(loaded) => {
+                    // Release previous audio session cleanly right before starting the new one.
+                    self.session = None;
+                    self.held_ui_notes.clear();
+                    self.held_panel_notes.clear();
+                    self.active_panel_drag_key = None;
+                    self.active_panel_drag_enclosure = None;
+                    self.midi_sheet = None;
+                    self.combination_set_mode = false;
+                    self.active_general_slot = None;
+                    self.active_sequencer_step = None;
+                    self.crescendo_pos = 0.0;
+                    self.crescendo_base_stops = None;
+                    self.active_midi_notes_ui.clear();
+                    self.midi_playing = false;
+                    self.is_recording = false;
+                    self.recorded_secs = 0.0;
+                    self.audio_needs_apply = false;
+
                     match LiveAudioSession::start(
                         loaded.engine,
                         self.config.audio_device.as_deref(),
@@ -537,15 +604,21 @@ impl AppState {
                             );
                             self.save_config();
 
+                            self.panel_pixels.clear();
+                            for (img_path, (w, h, rgba)) in loaded.panel_images {
+                                self.panel_pixels
+                                    .insert(img_path, rune::Pixels::from_rgba(w, h, rgba));
+                            }
+                            self.panel_pixels_version += 1;
+                            self.active_panel_index = 0;
+                            self.console_mode_controls = loaded.organ.panels.is_empty();
+
                             self.organ_path = Some(loaded.path);
                             self.load_secs = loaded.load_secs;
                             self.resident_mb = loaded.resident_mb;
                             self.full_equiv_mb = loaded.full_equiv_mb;
                             self.active_custom_ir_label = loaded.custom_ir_loaded;
-                            self.status_message = Some(format!(
-                                "{} ready.",
-                                loaded.organ.metadata.name
-                            ));
+                            self.status_message = None;
                             self.import_report = Some(loaded.report);
                             self.organ = Some(loaded.organ);
                             self.session = Some(session);
@@ -556,10 +629,18 @@ impl AppState {
                         }
                     }
                 }
-                Err(e) => {
+                Err(LoadError::Cancelled) => {
+                    // Clean cancellation: keep previous organ untouched, no error banner.
+                }
+                Err(LoadError::Failed(e)) => {
                     self.error_message = Some(e);
                 }
             }
+            changed = true;
+        }
+
+        if self.loading_progress.is_some() && now - self.last_telemetry_poll >= 0.05 {
+            self.last_telemetry_poll = now;
             changed = true;
         }
 
@@ -908,12 +989,71 @@ impl AppState {
         self.active_sequencer_step = None;
         self.crescendo_pos = 0.0;
         self.crescendo_base_stops = None;
-        self.active_midi_notes_ui.clear();
-        self.midi_playing = false;
-        self.is_recording = false;
-        self.recorded_secs = 0.0;
         if let Some(sess) = &self.session {
             sess.controller.general_cancel();
+        }
+    }
+
+    pub fn panel_note_down(&mut self, manual_id: ManualId, midi_note: u8) {
+        if self.held_panel_notes.insert((manual_id, midi_note))
+            && let Some(sess) = &self.session
+        {
+            sess.controller
+                .key_down(UI_DEVICE_ID, manual_id, midi_note, 100);
+        }
+    }
+
+    pub fn panel_note_up(&mut self, manual_id: ManualId, midi_note: u8) {
+        if self.held_panel_notes.remove(&(manual_id, midi_note))
+            && let Some(sess) = &self.session
+        {
+            sess.controller.key_up(UI_DEVICE_ID, manual_id, midi_note);
+        }
+    }
+
+    pub fn is_panel_key_down(&self, manual_id: ManualId, midi_note: u8) -> bool {
+        if self.held_panel_notes.contains(&(manual_id, midi_note)) {
+            return true;
+        }
+        if manual_id == self.active_manual
+            && (self.held_ui_notes.contains(&midi_note)
+                || self.active_midi_notes_ui.contains(&midi_note))
+        {
+            return true;
+        }
+        false
+    }
+
+    pub fn is_panel_control_on(&self, target: &PanelControlTarget) -> bool {
+        match *target {
+            PanelControlTarget::Stop(id) => self.is_stop_on(id),
+            PanelControlTarget::Coupler(id) => self.is_coupler_on(id),
+            PanelControlTarget::Tremulant(id) => self.is_tremulant_on(id),
+            PanelControlTarget::Setter => self.combination_set_mode,
+            PanelControlTarget::Blower => self.config.blower_ambient_enabled,
+            PanelControlTarget::ManualKey {
+                manual_id,
+                midi_note,
+            } => self.is_panel_key_down(manual_id, midi_note),
+            _ => false,
+        }
+    }
+
+    pub fn activate_panel_control(&mut self, target: &PanelControlTarget) {
+        match *target {
+            PanelControlTarget::Stop(id) => self.toggle_stop(id),
+            PanelControlTarget::Coupler(id) => self.toggle_coupler(id),
+            PanelControlTarget::Tremulant(id) => self.toggle_tremulant(id),
+            PanelControlTarget::Combination(id) => self.recall_combination(id),
+            PanelControlTarget::GeneralCancel => self.general_cancel(),
+            PanelControlTarget::Setter => {
+                self.combination_set_mode = !self.combination_set_mode;
+            }
+            PanelControlTarget::Blower => {
+                let next = !self.config.blower_ambient_enabled;
+                self.set_blower_ambient_enabled(next);
+            }
+            PanelControlTarget::Enclosure(_) | PanelControlTarget::ManualKey { .. } => {}
         }
     }
 
@@ -988,43 +1128,6 @@ impl AppState {
         };
         self.combination_set_mode = false;
         self.press_general(next);
-    }
-
-    pub fn sequencer_append_current(&mut self) {
-        let Some(sess) = &self.session else {
-            return;
-        };
-        let next_num = self.user_memory.sequencer.len() + 1;
-        let name = format!("Step {next_num}");
-        if let Some(combo) = sess
-            .controller
-            .capture_combination(1000 + next_num as u32, name.clone())
-        {
-            self.user_memory.sequencer.push(combo);
-            self.active_sequencer_step = Some(self.user_memory.sequencer.len() - 1);
-            self.active_general_slot = None;
-            if let Some(path) = &self.organ_path {
-                let _ = self.user_memory.save_for_organ(&self.xdg, path);
-            }
-            self.status_message = Some(format!("Added {name} to recital sequencer."));
-        }
-    }
-
-    pub fn sequencer_delete_active(&mut self) {
-        let Some(idx) = self.active_sequencer_step else {
-            return;
-        };
-        if idx < self.user_memory.sequencer.len() {
-            self.user_memory.sequencer.remove(idx);
-            self.active_sequencer_step = if self.user_memory.sequencer.is_empty() {
-                None
-            } else {
-                Some(idx.min(self.user_memory.sequencer.len() - 1))
-            };
-            if let Some(path) = &self.organ_path {
-                let _ = self.user_memory.save_for_organ(&self.xdg, path);
-            }
-        }
     }
 
     pub fn step_sequencer(&mut self, delta: isize) {
@@ -1266,72 +1369,10 @@ impl AppState {
         }
     }
 
-    pub fn set_wind_enabled(&mut self, enabled: bool) {
-        self.config.wind_enabled = enabled;
-        if let Some(sess) = &self.session {
-            sess.controller.set_wind_enabled(enabled);
-        }
-        self.save_config();
-    }
-
-    pub fn set_wind_strength(&mut self, strength: f32, persist: bool) {
-        self.config.wind_strength = strength.clamp(0.0, 2.5);
-        if let Some(sess) = &self.session {
-            sess.controller.set_wind_strength(self.config.wind_strength);
-        }
-        if persist {
-            self.user_memory.midi_enclosure_bindings = self.config.midi_enclosure_bindings.clone();
-            if let Some(path) = &self.organ_path {
-                let _ = self.user_memory.save_for_organ(&self.xdg, path);
-            }
-            self.save_config();
-        }
-    }
-
-    pub fn set_allow_wet_wind_pitch_mod(&mut self, allow: bool) {
-        self.config.allow_wet_wind_pitch_mod = allow;
-        if let Some(sess) = &self.session {
-            sess.controller.set_allow_wet_wind_pitch_mod(allow);
-        }
-        self.save_config();
-    }
-
-    pub fn set_pipe_coupling_enabled(&mut self, enabled: bool) {
-        self.config.pipe_coupling_enabled = enabled;
-        if let Some(sess) = &self.session {
-            sess.controller.set_pipe_coupling_enabled(enabled);
-        }
-        self.save_config();
-    }
-
     pub fn set_blower_ambient_enabled(&mut self, enabled: bool) {
         self.config.blower_ambient_enabled = enabled;
         if let Some(sess) = &self.session {
             sess.controller.set_blower_ambient_enabled(enabled);
-        }
-        self.save_config();
-    }
-
-    pub fn set_key_action_noise_enabled(&mut self, enabled: bool) {
-        self.config.key_action_noise_enabled = enabled;
-        if let Some(sess) = &self.session {
-            sess.controller.set_key_action_noise_enabled(enabled);
-        }
-        self.save_config();
-    }
-
-    pub fn set_wet_direct_diffuse_enabled(&mut self, enabled: bool) {
-        self.config.wet_direct_diffuse_enabled = enabled;
-        if let Some(sess) = &self.session {
-            sess.controller.set_wet_direct_diffuse_enabled(enabled);
-        }
-        self.save_config();
-    }
-
-    pub fn set_spectral_sustain_enabled(&mut self, enabled: bool) {
-        self.config.spectral_sustain_enabled = enabled;
-        if let Some(sess) = &self.session {
-            sess.controller.set_spectral_sustain_enabled(enabled);
         }
         self.save_config();
     }
@@ -1451,21 +1492,6 @@ impl AppState {
         }
     }
 
-    pub fn set_natural_variation(&mut self, amount: f32, persist: bool) {
-        self.config.natural_variation = amount.clamp(0.0, 1.0);
-        if let Some(sess) = &self.session {
-            sess.controller
-                .set_natural_variation(self.config.natural_variation);
-        }
-        if persist {
-            self.user_memory.midi_enclosure_bindings = self.config.midi_enclosure_bindings.clone();
-            if let Some(path) = &self.organ_path {
-                let _ = self.user_memory.save_for_organ(&self.xdg, path);
-            }
-            self.save_config();
-        }
-    }
-
     pub fn set_touch_sensitivity(&mut self, amount: f32, persist: bool) {
         self.config.touch_sensitivity = amount.clamp(0.0, 1.0);
         if let Some(sess) = &self.session {
@@ -1481,85 +1507,11 @@ impl AppState {
         }
     }
 
-    pub fn press_divisional(&mut self, manual_id: ManualId, slot: usize) {
-        if slot >= crate::config::USER_DIVISIONAL_SLOTS {
-            return;
-        }
-        let Some(sess) = &self.session else {
-            return;
-        };
-        if self.combination_set_mode {
-            let name = format!("Div {} · {}", manual_id, slot + 1);
-            if let Some(combo) = sess.controller.capture_divisional(
-                manual_id,
-                2000 + (manual_id as u32) * 16 + slot as u32,
-                name.clone(),
-            ) {
-                let slots = self
-                    .user_memory
-                    .divisionals
-                    .entry(manual_id)
-                    .or_insert_with(|| vec![None; crate::config::USER_DIVISIONAL_SLOTS]);
-                if slots.len() < crate::config::USER_DIVISIONAL_SLOTS {
-                    slots.resize(crate::config::USER_DIVISIONAL_SLOTS, None);
-                }
-                slots[slot] = Some(combo);
-                self.combination_set_mode = false;
-                if let Some(path) = &self.organ_path {
-                    let _ = self.user_memory.save_for_organ(&self.xdg, path);
-                }
-                self.status_message = Some(format!("Saved divisional preset {name}."));
-            }
-        } else if let Some(Some(combo)) = self
-            .user_memory
-            .divisionals
-            .get(&manual_id)
-            .and_then(|v| v.get(slot))
-        {
-            sess.controller.apply_combination(combo);
-        } else {
-            self.status_message = Some(format!(
-                "Divisional {} is empty — click Set, then click {} to save this division's stops.",
-                slot + 1,
-                slot + 1
-            ));
-        }
-    }
-
-    pub fn set_temperature_delta_c(&mut self, delta_c: f32, persist: bool) {
-        self.config.temperature_delta_c = delta_c.clamp(-10.0, 10.0);
-        if let Some(sess) = &self.session {
-            sess.controller
-                .set_temperature_delta_c(self.config.temperature_delta_c);
-        }
-        if persist {
-            self.user_memory.midi_enclosure_bindings = self.config.midi_enclosure_bindings.clone();
-            if let Some(path) = &self.organ_path {
-                let _ = self.user_memory.save_for_organ(&self.xdg, path);
-            }
-            self.save_config();
-        }
-    }
-
     pub fn set_release_tail_scale(&mut self, scale: f32, persist: bool) {
         self.config.release_tail_scale = scale.clamp(0.15, 1.0);
         if let Some(sess) = &self.session {
             sess.controller
                 .set_release_tail_scale(self.config.release_tail_scale);
-        }
-        if persist {
-            self.user_memory.midi_enclosure_bindings = self.config.midi_enclosure_bindings.clone();
-            if let Some(path) = &self.organ_path {
-                let _ = self.user_memory.save_for_organ(&self.xdg, path);
-            }
-            self.save_config();
-        }
-    }
-
-    pub fn set_stereo_width(&mut self, width: f32, persist: bool) {
-        self.config.stereo_width = width.clamp(0.0, 1.5);
-        if let Some(sess) = &self.session {
-            sess.controller.set_stereo_width(self.config.stereo_width);
         }
         if persist {
             self.user_memory.midi_enclosure_bindings = self.config.midi_enclosure_bindings.clone();
@@ -1803,6 +1755,22 @@ impl AppState {
         }
     }
 
+    pub fn move_library_entry(&mut self, index: usize, delta: isize) {
+        let len = self.config.library.len();
+        let target = (index as isize + delta).clamp(0, len.saturating_sub(1) as isize) as usize;
+        if index < len && target != index {
+            self.config.move_library_entry(index, target);
+            self.save_config();
+        }
+    }
+
+    pub fn remove_library_entry(&mut self, index: usize) {
+        if index < self.config.library.len() {
+            self.config.remove_library_entry(index);
+            self.save_config();
+        }
+    }
+
     /// Start or stop live 24-bit stereo WAV audio recording.
     pub fn toggle_recording(&mut self) {
         let Some(sess) = &self.session else {
@@ -1875,20 +1843,122 @@ impl AppState {
     }
 }
 
-fn load_organ_worker(path: &Path, cfg: &AppConfig) -> Result<LoadedOrganResult, String> {
+enum LoadError {
+    Cancelled,
+    Failed(String),
+}
+
+fn decode_panel_images(
+    organ: &OrganDefinition,
+    progress: &LoadProgress,
+) -> Result<HashMap<PathBuf, (u32, u32, Vec<u8>)>, LoadError> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    for panel in &organ.panels {
+        for bg in &panel.backgrounds {
+            if seen.insert(bg.path.clone()) {
+                paths.push(bg.path.clone());
+            }
+        }
+        for ctrl in &panel.controls {
+            for p in ctrl
+                .image_off
+                .iter()
+                .chain(ctrl.image_on.iter())
+                .chain(ctrl.stage_images.iter())
+            {
+                if seen.insert(p.clone()) {
+                    paths.push(p.clone());
+                }
+            }
+        }
+    }
+    if paths.is_empty() {
+        return Ok(HashMap::new());
+    }
+    progress.set_stage("Preparing console…");
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8)
+        .min(paths.len());
+    let out = std::sync::Mutex::new(HashMap::with_capacity(paths.len()));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let paths_ref = &paths;
+            let out_ref = &out;
+            let next_ref = &next;
+            scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    if progress.is_cancelled() {
+                        return;
+                    }
+                    let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= paths_ref.len() {
+                        break;
+                    }
+                    let path = &paths_ref[i];
+                    if let Ok(img) = image::open(path) {
+                        let rgba = img.to_rgba8();
+                        let (w, h) = rgba.dimensions();
+                        local.push((path.clone(), (w, h, rgba.into_raw())));
+                    }
+                }
+                if !local.is_empty()
+                    && let Ok(mut g) = out_ref.lock()
+                {
+                    for (k, v) in local {
+                        g.insert(k, v);
+                    }
+                }
+            });
+        }
+    });
+    if progress.is_cancelled() {
+        return Err(LoadError::Cancelled);
+    }
+    Ok(out.into_inner().unwrap_or_default())
+}
+
+fn load_organ_worker(
+    path: &Path,
+    cfg: &AppConfig,
+    progress: &LoadProgress,
+) -> Result<LoadedOrganResult, LoadError> {
     let t0 = Instant::now();
-    let (organ, report) = import_organ(path).map_err(|e| format!("Could not open organ: {e}"))?;
+    progress.set_stage("Reading organ…");
+    let (organ, report) =
+        import_organ(path).map_err(|e| LoadError::Failed(format!("Could not open organ: {e}")))?;
+    if progress.is_cancelled() {
+        return Err(LoadError::Cancelled);
+    }
 
     let mut bank = SampleBank::with_policy(LoadPolicy::HybridStream {
         attack_preload_ms: 400,
         release_preload_ms: 300,
     });
-    bank.load_all_ranks(&organ)
-        .map_err(|e| format!("Could not load pipe audio: {e}"))?;
-    if cfg.spectral_sustain_enabled {
-        let _ = bank.analyze_flue_spectral_sustains(&organ);
+    bank.load_all_ranks_with_progress(&organ, Some(progress))
+        .map_err(|e| match e {
+            SampleBankError::Cancelled => LoadError::Cancelled,
+            other => LoadError::Failed(format!("Could not load pipe audio: {other}")),
+        })?;
+    if progress.is_cancelled() {
+        return Err(LoadError::Cancelled);
     }
 
+    let panel_images = decode_panel_images(&organ, progress)?;
+
+    if cfg.spectral_sustain_enabled {
+        progress.set_stage("Preparing audio…");
+        let _ = bank.analyze_flue_spectral_sustains(&organ);
+        if progress.is_cancelled() {
+            return Err(LoadError::Cancelled);
+        }
+    }
+
+    progress.set_stage("Starting audio…");
     let resident_mb = bank.resident_bytes() as f64 / (1024.0 * 1024.0);
     let full_equiv_mb = bank.full_equivalent_bytes() as f64 / (1024.0 * 1024.0);
 
@@ -1975,6 +2045,7 @@ fn load_organ_worker(path: &Path, cfg: &AppConfig) -> Result<LoadedOrganResult, 
         resident_mb,
         full_equiv_mb,
         custom_ir_loaded,
+        panel_images,
     })
 }
 

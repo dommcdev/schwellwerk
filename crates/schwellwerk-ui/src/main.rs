@@ -5,8 +5,11 @@
 
 mod config;
 mod icons;
+mod names;
 mod state;
 mod style;
+#[cfg(test)]
+mod ui_tests;
 mod views;
 mod workspace;
 
@@ -50,6 +53,15 @@ fn qwerty_semitone(c: char) -> Option<u8> {
 
 fn on_key(s: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
     if event.key == Key::Escape {
+        if s.loading_progress.is_some() {
+            s.cancel_load();
+            return true;
+        }
+        if s.menu_open.is_some() || s.library_row_menu.is_some() {
+            s.menu_open = None;
+            s.library_row_menu = None;
+            return true;
+        }
         if s.midi_sheet.is_some() {
             s.close_midi_sheet();
             return true;

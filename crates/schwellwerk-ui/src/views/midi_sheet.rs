@@ -72,8 +72,7 @@ fn action_card(
     key: &str,
     glyph: &'static rune::Icon,
     title: &str,
-    subtitle: &str,
-    description: &str,
+    instruction: &str,
     active: bool,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
@@ -83,9 +82,9 @@ fn action_card(
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .min_h(128.0)
+        .min_h(92.0)
         .px(16.0)
-        .py(16.0)
+        .py(14.0)
         .gap(6.0)
         .radius(10.0)
         .fill(if active {
@@ -126,14 +125,9 @@ fn action_card(
                 ),
         )
         .child(
-            text(subtitle.to_owned())
-                .font(k.ty.ui_medium)
-                .color(if active { accent } else { k.c.text_accent }),
-        )
-        .child(
-            text(description.to_owned())
+            text(instruction.to_owned())
                 .font(k.ty.text_small)
-                .color(k.c.text_muted)
+                .color(if active { accent } else { k.c.text_muted })
                 .wrap(),
         )
 }
@@ -157,7 +151,7 @@ fn manual_sheet_body(
         .find(|b| b.manual_id == manual_id)
         .cloned();
 
-    // 1. Two big, unmistakable primary action cards
+    // 1. Two concise primary action cards
     let cards = row()
         .w_full()
         .gap(12.0)
@@ -165,10 +159,9 @@ fn manual_sheet_body(
         .child(action_card(
             k,
             "sheet-any-key",
-            &icons::MIDI,
+            &icons::KEYBOARD,
             "Detect keyboard",
-            "Press any key",
-            "Use a whole keyboard or pedalboard for this manual.",
+            "Press any key to assign the full keyboard.",
             any_active,
             |s: &mut AppState| s.start_sheet_any_key(),
         ))
@@ -177,8 +170,7 @@ fn manual_sheet_body(
             "sheet-key-range",
             &icons::SLIDERS,
             "Detect key range",
-            "Press lowest, then highest key",
-            "Split one keyboard across manuals, or match a compact keyboard.",
+            "Press lowest, then highest key for a split range.",
             range_active,
             |s: &mut AppState| s.start_sheet_key_range(),
         ));
@@ -206,7 +198,7 @@ fn manual_sheet_body(
         );
 
         let step_title = match &sheet.mode {
-            MidiLearnMode::AnyKey { .. } => "Listening for a key press…",
+            MidiLearnMode::AnyKey { .. } => "Press a key…",
             MidiLearnMode::RangeLow { .. } => "Step 1 of 2 — Press the lowest key",
             MidiLearnMode::RangeHigh { .. } => "Step 2 of 2 — Press the highest key",
             _ => "Listening…",
@@ -245,16 +237,14 @@ fn manual_sheet_body(
                         .grow(1.0)
                         .min_w(0.0)
                         .child(
-                            text(format!("Assigned: {summary}"))
+                            text(format!("Assigned to {summary}"))
                                 .font(k.ty.ui_medium)
                                 .color(k.c.text_base),
                         )
                         .child(
-                            text(format!(
-                                "Play a few keys on your keyboard to test it.{note_hint}"
-                            ))
-                            .font(k.ty.text_small)
-                            .color(k.c.text_muted),
+                            text(format!("Play a key to test.{note_hint}"))
+                                .font(k.ty.text_small)
+                                .color(k.c.text_muted),
                         ),
                 )
                 .child(
@@ -415,8 +405,7 @@ fn enclosure_sheet_body(
         "sheet-pedal-sweep",
         &icons::SLIDERS,
         "Detect expression pedal",
-        "Move pedal from closed to open",
-        "Rock your swell pedal smoothly through its full travel to detect and calibrate it automatically.",
+        "Move the pedal from closed to open to calibrate it.",
         listening,
         |s: &mut AppState| s.start_sheet_pedal_sweep(),
     );
@@ -427,13 +416,13 @@ fn enclosure_sheet_body(
         let desc = sheet
             .feedback
             .clone()
-            .unwrap_or_else(|| "Move your expression pedal from closed to open.".into());
+            .unwrap_or_else(|| "Move the pedal through its full travel.".into());
         content = content.child(
             Callout::info()
-                .title("Listening for expression pedal movement…")
+                .title("Move expression pedal…")
                 .description(desc)
                 .action(
-                    Button::new("Stop listening")
+                    Button::new("Cancel")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .on_press(|s: &mut AppState| s.cancel_sheet_listening())
@@ -453,7 +442,7 @@ fn enclosure_sheet_body(
                 .fill(Color::srgb(style::OK).alpha(0.10))
                 .child(style::dot(Color::srgb(style::OK), 8.0))
                 .child(
-                    text(format!("Assigned: {}", format_enclosure_binding(b)))
+                    text(format!("Assigned to {}", format_enclosure_binding(b)))
                         .font(k.ty.ui_medium)
                         .color(k.c.text_base)
                         .grow(1.0),

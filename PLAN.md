@@ -9,7 +9,7 @@ This is the durable record of Dominic's decisions and the sound-quality, perform
 3. **Zero allocations on the real-time audio thread.** Every DSP change must preserve lock-free, allocation-free callback execution and pass real-time safety tests.
 4. **Honest parity before claiming superiority.** On our 27 December Friesach A/B comparison, Schwellwerk matched GrandOrgue's tone with slightly cleaner staccato release seams (`0.947` mean NCC) and ~10× faster load/render, but missed GrandOrgue's blower/ambient/key-action utility layers and had not yet wired several high-impact acoustic models from the research library.
 
-## Roadmap (Status · 27 December 2026 — All Phases 1–3 Complete)
+## Roadmap (Status · 28 December 2026 — Phases 1–4 Complete)
 
 ### Phase 1 · Source-level pipe physics (Done)
 
@@ -26,6 +26,12 @@ This is the durable record of Dominic's decisions and the sound-quality, perform
 
 6. **Direct/diffuse split & hybrid spectral flue sustain.** Built zero-latency inter-channel coherence `DirectDiffuseSplitter` + wet release-tail swell isolation (`direct_diffuse.rs`) AND parallel offline harmonic flue analyzer + 32-harmonic coupled-trig synthesizer (`spectral_sustain.rs`: `1,487/1,749` Friesach flues and `1,052/1,070` Lemmer flues at `0.990` mean harmonicity, `544 B/pipe`, `0.31–0.55 s` analysis, matching plain wet flues within `0.06–0.29 dB` across all bands while unlocking living wind pitch-sag and pipe coupling on wet flues with zero room-tail wobble).
 7. **Swell-box, Reed, and Tremulant A/B verification.** Caught and fixed a 250 Hz parallel phase-cancellation notch in `SwellBoxProcessor` with a strictly monotonic minimum-phase Dal Moro/Braasch shutter chain, and rendered loudness-matched (`-20.0 dBFS`), time-aligned GrandOrgue vs. Schwellwerk comparisons in `~/Downloads/friesach-comparison/` (`4–10 kHz` swell range `+10.25 dB` vs GrandOrgue `+3.10 dB`, `35.6× RT`, `0.9844` mean release NCC).
+
+### Phase 4 · Apple/GNOME-grade UI/UX & Photorealistic Console Artwork (Done)
+
+8. **Native organ console artwork (`panel_view.rs`).** Imported graphical console panels from both GrandOrgue `.organ` (`[Organ]`, `[Panel001..N]`, switches, enclosures, manual keys) and Hauptwerk XML (`DisplayPage`, `ImageSet`/`ImageSetInstance`, exact `KeyImageSet` spacing, `TextInstance` piston labels) into `OrganDefinition::panels`, rendered aspect-preserved with per-control `rune::memo`, drag glissandi, wheel swell shoes, right-click MIDI Learn, and a clean **Controls** fallback toggle.
+9. **Determinate organ loading progress & cooperative cancellation.** Added atomic `LoadProgress` in `SampleBank::load_all_ranks_with_progress`, parallel panel image decoding, and a single floating modal progress card (`dialogs.rs`) with live percentage and working `Cancel` (`Esc`) that preserves the previously open organ if cancelled.
+10. **Toolbar, Library, Stops, Settings overhaul & scroll fix.** Enforced strict No-Organ vs. Organ-Open toolbar separation with icon-backed Audio & Keyboard popovers (`names.rs` device humanizer), fixed Settings scrolling (removed nested `rune_kit::root`, threaded top-level `layer`, enforced `.min_h(0.0)` across all flex ancestors, verified via `rune::Runtime` wheel-scroll unit test), fixed responsive `.flex_wrap()` across Stops/Console/Settings, pruned all internal DSP/physics toggles from Settings UI, and visually audited 12 headless GPU screenshots across Friesach, Lemmer, and dark/light themes.
 
 ## How we verify progress
 

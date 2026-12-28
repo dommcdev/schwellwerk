@@ -1,305 +1,293 @@
-//! Organ library tab (start page), following GNOME HIG empty states and boxed lists.
+//! Organ library — calm first-run experience and clean organ picker.
 
-use crate::config::{OrganLibraryEntry, now_epoch_secs};
+use crate::config::OrganLibraryEntry;
 use crate::icons;
 use crate::state::AppState;
 use crate::style;
-use crate::views;
-use rune::{Cx, El, ScrollSpec, Tx, col, el, row, text, text_input};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
-
-const SEARCH_FROM: usize = 5;
-
-fn ago(epoch: i64) -> String {
-    if epoch <= 0 {
-        return String::new();
-    }
-    let d = (now_epoch_secs() - epoch).max(0);
-    match d {
-        0..86_400 => "Today".into(),
-        86_400..172_800 => "Yesterday".into(),
-        172_800..2_592_000 => format!("{} days ago", d / 86_400),
-        _ => format!("{} months ago", d / 2_592_000),
-    }
-}
+use crate::views::{open_organ_dialog, pick_organ_folder_dialog};
+use rune::{Cx, El, ScrollSpec, Tx, col, el, row, text};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
+    Placement, TextField,
+};
 
 fn organ_row(
     s: &AppState,
     k: &Kit,
-    index: usize,
     entry: &OrganLibraryEntry,
-    first: bool,
-    last: bool,
+    index: usize,
+    total: usize,
+    layer: &mut Vec<El>,
 ) -> El {
-    let loaded = s.organ_path.as_deref() == Some(entry.path.as_path());
-    let usable = entry.exists();
-    let busy = s.loading_label.is_some();
-    let path_for_load = entry.path.clone();
+    let is_open = s.organ_path.as_ref() == Some(&entry.path);
+    let is_loading = s.loading_progress.is_some();
+    let path_open = entry.path.clone();
 
-    let title = row()
-        .gap(8.0)
-        .center_y()
-        .child(
-            text(entry.display_name())
-                .font(k.ty.body_medium)
-                .color(if usable { k.c.text_base } else { k.c.text_faint })
-                .truncate(),
-        )
-        .children(loaded.then(|| style::badge(k, "Playing", k.c.text_accent)))
-        .children((!usable).then(|| style::badge(k, "Missing", k.c.danger.icon)));
-
-    let sub_text = if !entry.builder.is_empty() {
+    let subtitle = if !entry.builder.is_empty() {
         entry.builder.clone()
     } else {
-        style::shorten_home(&entry.path)
+        entry
+            .path
+            .parent()
+            .map(style::shorten_home)
+            .unwrap_or_else(|| style::shorten_home(&entry.path))
     };
 
-    let words = col()
+    let title_row = row()
+        .gap(8.0)
+        .center_y()
+        .children(entry.favorite.then(|| style::glyph(&icons::STAR, 13.0, k.c.text_accent)))
+        .child(
+            text(entry.name.clone())
+                .font(k.ty.body_medium)
+                .color(k.c.text_base)
+                .truncate(),
+        )
+        .children(is_open.then(|| style::badge(k, "Open", k.c.text_accent)));
+
+    let info = col()
         .gap(2.0)
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .help(entry.path.display().to_string())
-        .child(title)
+        .child(title_row)
         .child(
-            text(sub_text)
+            text(subtitle)
                 .font(k.ty.text_small)
                 .color(k.c.text_muted)
                 .truncate(),
         );
 
-    let load_btn = Button::new(if loaded { "Reload" } else { "Play" })
-        .variant(if loaded {
-            ButtonVariant::Ghost
-        } else {
+    let open_btn = Button::new(if is_open { "Reload" } else { "Open" })
+        .variant(if is_open {
             ButtonVariant::Outline
+        } else {
+            ButtonVariant::Submit
         })
-        .disabled(!usable || busy)
-        .on_press(move |s: &mut AppState| s.start_load_organ(path_for_load.clone()))
+        .control_size(ControlSize::Small)
+        .disabled(is_loading)
+        .on_press(move |s: &mut AppState| s.start_load_organ(path_open.clone()))
         .build(k);
 
-    let small = |glyph: &'static rune::Icon, help: &str, disabled: bool| {
-        IconButton::new(glyph)
-            .control_size(ControlSize::Small)
-            .variant(IconButtonVariant::GhostMuted)
-            .help(help.to_owned())
-            .disabled(disabled)
-    };
+    let more_trigger = IconButton::new(&icons::MORE)
+        .variant(IconButtonVariant::GhostMuted)
+        .help("More actions")
+        .on_press(move |s: &mut AppState| {
+            s.library_row_menu = if s.library_row_menu == Some(index) {
+                None
+            } else {
+                Some(index)
+            };
+        })
+        .build(k);
 
-    let fav_btn = Button::new(if entry.favorite { "★" } else { "☆" })
-        .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
-        .on_press(move |s: &mut AppState| s.toggle_favorite_organ(index))
-        .build(k)
-        .help(if entry.favorite {
-            "Remove from favorites"
-        } else {
-            "Mark as favorite"
-        });
-
-    let more = row()
-        .gap(0.0)
-        .center_y()
-        .group_opacity(0.0, 1.0)
-        .child(fav_btn)
-        .child(
-            small(&icons::ARROW_UP, "Move up", first)
-                .on_press(move |s: &mut AppState| {
-                    s.config.move_library_entry(index, index.saturating_sub(1));
-                    s.save_config();
-                })
-                .build(k),
-        )
-        .child(
-            small(&icons::ARROW_DOWN, "Move down", last)
-                .on_press(move |s: &mut AppState| {
-                    s.config.move_library_entry(index, index + 1);
-                    s.save_config();
-                })
-                .build(k),
-        )
-        .child(
-            small(&icons::TRASH, "Remove from library", loaded)
-                .on_press(move |s: &mut AppState| {
-                    s.config.remove_library_entry(index);
-                    s.save_config();
-                })
-                .build(k),
+    let mut more_menu_builder = Menu::new(format!("lib-row-menu-{index}"))
+        .trigger(more_trigger)
+        .open(s.library_row_menu == Some(index))
+        .placement(Placement::BottomEnd)
+        .on_close(|s: &mut AppState| s.library_row_menu = None)
+        .item(
+            MenuItem::new(if entry.favorite {
+                "Remove from favorites"
+            } else {
+                "Add to favorites"
+            })
+            .on_select(move |s: &mut AppState| {
+                s.library_row_menu = None;
+                s.toggle_favorite_organ(index);
+            }),
         );
+    if index > 0 {
+        more_menu_builder = more_menu_builder.item(MenuItem::new("Move up").on_select(
+            move |s: &mut AppState| {
+                s.library_row_menu = None;
+                s.move_library_entry(index, -1);
+            },
+        ));
+    }
+    if index + 1 < total {
+        more_menu_builder = more_menu_builder.item(MenuItem::new("Move down").on_select(
+            move |s: &mut AppState| {
+                s.library_row_menu = None;
+                s.move_library_entry(index, 1);
+            },
+        ));
+    }
+    let more_menu = more_menu_builder
+        .separator()
+        .item(
+            MenuItem::new("Remove from library")
+                .danger(true)
+                .on_select(move |s: &mut AppState| {
+                    s.library_row_menu = None;
+                    s.remove_library_entry(index);
+                }),
+        )
+        .build(k, layer);
 
     row()
-        .key(format!("organ-{index}"))
+        .key(format!("organ-row-{index}"))
         .w_full()
-        .min_h(60.0)
+        .min_h(58.0)
         .px(16.0)
         .py(10.0)
-        .gap(16.0)
+        .gap(12.0)
         .center_y()
-        .hover_group()
         .hover_fill(k.c.hover)
-        .child(words)
-        .child(
-            text(ago(entry.last_used_epoch))
-                .font(k.ty.text_small)
-                .color(k.c.text_faint)
-                .min_w(80.0),
-        )
-        .child(more)
-        .child(load_btn)
+        .child(info)
+        .child(open_btn)
+        .child(more_menu)
 }
 
-pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+pub fn view(s: &AppState, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -> El {
     let k = style::kit(cx.system_dark());
-    let n = s.config.library.len();
-    let filter = s.library_filter.text.trim().to_lowercase();
+    let query = s.library_filter.text.trim().to_ascii_lowercase();
 
-    let matching: Vec<(usize, &OrganLibraryEntry)> = s
+    let mut filtered: Vec<(usize, &OrganLibraryEntry)> = s
         .config
         .library
         .iter()
         .enumerate()
-        .filter(|(_, o)| {
-            filter.is_empty()
-                || format!("{} {} {}", o.name, o.builder, o.path.display())
-                    .to_lowercase()
-                    .contains(&filter)
+        .filter(|(_, e)| {
+            query.is_empty()
+                || e.name.to_ascii_lowercase().contains(&query)
+                .then_some(())
+                .is_some()
+                || e.builder.to_ascii_lowercase().contains(&query)
         })
         .collect();
+    filtered.sort_by_key(|(idx, e)| (!e.favorite, *idx));
 
-    let buttons = row()
-        .gap(8.0)
-        .child(
-            Button::new("Add folder…")
-                .variant(ButtonVariant::Ghost)
-                .on_press(|s: &mut AppState, tx: &mut Tx| views::pick_organ_folder_dialog(s, tx))
-                .build(k),
-        )
-        .children((n > 0).then(|| {
-            Button::new("Open organ…")
-                .variant(ButtonVariant::Submit)
-                .on_press(|s: &mut AppState, tx: &mut Tx| views::open_organ_dialog(s, tx))
-                .build(k)
-        }));
+    if s.config.library.is_empty() {
+        let empty = col()
+            .w_full()
+            .max_w(420.0)
+            .items_center()
+            .gap(14.0)
+            .child(style::glyph(&icons::ORGAN, 40.0, k.c.icon_muted))
+            .child(
+                text("No organs yet")
+                    .font(k.ty.body_medium)
+                    .color(k.c.text_base),
+            )
+            .child(
+                text("Open an organ file or add the folder where you keep your organs.")
+                    .font(k.ty.text_small)
+                    .color(k.c.text_muted)
+                    .align(rune::Align::Center)
+                    .wrap(),
+            )
+            .child(
+                row()
+                    .pt(6.0)
+                    .gap(10.0)
+                    .center_y()
+                    .child(
+                        Button::new("Open organ…")
+                            .variant(ButtonVariant::Submit)
+                            .on_press(|s: &mut AppState, tx: &mut Tx| open_organ_dialog(s, tx))
+                            .build(k),
+                    )
+                    .child(
+                        Button::new("Add folder…")
+                            .variant(ButtonVariant::Outline)
+                            .on_press(|s: &mut AppState, tx: &mut Tx| pick_organ_folder_dialog(s, tx))
+                            .build(k),
+                    ),
+            );
+
+        return col()
+            .key("library")
+            .w_full()
+            .h_full()
+            .min_w(0.0)
+            .min_h(0.0)
+            .center()
+            .px(32.0)
+            .fill(k.c.bg_base)
+            .child(empty);
+    }
 
     let header = row()
         .w_full()
-        .gap(16.0)
+        .gap(8.0)
         .center_y()
         .child(style::page_title(k, "Organs"))
         .child(el().grow(1.0))
-        .child(buttons);
+        .child(
+            Button::new("Add folder…")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState, tx: &mut Tx| pick_organ_folder_dialog(s, tx))
+                .build(k),
+        )
+        .child(
+            Button::new("Open organ…")
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState, tx: &mut Tx| open_organ_dialog(s, tx))
+                .build(k),
+        );
 
-    let mut body = col()
+    let mut content = col()
         .w_full()
-        .max_w(880.0)
+        .max_w(820.0)
         .px(32.0)
         .pt(28.0)
         .pb(48.0)
-        .gap(20.0)
+        .gap(18.0)
         .child(header);
 
-    if let Some(loading) = &s.loading_label {
-        body = body.child(
-            row()
-                .w_full()
-                .px(16.0)
-                .py(12.0)
-                .gap(10.0)
-                .center_y()
-                .radius(10.0)
-                .fill(k.c.text_accent.alpha(0.12))
-                .child(style::dot(k.c.text_accent, 8.0))
-                .child(
-                    text(loading.clone())
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_accent),
-                ),
-        );
-    }
-
-    if n >= SEARCH_FROM {
-        body = body.child(
-            row()
-                .w(280.0)
-                .h(32.0)
-                .px(10.0)
-                .gap(8.0)
-                .center_y()
-                .radius(8.0)
-                .fill(k.c.surface_base)
-                .child(style::glyph(&icons::SEARCH, 14.0, k.c.icon_muted))
-                .child(
-                    text_input(&s.library_filter, k.ty.ui)
-                        .key("library-filter")
-                        .label("Search organs")
-                        .single_line()
-                        .grow(1.0)
-                        .placeholder("Search organs", k.c.text_faint)
-                        .on_edit(|s: &mut AppState| &mut s.library_filter),
-                ),
-        );
-    }
-
-    if n == 0 {
-        body = body.child(
-            col()
-                .w_full()
-                .py(64.0)
-                .px(24.0)
-                .gap(12.0)
-                .items_center()
-                .radius(10.0)
-                .fill(k.c.surface_raised_base)
-                .child(style::glyph(&icons::ORGAN, 40.0, k.c.icon_faint))
-                .child(
-                    text("No organs in your library yet")
-                        .font(k.ty.body_medium)
-                        .color(k.c.text_base),
-                )
-                .child(
-                    style::dim_text(
-                        k,
-                        "Open an organ file, add a folder where you keep your organs, or drop an organ file onto this window.",
-                    )
-                    .align(rune::Align::Center)
-                    .max_w(440.0),
-                )
-                .child(el().h(4.0))
-                .child(
-                    Button::new("Open organ…")
-                        .variant(ButtonVariant::Submit)
-                        .on_press(|s: &mut AppState, tx: &mut Tx| views::open_organ_dialog(s, tx))
+    if s.config.library.len() >= 3 {
+        let search_row = row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                el().w(280.0).child(
+                    TextField::new("Search organs", &s.library_filter)
+                        .hide_label()
+                        .placeholder("Search organs")
+                        .on_edit(|s: &mut AppState| &mut s.library_filter)
                         .build(k),
                 ),
+            )
+            .child(el().grow(1.0))
+            .child(
+                IconButton::new(&icons::REFRESH)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .help("Scan organ folders")
+                    .on_press(|s: &mut AppState| s.rescan_library())
+                    .build(k),
+            );
+        content = content.child(search_row);
+    }
+
+    if filtered.is_empty() {
+        content = content.child(
+            col()
+                .w_full()
+                .py(36.0)
+                .items_center()
+                .child(style::dim_text(k, "No organs match your search.")),
         );
-    } else if matching.is_empty() {
-        body = body.child(style::dim_text(k, "No organs match your search."));
     } else {
-        let filtered = !s.library_filter.text.trim().is_empty();
-        let mlen = matching.len();
-        let rows: Vec<El> = matching
+        let total = s.config.library.len();
+        let rows: Vec<El> = filtered
             .into_iter()
-            .enumerate()
-            .map(|(pos, (idx, entry))| {
-                organ_row(
-                    s,
-                    k,
-                    idx,
-                    entry,
-                    filtered || pos == 0,
-                    filtered || pos + 1 == mlen,
-                )
-            })
+            .map(|(idx, entry)| organ_row(s, k, entry, idx, total, layer))
             .collect();
-        body = body.child(style::rows_box(k, rows));
+        content = content.child(style::rows_box(k, rows));
     }
 
     col()
         .key("library")
         .w_full()
         .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
         .items_center()
         .fill(k.c.bg_base)
         .scroll(ScrollSpec::default())
-        .child(body)
+        .child(content)
 }

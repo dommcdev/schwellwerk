@@ -111,23 +111,6 @@ impl Default for OrganLibraryEntry {
     }
 }
 
-impl OrganLibraryEntry {
-    pub fn exists(&self) -> bool {
-        self.path.is_file()
-    }
-
-    pub fn display_name(&self) -> String {
-        if !self.name.trim().is_empty() {
-            return self.name.clone();
-        }
-        self.path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Untitled organ")
-            .to_owned()
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -432,9 +415,6 @@ pub fn now_epoch_secs() -> i64 {
 
 /// Number of user-capturable General piston slots persisted per organ.
 pub const USER_GENERAL_SLOTS: usize = 10;
-
-/// Number of user-capturable Divisional piston slots per manual.
-pub const USER_DIVISIONAL_SLOTS: usize = 5;
 
 /// Per-organ user combination memory persisted in `$XDG_DATA_HOME/schwellwerk/registrations/`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
