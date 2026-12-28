@@ -3,6 +3,7 @@
 //! All per-sample / per-block rendering paths are strictly allocation-free
 //! and lock-free.
 
+pub mod coupling;
 pub mod enclosure;
 pub mod eq;
 pub mod release_align;

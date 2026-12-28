@@ -17,6 +17,9 @@ use schwellwerk_core::{
     TremulantId, TremulantKind, WindchestId,
 };
 use schwellwerk_dsp::cents_to_ratio;
+use schwellwerk_dsp::coupling::{
+    CouplingConfig, CouplingNode, is_celeste_rank_name, step_coupling_block,
+};
 use schwellwerk_dsp::enclosure::SwellBoxProcessor;
 use schwellwerk_dsp::eq::{MasterEq, MasterEqParams};
 use schwellwerk_dsp::release_align::{ReleaseAlignConfig, align_release_multichannel};
@@ -48,6 +51,9 @@ pub struct EngineConfig {
     /// `allow_wet_wind_pitch_mod` is explicitly set.
     pub enable_wind_model: bool,
     pub allow_wet_wind_pitch_mod: bool,
+    /// Enable Adler-style pipe-to-pipe mutual acoustic coupling between near-unison flue pipes
+    /// on the same windchest (excludes celeste ranks; gated off on wet sets unless allowed).
+    pub enable_pipe_coupling: bool,
     /// Scales wind sag response (`0.0` = rock-solid electric, `1.0` = natural, `2.0` = historic flexible).
     pub wind_strength: f32,
     /// Enable persistent spatial room engine (early reflections + FDN late field).
@@ -91,6 +97,7 @@ impl Default for EngineConfig {
             default_release_crossfade_ms: 15.0,
             enable_wind_model: true,
             allow_wet_wind_pitch_mod: false,
+            enable_pipe_coupling: true,
             wind_strength: 1.0,
             enable_room_engine: false,
             temperament: Temperament::Original,
@@ -150,7 +157,13 @@ pub struct OrganEngine {
     wind_branches: BTreeMap<WindchestId, WindDeltaTracker>,
     /// Live per-rank voicing overrides (dense Vec indexed by `rank_id_to_idx`, zero alloc on RT).
     rank_voicing: Vec<RankVoicingOverride>,
+    /// Precomputed celeste flag per rank (excluded from mutual acoustic locking to preserve beats).
+    rank_is_celeste: Vec<bool>,
     rank_id_to_idx: std::collections::HashMap<RankId, usize>,
+    /// Pre-allocated per-block scratch buffers for Adler pipe-to-pipe acoustic coupling (zero RT alloc).
+    coupling_nodes: Vec<CouplingNode>,
+    coupling_pulls: Vec<f64>,
+    coupling_config: CouplingConfig,
     /// Live per-pipe voicing overrides (pre-populated for every pipe in `OrganEngine::new` -> zero RT alloc).
     pipe_voicing: std::collections::HashMap<PipeId, PipeVoicingOverride>,
     /// Per-windchest architectural depth scaling `(dir_scale, dif_scale)` for 3-D division placement.
@@ -269,6 +282,11 @@ impl OrganEngine {
         ];
 
         let rank_voicing = vec![RankVoicingOverride::default(); organ.ranks.len().max(1)];
+        let rank_is_celeste: Vec<bool> = organ
+            .ranks
+            .iter()
+            .map(|r| is_celeste_rank_name(&r.name))
+            .collect();
         let mut rank_id_to_idx = std::collections::HashMap::with_capacity(organ.ranks.len());
         for (idx, r) in organ.ranks.iter().enumerate() {
             rank_id_to_idx.insert(r.id, idx);
@@ -323,7 +341,11 @@ impl OrganEngine {
             active_voices,
             wind_branches,
             rank_voicing,
+            rank_is_celeste,
             rank_id_to_idx,
+            coupling_nodes: Vec::with_capacity(128),
+            coupling_pulls: vec![0.0; 128],
+            coupling_config: CouplingConfig::default(),
             pipe_voicing,
             wc_depth_scales,
             enclosures,
@@ -646,16 +668,25 @@ impl OrganEngine {
             .map(|r| (r.windchest_id, r.pipe_family))
             .unwrap_or((1, PipeFamily::Flue));
         let rank_idx = self.rank_id_to_idx.get(&pipe_id.rank).copied().unwrap_or(0);
-        let (pipe_midi, pipe_conductance, pipe_pitch_frac_override, pipe_pos_x) =
+        let (pipe_midi, pipe_conductance, pipe_pitch_frac_override, pipe_pos_m) =
             match self.organ.pipe(pipe_id) {
                 Some(p) => (
                     p.midi_note,
                     p.conductance.unwrap_or(2.1e-5),
                     p.midi_pitch_fraction_override,
-                    p.position_m.map(|pos| pos[0]),
+                    p.position_m,
                 ),
                 None => (60, 2.1e-5, None, None),
             };
+        let pipe_pos_x = pipe_pos_m.map(|pos| pos[0]);
+        // Physical 3-D mouth coordinates for acoustic coupling: use imported 3-D layout when
+        // available, else a realistic slider-chest spacing (~4.5 cm per semitone, ~14 cm per rank).
+        let eff_pos_m = pipe_pos_m.unwrap_or([
+            (pipe_midi as f32 - 60.0) * 0.045,
+            (rank_idx as f32) * 0.14,
+            0.0,
+        ]);
+        let harmonic_number = voicing.harmonic_number.max(1);
         // Subtle equal-power facade pan from 3-D pipe X coordinate (max ±35% width, preserves stereo).
         let (pan_l, pan_r) = if let Some(x) = pipe_pos_x {
             let norm = (x / self.facade_half_width_m).clamp(-1.0, 1.0) * 0.35;
@@ -863,6 +894,8 @@ impl OrganEngine {
                 warm_fade_frames,
                 wander_phase,
                 wander_rate_rad_s,
+                eff_pos_m,
+                harmonic_number,
                 attack_id,
                 stream,
                 start_phase,
@@ -1165,6 +1198,70 @@ impl OrganEngine {
             self.scratch_l[..n].fill(0.0);
             self.scratch_r[..n].fill(0.0);
 
+            // Pipe-to-pipe mutual acoustic coupling ("Mitnahme") for near-unison flue pipes on
+            // this windchest (excludes celeste ranks; gated by `allow_pitch_mod` for wet safety).
+            if self.config.enable_pipe_coupling && allow_pitch_mod {
+                self.coupling_nodes.clear();
+                let a4 = self.config.reference_a4_hz;
+                for &idx in &self.active_voices {
+                    let v = &mut self.voices[idx];
+                    v.coupling_pull_cents = 0.0;
+                    if !v.active
+                        || v.windchest_id != wc_id
+                        || v.kind != VoiceKind::Sustain
+                        || v.layer_index != 0
+                        || v.pipe_family != PipeFamily::Flue
+                        || self.rank_is_celeste.get(v.rank_idx).copied().unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    if self.coupling_nodes.len() >= 128 {
+                        break;
+                    }
+                    let pitch_hz = a4
+                        * 2.0_f64.powf((v.pipe_midi as f64 - 69.0) / 12.0)
+                        * (v.harmonic_number as f64 / 8.0)
+                        * cents_to_ratio(v.recorded_detune_cents);
+                    self.coupling_nodes.push(CouplingNode {
+                        voice_idx: idx,
+                        freq_hz: pitch_hz,
+                        phase_rad: v.coupling_phase_rad,
+                        pos_m: v.pipe_pos_m,
+                        amp: v.gain,
+                    });
+                }
+                let nc = self.coupling_nodes.len();
+                if nc > 0 {
+                    step_coupling_block(
+                        &mut self.coupling_nodes[..nc],
+                        &mut self.coupling_pulls[..nc],
+                        block_dt,
+                        &self.coupling_config,
+                    );
+                    for i in 0..nc {
+                        let vi = self.coupling_nodes[i].voice_idx;
+                        let pull = self.coupling_pulls[i];
+                        let phase = self.coupling_nodes[i].phase_rad;
+                        self.voices[vi].coupling_phase_rad = phase;
+                        self.voices[vi].coupling_pull_cents = pull;
+                        if pull.abs() > 1e-6 {
+                            let pid = self.voices[vi].pipe_id;
+                            // Propagate identical pull to all microphone perspectives of this pipe.
+                            for &other_idx in &self.active_voices {
+                                let ov = &mut self.voices[other_idx];
+                                if ov.active
+                                    && ov.kind == VoiceKind::Sustain
+                                    && ov.layer_index > 0
+                                    && ov.pipe_id == pid
+                                {
+                                    ov.coupling_pull_cents = pull;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             for &idx in &self.active_voices {
                 let v = &mut self.voices[idx];
                 if !v.active || v.windchest_id != wc_id {
@@ -1247,7 +1344,7 @@ impl OrganEngine {
                     };
                 }
                 if allow_pitch_mod {
-                    total_cents += wind_pitch_cents + ext_droop_cents;
+                    total_cents += wind_pitch_cents + ext_droop_cents + v.coupling_pull_cents;
                     if v.kind == VoiceKind::Sustain && self.config.natural_variation > 1e-4 {
                         v.wander_phase =
                             (v.wander_phase + v.wander_rate_rad_s * block_dt) % std::f64::consts::TAU;

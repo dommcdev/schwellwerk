@@ -564,6 +564,13 @@ fn acoustics_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
         .on_toggle(move |s: &mut AppState| s.set_allow_wet_wind_pitch_mod(!wet_pitch))
         .build(k);
 
+    let coupling_on = s.config.pipe_coupling_enabled;
+    let coupling_ctrl = Switch::new(coupling_on)
+        .label("Natural pipe blending")
+        .hide_label()
+        .on_toggle(move |s: &mut AppState| s.set_pipe_coupling_enabled(!coupling_on))
+        .build(k);
+
     let nat_var = s.config.natural_variation;
     let nat_ctrl = row()
         .gap(8.0)
@@ -802,6 +809,13 @@ fn acoustics_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Page {
                             "Allow subtle pitch sag on reverberant recordings (off by default to keep recorded room tails pitch-pure).",
                             wet_pitch_ctrl,
                             "wind pitch bend wet organ breathing",
+                        ),
+                        r_sub(
+                            k,
+                            "Natural pipe blending",
+                            "Nearby unison flue pipes gently pull together acoustically while keeping celeste beats intact.",
+                            coupling_ctrl,
+                            "pipe coupling synchronization mitnahme unison chorus blending",
                         ),
                         r_sub(
                             k,

@@ -1296,6 +1296,14 @@ impl AppState {
         self.save_config();
     }
 
+    pub fn set_pipe_coupling_enabled(&mut self, enabled: bool) {
+        self.config.pipe_coupling_enabled = enabled;
+        if let Some(sess) = &self.session {
+            sess.controller.set_pipe_coupling_enabled(enabled);
+        }
+        self.save_config();
+    }
+
     pub fn set_master_eq(&mut self, params: MasterEqParams, persist: bool) {
         self.config.eq_low_db = params.low_db.clamp(-12.0, 12.0);
         self.config.eq_mid_db = params.mid_db.clamp(-12.0, 12.0);
@@ -1859,6 +1867,7 @@ fn load_organ_worker(path: &Path, cfg: &AppConfig) -> Result<LoadedOrganResult, 
             resampler_quality: cfg.resampler_quality_enum(),
             enable_wind_model: cfg.wind_enabled,
             allow_wet_wind_pitch_mod: cfg.allow_wet_wind_pitch_mod,
+            enable_pipe_coupling: cfg.pipe_coupling_enabled,
             wind_strength: cfg.wind_strength,
             enable_room_engine: cfg.room_preset != 0,
             temperament: cfg.temperament_enum(),

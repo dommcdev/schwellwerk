@@ -66,6 +66,12 @@ pub struct Voice {
     /// Slow thermal/turbulence pitch wander phase & rate (rad/s), phase-locked across perspectives.
     pub wander_phase: f64,
     pub wander_rate_rad_s: f64,
+    /// Persistent Adler/Kuramoto mutual acoustic coupling phase (rad) and per-block pull (cents).
+    pub coupling_phase_rad: f64,
+    pub coupling_pull_cents: f64,
+    /// Cached 3-D pipe mouth position (m) and harmonic number (8 = 8') for acoustic coupling.
+    pub pipe_pos_m: [f32; 3],
+    pub harmonic_number: u16,
     /// Per-voice subtle 1-pole high-shelf filter state for wind pressure & rank brightness tilt.
     tilt_lp_l: f32,
     tilt_lp_r: f32,
@@ -121,6 +127,10 @@ impl Default for Voice {
             extinction_elapsed_s: 0.0,
             wander_phase: 0.0,
             wander_rate_rad_s: 3.0,
+            coupling_phase_rad: 0.0,
+            coupling_pull_cents: 0.0,
+            pipe_pos_m: [0.0; 3],
+            harmonic_number: 8,
             tilt_lp_l: 0.0,
             tilt_lp_r: 0.0,
             prev_amp_mod: 1.0,
@@ -163,6 +173,8 @@ impl Voice {
         warm_fade_in_frames: usize,
         wander_phase: f64,
         wander_rate_rad_s: f64,
+        pipe_pos_m: [f32; 3],
+        harmonic_number: u16,
         sample_id: SampleId,
         stream: Option<StreamHandle>,
         start_phase: f64,
@@ -190,6 +202,10 @@ impl Voice {
         self.extinction_elapsed_s = 0.0;
         self.wander_phase = wander_phase;
         self.wander_rate_rad_s = wander_rate_rad_s;
+        self.coupling_phase_rad = wander_phase;
+        self.coupling_pull_cents = 0.0;
+        self.pipe_pos_m = pipe_pos_m;
+        self.harmonic_number = harmonic_number.max(1);
         self.tilt_lp_l = 0.0;
         self.tilt_lp_r = 0.0;
         self.prev_amp_mod = 1.0;

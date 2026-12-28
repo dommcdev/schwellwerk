@@ -12,10 +12,10 @@ Read [PLAN.md](PLAN.md) and [REFERENCES.md](REFERENCES.md) before starting a tas
   - Added pitch-scaled flue extinction droop (`extinction_droop_params` in `wind.rs`: `-2.5 c / 45 ms` bass → `-18 c / 20 ms` treble, zero on reeds/percussion) plus subtle HF jet darkening on pallet closure, gated by `allow_pitch_mod` so wet recordings never detune baked-in room reverb.
   - Added smooth warm-pipe rapid restart (`<150 ms` since last release when ODF lacks an authored hot-restrike sample): elevates initial `GrooveFootState` groove/foot pressure and advances `start_phase` past part of the cold initial chiff with a 6 ms equal-power fade-in while keeping the prior release voice undisturbed.
 
-- [ ] **C · Pipe-to-pipe mutual acoustic coupling.** Grounded in `../schwellwerk-research/08-pipe-interaction.md` and `deep-dives/coupling-evidence.md`:
-  - Detect active speaking flue pipes on the same windchest within a small pitch window (e.g., 0.3–3.0 cents apart, excluding intentional celeste stops).
-  - Apply gentle Adler-style phase/frequency pulling proportional to acoustic proximity so near-unison pipes subtly lock/breathe rather than beating mechanically.
-  - Keep toggleable (`enable_pipe_coupling`) and compare against uncoupled control in A/B listening.
+- [x] **C · Pipe-to-pipe mutual acoustic coupling.** Grounded in `../schwellwerk-research/08-pipe-interaction.md` and `deep-dives/coupling-evidence.md`:
+  - Added delay-aware symmetric Adler/Kuramoto phase-oscillator model (`crates/schwellwerk-dsp/src/coupling.rs`) operating on near-unison flue pipes (`<= 3.5 cents`, `<= 1.2 m`) on the same windchest, excluding celeste/unda maris ranks and gated by `allow_pitch_mod` to protect wet recordings.
+  - Wired into `OrganEngine` (propagating identical pull across all microphone perspectives of a pipe with zero RT allocations), `realtime.rs` (`SetPipeCouplingEnabled`), and Settings UI (`Natural pipe blending`).
+  - Verified with `adler_three_way_lock_pull_and_celeste_preservation`, `celeste_name_detection`, `audio_callback_zero_alloc_and_hybrid_streaming_matches_resident` (0 RT allocs), and full UI check.
 
 ## Phase 2 · Format & sample-set fidelity
 
