@@ -142,7 +142,13 @@ fn expand_compact_tag<'a>(object_type: &str, tag: &'a str) -> &'a str {
         ("KeyImageSet", "v") => "PitchSharpToEBPixels",
         ("KeyImageSet", "w") => "PitchSharpToAPixels",
 
+        ("TextStyle", "a") => "TextStyleID",
+        ("TextStyle", "j") => "ColorRed",
+        ("TextStyle", "k") => "ColorGreen",
+        ("TextStyle", "l") => "ColorBlue",
+
         ("TextInstance", "a") => "TextInstanceID",
+        ("TextInstance", "c") => "TextStyleID",
         ("TextInstance", "d") => "Text",
         ("TextInstance", "e") => "DisplayPageID",
         ("TextInstance", "k") => "ImageSetInstanceID",
@@ -1661,8 +1667,17 @@ fn build_hauptwerk_panels(
         }
     }
 
-    // TextInstance overlays attached to ImageSetInstances (e.g. "Set", "1".."8", "C" on pistons)
-    let mut text_by_instance: HashMap<u32, String> = HashMap::new();
+    // TextStyle RGB colors + TextInstance overlays attached to ImageSetInstances
+    let mut style_colors: HashMap<u32, [u8; 3]> = HashMap::new();
+    for row in tables.get("TextStyle").into_iter().flatten() {
+        if let Some(sid) = parse_u32(row, "TextStyleID") {
+            let r = parse_u32(row, "ColorRed").unwrap_or(20).min(255) as u8;
+            let g = parse_u32(row, "ColorGreen").unwrap_or(20).min(255) as u8;
+            let b = parse_u32(row, "ColorBlue").unwrap_or(20).min(255) as u8;
+            style_colors.insert(sid, [r, g, b]);
+        }
+    }
+    let mut text_by_instance: HashMap<u32, (String, Option<[u8; 3]>)> = HashMap::new();
     for row in tables.get("TextInstance").into_iter().flatten() {
         if let (Some(inst_id), Some(txt)) = (
             parse_u32(row, "ImageSetInstanceID"),
@@ -1670,7 +1685,8 @@ fn build_hauptwerk_panels(
         ) {
             let trimmed = txt.trim();
             if !trimmed.is_empty() {
-                text_by_instance.insert(inst_id, trimmed.to_owned());
+                let col = parse_u32(row, "TextStyleID").and_then(|s| style_colors.get(&s).copied());
+                text_by_instance.insert(inst_id, (trimmed.to_owned(), col));
             }
         }
     }
@@ -1782,6 +1798,7 @@ fn build_hauptwerk_panels(
                 PanelControlTarget::Setter => "Save combination".into(),
                 _ => sw_name.to_owned(),
             };
+            let overlay = text_by_instance.get(&inst_id);
             controls.push(PanelControlDefinition {
                 label,
                 target,
@@ -1793,7 +1810,8 @@ fn build_hauptwerk_panels(
                 image_off: img_off,
                 image_on: img_on,
                 stage_images: Vec::new(),
-                overlay_text: text_by_instance.get(&inst_id).cloned(),
+                overlay_text: overlay.map(|(t, _)| t.clone()),
+                overlay_color: overlay.and_then(|(_, c)| *c),
                 z_order: 10,
             });
         }
@@ -1830,6 +1848,7 @@ fn build_hauptwerk_panels(
                 image_on: stages.last().cloned(),
                 stage_images: stages,
                 overlay_text: None,
+                overlay_color: None,
                 z_order: 10,
             });
         }
@@ -1925,6 +1944,7 @@ fn build_hauptwerk_panels(
                         image_on: img_on,
                         stage_images: Vec::new(),
                         overlay_text: None,
+                        overlay_color: None,
                         z_order: if is_sharp { 2 } else { 1 },
                     });
                 }

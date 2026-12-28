@@ -90,16 +90,14 @@ fn on_key(s: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         if event.is_command(',') {
-            s.open_settings("audio", tx);
+            s.open_settings_last(tx);
             return true;
         }
     }
 
-    // Do not intercept plain letter keys when Settings or Library is open (prevents
-    // swallowing the first character typed into an empty search box).
-    let visible = s.ws.visible_tabs();
-    let in_text_tab = visible.contains(&Tab::Settings) || visible.contains(&Tab::Library);
-    if in_text_tab {
+    // Only suppress plain-letter shortcuts when a text search input has focus,
+    // so split-pane Library + Console stays immediately playable.
+    if s.library_filter.focused || s.settings_filter.focused {
         return false;
     }
 

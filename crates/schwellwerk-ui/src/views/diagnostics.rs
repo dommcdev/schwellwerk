@@ -3,7 +3,8 @@
 
 use crate::state::AppState;
 use crate::style;
-use rune::{Color, Cx, El, ScrollSpec, col, row, text};
+use rune::{Color, Cx, El, ScrollSpec, Tx, col, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize};
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let k = style::kit(cx.system_dark());
@@ -15,6 +16,77 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .pb(48.0)
         .gap(24.0)
         .child(style::page_title(k, "Diagnostics"));
+
+    // 0. Plain-language health summary (actionable reassurance before technical telemetry)
+    let has_dropouts = s.session.is_some()
+        && (s.telemetry.deadline_misses > 0 || s.telemetry.stream_underruns > 0);
+    let (dot_col, summary_title, summary_sub, show_fix) = if let Some(err) = &s.error_message {
+        (
+            Color::srgb(style::BAD),
+            "Attention needed".to_owned(),
+            err.clone(),
+            true,
+        )
+    } else if has_dropouts {
+        (
+            k.c.text_accent,
+            "Audio dropouts detected".to_owned(),
+            "Try Balanced or Safe response speed in Audio settings.".to_owned(),
+            true,
+        )
+    } else if s.session.is_some() {
+        (
+            Color::srgb(style::OK),
+            "Audio running smoothly".to_owned(),
+            "No dropouts or missed audio deadlines.".to_owned(),
+            false,
+        )
+    } else if s.organ.is_some() {
+        (
+            k.c.text_accent,
+            "Audio not running".to_owned(),
+            "Select an output device in Audio settings to start playback.".to_owned(),
+            true,
+        )
+    } else {
+        (
+            k.c.border_strong,
+            "Audio idle".to_owned(),
+            "Open an organ to start live playback and diagnostics.".to_owned(),
+            false,
+        )
+    };
+    body = body.child(
+        row()
+            .w_full()
+            .px(16.0)
+            .py(14.0)
+            .gap(12.0)
+            .center_y()
+            .radius(10.0)
+            .fill(k.c.surface_raised_base)
+            .child(style::dot(dot_col, 9.0))
+            .child(
+                col()
+                    .gap(2.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(text(summary_title).font(k.ty.body_medium).color(k.c.text_base))
+                    .child(
+                        text(summary_sub)
+                            .font(k.ty.text_small)
+                            .color(k.c.text_muted)
+                            .wrap(),
+                    ),
+            )
+            .children(show_fix.then(|| {
+                Button::new("Audio settings")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState, tx: &mut Tx| s.open_settings("audio", tx))
+                    .build(k)
+            })),
+    );
 
     // 1. Live Engine Telemetry
     if let Some(sess) = &s.session {
@@ -103,14 +175,15 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             ],
         ));
     } else {
+        let status = if s.organ.is_some() {
+            "Stopped — no audio output active."
+        } else {
+            "Idle — open an organ to start real-time audio."
+        };
         body = body.child(style::group(
             k,
             "Real-time audio engine",
-            vec![style::row_of(
-                k,
-                "Status",
-                style::dim_text(k, "Idle — load an organ to start real-time audio."),
-            )],
+            vec![style::row_of(k, "Status", style::dim_text(k, status))],
         ));
     }
 
@@ -188,9 +261,22 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         ];
 
         if let Some(report) = &s.import_report {
+            let import_label = match s
+                .organ_path
+                .as_deref()
+                .and_then(|p| p.extension())
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("organ") => "GrandOrgue .organ import",
+                Some("orgue") => "GrandOrgue .orgue import",
+                Some(ext) if ext.contains("hauptwerk") || ext == "xml" => "Hauptwerk XML import",
+                _ => "Organ import",
+            };
             rows.push(style::row_of(
                 k,
-                "Hauptwerk XML import",
+                import_label,
                 text(format!(
                     "{} objects · {} warnings",
                     report.total_objects,

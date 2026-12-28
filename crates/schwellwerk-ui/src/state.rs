@@ -18,9 +18,10 @@ use schwellwerk_dsp::resampler::ResamplerQuality;
 use schwellwerk_dsp::spatial::RoomControls;
 use schwellwerk_dsp::temperament::Temperament;
 use schwellwerk_engine::{
-    EngineConfig, EngineTelemetry, LiveAudioSession, LoadPolicy, LoadProgress, MidiControlAction,
-    MidiControlBinding, MidiEnclosureBinding, MidiEventKind, MidiManualBinding, MidiTrigger,
-    OrganEngine, SampleBank, SampleBankError, list_audio_output_devices, list_midi_input_ports,
+    EngineConfig, EngineTelemetry, LiveAudioSession, LoadPolicy, LoadProgress, LoadStage,
+    MidiControlAction, MidiControlBinding, MidiEnclosureBinding, MidiEventKind, MidiManualBinding,
+    MidiTrigger, OrganEngine, SampleBank, SampleBankError, list_audio_output_devices,
+    list_midi_input_ports,
 };
 use schwellwerk_formats::midi::{MidiSong, MidiTrackMsg, parse_midi_file};
 use schwellwerk_formats::{ImportReport, import_organ, wav::read_wav};
@@ -181,6 +182,12 @@ pub struct AppState {
     pub held_panel_notes: HashSet<(ManualId, u8)>,
     pub active_panel_drag_key: Option<(ManualId, u8)>,
     pub active_panel_drag_enclosure: Option<(EnclosureId, f32, f32)>,
+    /// Interactive zoom (`1.0` = fit to window, up to `3.0`) and pan offset for graphical consoles.
+    pub panel_zoom: f32,
+    pub panel_pan: [f32; 2],
+    pub active_panel_pan_drag: Option<([f32; 2], [f32; 2])>,
+    /// Active drag note on the docked on-screen keyboard (for smooth glissandi).
+    pub active_kbd_drag_note: Option<u8>,
     /// Currently open Library row overflow menu index (if any).
     pub library_row_menu: Option<usize>,
 
@@ -279,6 +286,10 @@ impl AppState {
             held_panel_notes: HashSet::new(),
             active_panel_drag_key: None,
             active_panel_drag_enclosure: None,
+            panel_zoom: 1.0,
+            panel_pan: [0.0, 0.0],
+            active_panel_pan_drag: None,
+            active_kbd_drag_note: None,
             library_row_menu: None,
             audio_devices: Vec::new(),
             midi_ports: Vec::new(),
@@ -337,6 +348,15 @@ impl AppState {
             self.refresh_devices();
         }
         self.open_tab(Tab::Settings, tx);
+    }
+
+    pub fn open_settings_last(&mut self, tx: &mut Tx) {
+        let sec = if self.settings_section.is_empty() {
+            "audio".to_owned()
+        } else {
+            self.settings_section.clone()
+        };
+        self.open_settings(&sec, tx);
     }
 
     pub fn refresh_devices(&mut self) {
@@ -424,7 +444,6 @@ impl AppState {
     pub fn cancel_load(&mut self) {
         if let Some(p) = &self.loading_progress {
             p.cancel();
-            p.set_stage("Cancelling…");
         }
     }
 
@@ -443,6 +462,10 @@ impl AppState {
         self.panel_pixels.clear();
         self.panel_pixels_version += 1;
         self.active_panel_index = 0;
+        self.panel_zoom = 1.0;
+        self.panel_pan = [0.0, 0.0];
+        self.active_panel_pan_drag = None;
+        self.active_kbd_drag_note = None;
         self.console_mode_controls = false;
         self.held_panel_notes.clear();
         self.active_panel_drag_key = None;
@@ -611,6 +634,9 @@ impl AppState {
                             }
                             self.panel_pixels_version += 1;
                             self.active_panel_index = 0;
+                            self.panel_zoom = 1.0;
+                            self.panel_pan = [0.0, 0.0];
+                            self.active_panel_pan_drag = None;
                             self.console_mode_controls = loaded.organ.panels.is_empty();
 
                             self.organ_path = Some(loaded.path);
@@ -1876,7 +1902,13 @@ fn decode_panel_images(
     if paths.is_empty() {
         return Ok(HashMap::new());
     }
-    progress.set_stage("Preparing console…");
+    progress.begin_phase(
+        LoadStage::PreparingConsole,
+        "Preparing console…",
+        paths.len(),
+        0.84,
+        0.96,
+    );
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
@@ -1905,6 +1937,7 @@ fn decode_panel_images(
                         let (w, h) = rgba.dimensions();
                         local.push((path.clone(), (w, h, rgba.into_raw())));
                     }
+                    progress.advance_units(1, "images", 0, None);
                 }
                 if !local.is_empty()
                     && let Ok(mut g) = out_ref.lock()
@@ -1919,6 +1952,7 @@ fn decode_panel_images(
     if progress.is_cancelled() {
         return Err(LoadError::Cancelled);
     }
+    progress.finish_phase();
     Ok(out.into_inner().unwrap_or_default())
 }
 
@@ -1928,7 +1962,6 @@ fn load_organ_worker(
     progress: &LoadProgress,
 ) -> Result<LoadedOrganResult, LoadError> {
     let t0 = Instant::now();
-    progress.set_stage("Reading organ…");
     let (organ, report) =
         import_organ(path).map_err(|e| LoadError::Failed(format!("Could not open organ: {e}")))?;
     if progress.is_cancelled() {
@@ -1951,14 +1984,15 @@ fn load_organ_worker(
     let panel_images = decode_panel_images(&organ, progress)?;
 
     if cfg.spectral_sustain_enabled {
-        progress.set_stage("Preparing audio…");
+        progress.begin_phase(LoadStage::PreparingAudio, "Preparing audio…", 1, 0.96, 0.98);
         let _ = bank.analyze_flue_spectral_sustains(&organ);
         if progress.is_cancelled() {
             return Err(LoadError::Cancelled);
         }
+        progress.finish_phase();
     }
 
-    progress.set_stage("Starting audio…");
+    progress.begin_phase(LoadStage::StartingAudio, "Starting audio…", 1, 0.98, 0.99);
     let resident_mb = bank.resident_bytes() as f64 / (1024.0 * 1024.0);
     let full_equiv_mb = bank.full_equivalent_bytes() as f64 / (1024.0 * 1024.0);
 

@@ -553,6 +553,9 @@ pub struct PanelControlDefinition {
     /// Optional centered text label rendered on top of blank button bitmaps (e.g. Hauptwerk pistons).
     #[serde(default)]
     pub overlay_text: Option<String>,
+    /// Optional RGB text color for `overlay_text` (imported from Hauptwerk `TextStyle`).
+    #[serde(default)]
+    pub overlay_color: Option<[u8; 3]>,
     /// Draw & hit-test z-order (higher renders and hit-tests on top, e.g. sharp keys over naturals).
     #[serde(default)]
     pub z_order: i16,

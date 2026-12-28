@@ -770,7 +770,7 @@ dependencies = [
 
 [[package]]
 name = "schwellwerk-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "schwellwerk-core",
  "schwellwerk-dsp",
@@ -782,18 +782,18 @@ dependencies = [
 
 [[package]]
 name = "schwellwerk-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "schwellwerk-dsp"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "schwellwerk-engine"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "cpal",
  "midir",
@@ -807,7 +807,7 @@ dependencies = [
 
 [[package]]
 name = "schwellwerk-formats"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "claxon",
  "quick-xml",

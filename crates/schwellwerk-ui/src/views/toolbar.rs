@@ -97,7 +97,7 @@ fn build_app_menu(s: &AppState, trigger: El, k: &Kit, layer: &mut Vec<El>) -> El
                 .shortcut("Ctrl+,")
                 .on_select_tx(|s: &mut AppState, tx: &mut Tx| {
                     s.menu_open = None;
-                    s.open_settings("audio", tx);
+                    s.open_settings_last(tx);
                 }),
         )
         .item(MenuItem::new("Diagnostics").on_select_tx(|s: &mut AppState, tx: &mut Tx| {
@@ -189,7 +189,13 @@ fn stereo_meter_bar(k: &Kit, level: f32, peak: f32, clip: f32) -> El {
 }
 
 fn audio_popover_body(s: &AppState, k: &Kit) -> El {
-    let mut device_list = col().w_full().gap(2.0);
+    let mut device_list = col()
+        .key("pop-audio-dev-list")
+        .w_full()
+        .max_h(196.0)
+        .min_h(0.0)
+        .gap(2.0)
+        .scroll(rune::ScrollSpec::default());
     let mut choices: Vec<(Option<String>, String)> = vec![(None, "System default".into())];
     for raw in &s.audio_devices {
         if !names::is_user_facing_audio_device(raw) {
@@ -201,7 +207,7 @@ fn audio_popover_body(s: &AppState, k: &Kit) -> El {
         }
     }
 
-    for (idx, (raw_opt, friendly)) in choices.into_iter().take(6).enumerate() {
+    for (idx, (raw_opt, friendly)) in choices.into_iter().enumerate() {
         let selected = s.config.audio_device == raw_opt;
         let raw_click = raw_opt.clone();
         device_list = device_list.child(
@@ -856,7 +862,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, layer: &mut Vec<El>) -
         IconButton::new(&icons::SETTINGS)
             .variant(IconButtonVariant::GhostMuted)
             .help("Settings (Ctrl+,)")
-            .on_press(|s: &mut AppState, tx: &mut Tx| s.open_settings("audio", tx))
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.open_settings_last(tx))
             .build(k),
     );
 

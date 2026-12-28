@@ -15,13 +15,16 @@ fn organ_row(
     s: &AppState,
     k: &Kit,
     entry: &OrganLibraryEntry,
-    index: usize,
-    total: usize,
+    config_idx: usize,
+    display_pos: usize,
+    display_total: usize,
+    allow_reorder: bool,
     layer: &mut Vec<El>,
 ) -> El {
     let is_open = s.organ_path.as_ref() == Some(&entry.path);
     let is_loading = s.loading_progress.is_some();
-    let path_open = entry.path.clone();
+    let path_row = entry.path.clone();
+    let path_btn = entry.path.clone();
 
     let subtitle = if !entry.builder.is_empty() {
         entry.builder.clone()
@@ -43,13 +46,23 @@ fn organ_row(
                 .color(k.c.text_base)
                 .truncate(),
         )
-        .children(is_open.then(|| style::badge(k, "Open", k.c.text_accent)));
+        .children(is_open.then(|| style::badge(k, "Active", k.c.text_accent)));
 
-    let info = col()
+    // NN/g Common Region: clicking anywhere on the primary organ info area opens it.
+    let info_click = col()
+        .key(format!("organ-row-open-{config_idx}"))
         .gap(2.0)
         .grow(1.0)
         .shrink()
         .min_w(0.0)
+        .py(2.0)
+        .role("button")
+        .focusable(!is_loading)
+        .on_press(move |s: &mut AppState| {
+            if s.loading_progress.is_none() {
+                s.start_load_organ(path_row.clone());
+            }
+        })
         .child(title_row)
         .child(
             text(subtitle)
@@ -66,24 +79,24 @@ fn organ_row(
         })
         .control_size(ControlSize::Small)
         .disabled(is_loading)
-        .on_press(move |s: &mut AppState| s.start_load_organ(path_open.clone()))
+        .on_press(move |s: &mut AppState| s.start_load_organ(path_btn.clone()))
         .build(k);
 
     let more_trigger = IconButton::new(&icons::MORE)
         .variant(IconButtonVariant::GhostMuted)
         .help("More actions")
         .on_press(move |s: &mut AppState| {
-            s.library_row_menu = if s.library_row_menu == Some(index) {
+            s.library_row_menu = if s.library_row_menu == Some(config_idx) {
                 None
             } else {
-                Some(index)
+                Some(config_idx)
             };
         })
         .build(k);
 
-    let mut more_menu_builder = Menu::new(format!("lib-row-menu-{index}"))
+    let mut more_menu_builder = Menu::new(format!("lib-row-menu-{config_idx}"))
         .trigger(more_trigger)
-        .open(s.library_row_menu == Some(index))
+        .open(s.library_row_menu == Some(config_idx))
         .placement(Placement::BottomEnd)
         .on_close(|s: &mut AppState| s.library_row_menu = None)
         .item(
@@ -94,22 +107,22 @@ fn organ_row(
             })
             .on_select(move |s: &mut AppState| {
                 s.library_row_menu = None;
-                s.toggle_favorite_organ(index);
+                s.toggle_favorite_organ(config_idx);
             }),
         );
-    if index > 0 {
+    if allow_reorder && display_pos > 0 && config_idx > 0 {
         more_menu_builder = more_menu_builder.item(MenuItem::new("Move up").on_select(
             move |s: &mut AppState| {
                 s.library_row_menu = None;
-                s.move_library_entry(index, -1);
+                s.move_library_entry(config_idx, -1);
             },
         ));
     }
-    if index + 1 < total {
+    if allow_reorder && display_pos + 1 < display_total && config_idx + 1 < s.config.library.len() {
         more_menu_builder = more_menu_builder.item(MenuItem::new("Move down").on_select(
             move |s: &mut AppState| {
                 s.library_row_menu = None;
-                s.move_library_entry(index, 1);
+                s.move_library_entry(config_idx, 1);
             },
         ));
     }
@@ -120,13 +133,13 @@ fn organ_row(
                 .danger(true)
                 .on_select(move |s: &mut AppState| {
                     s.library_row_menu = None;
-                    s.remove_library_entry(index);
+                    s.remove_library_entry(config_idx);
                 }),
         )
         .build(k, layer);
 
     row()
-        .key(format!("organ-row-{index}"))
+        .key(format!("organ-row-{config_idx}"))
         .w_full()
         .min_h(58.0)
         .px(16.0)
@@ -134,7 +147,7 @@ fn organ_row(
         .gap(12.0)
         .center_y()
         .hover_fill(k.c.hover)
-        .child(info)
+        .child(info_click)
         .child(open_btn)
         .child(more_menu)
 }
@@ -151,9 +164,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -> El {
         .filter(|(_, e)| {
             query.is_empty()
                 || e.name.to_ascii_lowercase().contains(&query)
-                .then_some(())
-                .is_some()
                 || e.builder.to_ascii_lowercase().contains(&query)
+                || e.path.to_string_lossy().to_ascii_lowercase().contains(&query)
         })
         .collect();
     filtered.sort_by_key(|(idx, e)| (!e.favorite, *idx));
@@ -238,7 +250,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -> El {
         .gap(18.0)
         .child(header);
 
-    if s.config.library.len() >= 3 {
+    if s.config.library.len() >= 2 {
         let search_row = row()
             .w_full()
             .gap(8.0)
@@ -272,10 +284,23 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -> El {
                 .child(style::dim_text(k, "No organs match your search.")),
         );
     } else {
-        let total = s.config.library.len();
+        let display_total = filtered.len();
+        let allow_reorder = query.is_empty();
         let rows: Vec<El> = filtered
             .into_iter()
-            .map(|(idx, entry)| organ_row(s, k, entry, idx, total, layer))
+            .enumerate()
+            .map(|(display_pos, (config_idx, entry))| {
+                organ_row(
+                    s,
+                    k,
+                    entry,
+                    config_idx,
+                    display_pos,
+                    display_total,
+                    allow_reorder,
+                    layer,
+                )
+            })
             .collect();
         content = content.child(style::rows_box(k, rows));
     }

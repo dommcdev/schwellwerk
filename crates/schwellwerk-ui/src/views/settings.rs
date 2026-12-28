@@ -62,7 +62,7 @@ const SEARCH_INDEX: &[SearchItem] = &[
         section: "audio",
         section_title: "Audio",
         label: "Output device",
-        keywords: "speakers headphones audio output device pipewire alsa jack",
+        keywords: "speakers headphones audio output device pipewire alsa jack volume",
         advanced: false,
     },
     SearchItem {
@@ -1281,7 +1281,15 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -> El {
                 .on_edit(|s: &mut AppState| &mut s.settings_filter)
                 .build(k),
         )
-        .child(nav_items);
+        .child(
+            col()
+                .key("settings-sidebar-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(nav_items),
+        );
 
     let page_inner = if !query.is_empty() {
         search_results_page(k, &query)

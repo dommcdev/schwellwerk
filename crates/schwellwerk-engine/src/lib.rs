@@ -15,8 +15,8 @@ pub use realtime::{
     OrganController, RealtimeError, list_audio_output_devices, list_midi_input_ports,
 };
 pub use sample_bank::{
-    LoadPolicy, LoadProgress, LoadedPipeSamples, LoadedSample, SampleBank, SampleBankError,
-    SampleId,
+    LoadPolicy, LoadProgress, LoadSnapshot, LoadStage, LoadedPipeSamples, LoadedSample, SampleBank,
+    SampleBankError, SampleId,
 };
 pub use streaming::{STREAM_RING_FRAMES, StreamHandle, StreamPool};
 pub use voice::{Voice, VoiceKind};

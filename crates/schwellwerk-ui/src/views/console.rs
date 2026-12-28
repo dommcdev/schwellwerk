@@ -74,7 +74,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .fill(k.c.bg_base)
         .children(panel_view::console_mode_strip(s, k))
         .child(main_scroll)
-        .children(s.show_screen_keyboard.then(|| keyboard_dock(s, k, organ)))
+        .children(s.show_screen_keyboard.then(|| keyboard_dock(s, cx, k, organ)))
 }
 
 fn combinations_strip(s: &AppState, k: &Kit, organ: &OrganDefinition) -> El {
@@ -178,22 +178,21 @@ fn combinations_strip(s: &AppState, k: &Kit, organ: &OrganDefinition) -> El {
 
     let mut strip = col().w_full().gap(10.0).child(bar);
 
-    if !organ.combinations.is_empty() {
+    let non_gc: Vec<_> = organ
+        .combinations
+        .iter()
+        .filter(|c| !c.is_general_cancel)
+        .take(12)
+        .collect();
+    if !non_gc.is_empty() {
         let mut built_in = row().w_full().gap(6.0).flex_wrap().center_y();
-        for combo in organ.combinations.iter().take(12) {
+        for combo in non_gc {
             let cid = combo.id;
-            let is_gc = combo.is_general_cancel;
             built_in = built_in.child(
                 Button::new(combo.name.clone())
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut AppState| {
-                        if is_gc {
-                            s.general_cancel();
-                        } else {
-                            s.recall_combination(cid);
-                        }
-                    })
+                    .on_press(move |s: &mut AppState| s.recall_combination(cid))
                     .build(k),
             );
         }
@@ -473,7 +472,7 @@ fn divisions_grid(s: &AppState, k: &Kit, organ: &OrganDefinition) -> El {
     grid
 }
 
-fn keyboard_dock(s: &AppState, k: &Kit, organ: &OrganDefinition) -> El {
+fn keyboard_dock(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, organ: &OrganDefinition) -> El {
     let active_m = s.active_manual;
     let mut manual_tabs = row().gap(4.0).center_y();
     for m in &organ.manuals {
@@ -514,9 +513,10 @@ fn keyboard_dock(s: &AppState, k: &Kit, organ: &OrganDefinition) -> El {
 
     let first_midi = ((s.keyboard_octave as i32) * 12).clamp(24, 72) as u8;
     let num_whites = 29usize;
-    let white_w = 28.0_f32;
+    let dock_w = cx.layout_size("keyboard-dock").map(|z| z[0]).unwrap_or(920.0);
+    let white_w = ((dock_w - 32.0) / num_whites as f32).clamp(20.0, 29.0).floor();
     let white_h = 84.0_f32;
-    let black_w = 18.0_f32;
+    let black_w = (white_w * 0.64).round().max(12.0);
     let black_h = 50.0_f32;
 
     let mut white_notes = Vec::with_capacity(num_whites);
@@ -529,12 +529,58 @@ fn keyboard_dock(s: &AppState, k: &Kit, organ: &OrganDefinition) -> El {
     }
 
     let total_w = white_notes.len() as f32 * white_w;
+    let hit_notes = white_notes.clone();
     let mut kb = el()
         .key("screen-keyboard-bed")
         .w(total_w)
         .h(white_h)
         .radius(6.0)
-        .clip_rounded(6.0);
+        .clip_rounded(6.0)
+        .on_drag(move |s: &mut AppState, d: &mut Drag, _| {
+            let resolve = |x: f32, y: f32| -> Option<u8> {
+                if x < 0.0 || x >= total_w || y < 0.0 || y >= white_h {
+                    return None;
+                }
+                if y <= black_h {
+                    for (i, &w_midi) in hit_notes.iter().enumerate() {
+                        let sharp = w_midi + 1;
+                        if matches!(sharp % 12, 1 | 3 | 6 | 8 | 10) && sharp <= 120 {
+                            let bx = (i as f32 + 1.0) * white_w - black_w * 0.5;
+                            if x >= bx && x <= bx + black_w {
+                                return Some(sharp);
+                            }
+                        }
+                    }
+                }
+                let wi = (x / white_w) as usize;
+                hit_notes.get(wi).copied()
+            };
+            match d.phase {
+                Phase::Down => {
+                    if let Some(n) = resolve(d.x, d.y) {
+                        s.ui_note_down(n);
+                        s.active_kbd_drag_note = Some(n);
+                    }
+                }
+                Phase::Move => {
+                    let next = resolve(d.x, d.y);
+                    if next != s.active_kbd_drag_note {
+                        if let Some(prev) = s.active_kbd_drag_note.take() {
+                            s.ui_note_up(prev);
+                        }
+                        if let Some(n) = next {
+                            s.ui_note_down(n);
+                            s.active_kbd_drag_note = Some(n);
+                        }
+                    }
+                }
+                Phase::Up => {
+                    if let Some(prev) = s.active_kbd_drag_note.take() {
+                        s.ui_note_up(prev);
+                    }
+                }
+            }
+        });
 
     for (i, &midi) in white_notes.iter().enumerate() {
         let down = s.held_ui_notes.contains(&midi) || s.active_midi_notes_ui.contains(&midi);
@@ -547,12 +593,7 @@ fn keyboard_dock(s: &AppState, k: &Kit, organ: &OrganDefinition) -> El {
                 } else {
                     Color::srgb(0xEDEAE4)
                 })
-                .border_sides([0.0, 1.0, 0.0, 0.0], Color::srgb(0x2B2B2E))
-                .on_drag(move |s: &mut AppState, d: &mut Drag, _| match d.phase {
-                    Phase::Down => s.ui_note_down(midi),
-                    Phase::Up => s.ui_note_up(midi),
-                    Phase::Move => {}
-                }),
+                .border_sides([0.0, 1.0, 0.0, 0.0], Color::srgb(0x2B2B2E)),
         );
     }
 
@@ -571,12 +612,7 @@ fn keyboard_dock(s: &AppState, k: &Kit, organ: &OrganDefinition) -> El {
                     } else {
                         Color::srgb(0x1D1D20)
                     })
-                    .border(1.0, Color::srgb(0x0E0E10))
-                    .on_drag(move |s: &mut AppState, d: &mut Drag, _| match d.phase {
-                        Phase::Down => s.ui_note_down(sharp),
-                        Phase::Up => s.ui_note_up(sharp),
-                        Phase::Move => {}
-                    }),
+                    .border(1.0, Color::srgb(0x0E0E10)),
             );
         }
     }

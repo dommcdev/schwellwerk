@@ -40,65 +40,210 @@ pub enum SampleBankError {
     Cancelled,
 }
 
-/// Thread-safe progress & cancellation handle for asynchronous organ loading.
+/// Coarse phase of an asynchronous organ load for composite progress reporting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadStage {
+    ReadingOrgan,
+    LoadingPipes,
+    PreparingConsole,
+    PreparingAudio,
+    StartingAudio,
+    Done,
+}
+
+/// Atomic, consistent point-in-time snapshot of organ loading progress.
+#[derive(Debug, Clone)]
+pub struct LoadSnapshot {
+    pub stage: LoadStage,
+    /// Primary human-readable phase text (e.g. `"Loading pipes…"`).
+    pub label: String,
+    /// Unit-specific progress counter (e.g. `"Rank 12 of 44 · 3,420 / 12,728 samples"`).
+    pub detail: Option<String>,
+    /// Monotonic composite fraction `0.0..=1.0`, or `None` while indeterminate (ODF parsing).
+    pub fraction: Option<f32>,
+    pub cancelling: bool,
+}
+
+#[derive(Debug)]
+struct LoadState {
+    stage: LoadStage,
+    label: String,
+    detail: Option<String>,
+    indeterminate: bool,
+    phase_start: f32,
+    phase_end: f32,
+    phase_done: usize,
+    phase_total: usize,
+    ranks_done: usize,
+    ranks_total: usize,
+    current_rank: Option<String>,
+    cancelling: bool,
+}
+
+impl Default for LoadState {
+    fn default() -> Self {
+        Self {
+            stage: LoadStage::ReadingOrgan,
+            label: "Reading organ…".into(),
+            detail: None,
+            indeterminate: true,
+            phase_start: 0.0,
+            phase_end: 0.04,
+            phase_done: 0,
+            phase_total: 0,
+            ranks_done: 0,
+            ranks_total: 0,
+            current_rank: None,
+            cancelling: false,
+        }
+    }
+}
+
+/// Thread-safe composite progress & cooperative cancellation handle for organ loading.
 #[derive(Debug, Default)]
 pub struct LoadProgress {
-    completed: AtomicUsize,
-    total: AtomicUsize,
     cancelled: AtomicBool,
-    stage: Mutex<String>,
+    state: Mutex<LoadState>,
 }
 
 impl LoadProgress {
-    pub fn new(initial_stage: impl Into<String>) -> Arc<Self> {
+    pub fn new(initial_label: impl Into<String>) -> Arc<Self> {
+        let mut st = LoadState::default();
+        st.label = initial_label.into();
         Arc::new(Self {
-            completed: AtomicUsize::new(0),
-            total: AtomicUsize::new(0),
             cancelled: AtomicBool::new(false),
-            stage: Mutex::new(initial_stage.into()),
+            state: Mutex::new(st),
         })
     }
 
-    pub fn set_stage(&self, stage: impl Into<String>) {
-        if let Ok(mut g) = self.stage.lock() {
-            *g = stage.into();
+    /// Begin a determinate phase occupying `[weight_start..=weight_end]` of the composite bar.
+    pub fn begin_phase(
+        &self,
+        stage: LoadStage,
+        label: impl Into<String>,
+        total: usize,
+        weight_start: f32,
+        weight_end: f32,
+    ) {
+        if let Ok(mut g) = self.state.lock() {
+            g.stage = stage;
+            g.label = label.into();
+            g.detail = None;
+            g.indeterminate = false;
+            g.phase_start = weight_start.clamp(0.0, 1.0);
+            g.phase_end = weight_end.clamp(g.phase_start, 1.0);
+            g.phase_done = 0;
+            g.phase_total = total;
+            if stage != LoadStage::LoadingPipes {
+                g.ranks_done = 0;
+                g.ranks_total = 0;
+                g.current_rank = None;
+            }
         }
     }
 
-    pub fn stage(&self) -> String {
-        self.stage
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+    /// Begin a pipe-loading phase with both rank and sample totals.
+    pub fn begin_pipes_phase(
+        &self,
+        ranks_total: usize,
+        samples_total: usize,
+        weight_start: f32,
+        weight_end: f32,
+    ) {
+        if let Ok(mut g) = self.state.lock() {
+            g.stage = LoadStage::LoadingPipes;
+            g.label = "Loading pipes…".into();
+            g.indeterminate = false;
+            g.phase_start = weight_start.clamp(0.0, 1.0);
+            g.phase_end = weight_end.clamp(g.phase_start, 1.0);
+            g.phase_done = 0;
+            g.phase_total = samples_total;
+            g.ranks_done = 0;
+            g.ranks_total = ranks_total;
+            g.current_rank = None;
+            g.detail = if ranks_total > 0 {
+                Some(format!("0 of {ranks_total} ranks · 0 / {samples_total} samples"))
+            } else {
+                Some(format!("0 / {samples_total} samples"))
+            };
+        }
     }
 
-    pub fn set_total(&self, total: usize) {
-        self.completed.store(0, Ordering::Relaxed);
-        self.total.store(total, Ordering::Release);
+    /// Record completed units inside the current phase, optionally updating completed ranks/label.
+    pub fn advance_units(
+        &self,
+        delta: usize,
+        unit_noun: &str,
+        ranks_done_inc: usize,
+        rank_name: Option<&str>,
+    ) {
+        if let Ok(mut g) = self.state.lock() {
+            g.phase_done = (g.phase_done + delta).min(g.phase_total);
+            if ranks_done_inc > 0 {
+                g.ranks_done = (g.ranks_done + ranks_done_inc).min(g.ranks_total);
+            }
+            if let Some(rn) = rank_name {
+                g.current_rank = Some(rn.to_owned());
+            }
+            g.detail = if g.stage == LoadStage::LoadingPipes && g.ranks_total > 0 {
+                if let Some(ref rn) = g.current_rank {
+                    Some(format!(
+                        "{} of {} ranks · {}",
+                        g.ranks_done.min(g.ranks_total),
+                        g.ranks_total,
+                        rn
+                    ))
+                } else {
+                    Some(format!(
+                        "{} of {} ranks · {} / {} {unit_noun}",
+                        g.ranks_done, g.ranks_total, g.phase_done, g.phase_total
+                    ))
+                }
+            } else if g.phase_total > 0 {
+                Some(format!("{} of {} {unit_noun}", g.phase_done, g.phase_total))
+            } else {
+                None
+            };
+        }
     }
 
-    pub fn inc_completed(&self) {
-        self.completed.fetch_add(1, Ordering::Relaxed);
+    /// Mark the current phase complete at its exact `phase_end` weight.
+    pub fn finish_phase(&self) {
+        if let Ok(mut g) = self.state.lock() {
+            g.phase_done = g.phase_total;
+        }
     }
 
-    pub fn counts(&self) -> (usize, usize) {
-        let total = self.total.load(Ordering::Acquire);
-        let done = self.completed.load(Ordering::Relaxed).min(total);
-        (done, total)
-    }
-
-    /// Returns `Some(0.0..=1.0)` when a determinate total is known, or `None` for indeterminate phases.
-    pub fn fraction(&self) -> Option<f32> {
-        let (done, total) = self.counts();
-        if total == 0 {
+    /// Read one consistent, atomic snapshot of all loading state for UI rendering.
+    pub fn snapshot(&self) -> LoadSnapshot {
+        let g = match self.state.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let fraction = if g.indeterminate {
             None
         } else {
-            Some((done as f32 / total as f32).clamp(0.0, 1.0))
+            let local = if g.phase_total == 0 {
+                1.0
+            } else {
+                (g.phase_done as f32 / g.phase_total as f32).clamp(0.0, 1.0)
+            };
+            Some((g.phase_start + (g.phase_end - g.phase_start) * local).clamp(0.0, 1.0))
+        };
+        LoadSnapshot {
+            stage: g.stage,
+            label: g.label.clone(),
+            detail: g.detail.clone(),
+            fraction,
+            cancelling: g.cancelling || self.cancelled.load(Ordering::Acquire),
         }
     }
 
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+        if let Ok(mut g) = self.state.lock() {
+            g.cancelling = true;
+        }
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -530,9 +675,13 @@ impl SampleBank {
 
         let mut seen_pipes = std::collections::HashSet::new();
         let mut pipe_plans: Vec<PipePlan> = Vec::new();
-        let mut jobs: Vec<(&SampleRef, bool)> = Vec::new();
+        let mut jobs: Vec<(&SampleRef, bool, usize)> = Vec::new();
+        let mut rank_names: Vec<String> = Vec::new();
+        let mut rank_job_totals: Vec<usize> = Vec::new();
 
         for rank in &organ.ranks {
+            let r_slot = rank_names.len();
+            let mut r_jobs = 0usize;
             for pipe in &rank.pipes {
                 let Some(phys) = organ.resolve_physical_pipe(pipe.id) else {
                     continue;
@@ -548,12 +697,14 @@ impl SampleBank {
                     let mut attack_jobs = Vec::with_capacity(phys.attacks.len());
                     for sref in &phys.attacks {
                         attack_jobs.push(jobs.len());
-                        jobs.push((sref, false));
+                        jobs.push((sref, false, r_slot));
+                        r_jobs += 1;
                     }
                     let mut release_jobs = Vec::with_capacity(phys.releases.len());
                     for sref in &phys.releases {
                         release_jobs.push(jobs.len());
-                        jobs.push((sref, true));
+                        jobs.push((sref, true, r_slot));
+                        r_jobs += 1;
                     }
                     layers.push(LayerPlan {
                         layer_index: 0,
@@ -570,12 +721,14 @@ impl SampleBank {
                     let mut attack_jobs = Vec::with_capacity(extra.attacks.len());
                     for sref in &extra.attacks {
                         attack_jobs.push(jobs.len());
-                        jobs.push((sref, false));
+                        jobs.push((sref, false, r_slot));
+                        r_jobs += 1;
                     }
                     let mut release_jobs = Vec::with_capacity(extra.releases.len());
                     for sref in &extra.releases {
                         release_jobs.push(jobs.len());
-                        jobs.push((sref, true));
+                        jobs.push((sref, true, r_slot));
+                        r_jobs += 1;
                     }
                     layers.push(LayerPlan {
                         layer_index: extra.layer_index.min(7),
@@ -590,6 +743,10 @@ impl SampleBank {
                     layers,
                 });
             }
+            if r_jobs > 0 {
+                rank_names.push(rank.name.clone());
+                rank_job_totals.push(r_jobs);
+            }
         }
 
         if jobs.is_empty() {
@@ -599,11 +756,11 @@ impl SampleBank {
             if p.is_cancelled() {
                 return Err(SampleBankError::Cancelled);
             }
-            p.set_total(jobs.len());
-            p.set_stage("Loading pipes…");
+            p.begin_pipes_phase(rank_names.len(), jobs.len(), 0.04, 0.84);
         }
 
-        // 2. Decode all samples in parallel across worker threads (zero external deps).
+        // 2. Decode all samples in parallel across worker threads, short-circuiting immediately
+        //    on cancellation OR first decode error.
         let base_id = self.samples.len() as u32;
         let policy = self.policy;
         let num_threads = std::thread::available_parallelism()
@@ -614,26 +771,57 @@ impl SampleBank {
 
         let mut results: Vec<Option<Result<LoadedSample, SampleBankError>>> =
             (0..jobs.len()).map(|_| None).collect();
+        let rank_remaining: Vec<AtomicUsize> =
+            rank_job_totals.iter().map(|&n| AtomicUsize::new(n)).collect();
+        let abort_on_err = AtomicBool::new(false);
 
         std::thread::scope(|scope| {
             let chunk_size = jobs.len().div_ceil(num_threads);
             let mut handles = Vec::with_capacity(num_threads);
+            let rank_names_ref = &rank_names;
+            let rank_rem_ref = &rank_remaining;
+            let abort_ref = &abort_on_err;
             for (t_idx, res_chunk) in results.chunks_mut(chunk_size).enumerate() {
                 let start = t_idx * chunk_size;
                 let jobs_slice = &jobs[start..start + res_chunk.len()];
                 handles.push(scope.spawn(move || {
-                    for (local_i, &(sref, is_release)) in jobs_slice.iter().enumerate() {
-                        if let Some(p) = progress
-                            && p.is_cancelled()
+                    let mut batch_units = 0usize;
+                    let mut batch_ranks = 0usize;
+                    let mut last_rank: Option<usize> = None;
+                    for (local_i, &(sref, is_release, r_slot)) in jobs_slice.iter().enumerate() {
+                        if abort_ref.load(Ordering::Acquire)
+                            || progress.is_some_and(|p| p.is_cancelled())
                         {
                             res_chunk[local_i] = Some(Err(SampleBankError::Cancelled));
                             return;
                         }
                         let id = SampleId(base_id + (start + local_i) as u32);
-                        res_chunk[local_i] = Some(decode_sample_ref(id, sref, is_release, policy));
-                        if let Some(p) = progress {
-                            p.inc_completed();
+                        let decoded = decode_sample_ref(id, sref, is_release, policy);
+                        if decoded.is_err() {
+                            abort_ref.store(true, Ordering::Release);
+                            res_chunk[local_i] = Some(decoded);
+                            return;
                         }
+                        res_chunk[local_i] = Some(decoded);
+                        batch_units += 1;
+                        last_rank = Some(r_slot);
+                        if rank_rem_ref[r_slot].fetch_sub(1, Ordering::AcqRel) == 1 {
+                            batch_ranks += 1;
+                        }
+                        if (batch_units >= 16 || batch_ranks > 0)
+                            && let Some(p) = progress
+                        {
+                            let rname = last_rank.and_then(|i| rank_names_ref.get(i).map(|s| s.as_str()));
+                            p.advance_units(batch_units, "samples", batch_ranks, rname);
+                            batch_units = 0;
+                            batch_ranks = 0;
+                        }
+                    }
+                    if (batch_units > 0 || batch_ranks > 0)
+                        && let Some(p) = progress
+                    {
+                        let rname = last_rank.and_then(|i| rank_names_ref.get(i).map(|s| s.as_str()));
+                        p.advance_units(batch_units, "samples", batch_ranks, rname);
                     }
                 }));
             }
@@ -648,16 +836,39 @@ impl SampleBank {
             return Err(SampleBankError::Cancelled);
         }
 
+        // Surface real decode error ahead of secondary Cancelled slots from peer threads.
+        let mut first_real_err: Option<SampleBankError> = None;
+        let mut decoded_samples = Vec::with_capacity(jobs.len());
+        for res in results {
+            match res {
+                Some(Ok(sample)) => decoded_samples.push(sample),
+                Some(Err(SampleBankError::Cancelled)) | None => {}
+                Some(Err(e)) => {
+                    if first_real_err.is_none() {
+                        first_real_err = Some(e);
+                    }
+                }
+            }
+        }
+        if let Some(e) = first_real_err {
+            return Err(e);
+        }
+        if decoded_samples.len() != jobs.len() {
+            return Err(SampleBankError::Cancelled);
+        }
+
         // 3. Commit decoded samples in deterministic order.
         let mut job_ids = Vec::with_capacity(jobs.len());
-        for res in results {
-            let sample = res.ok_or(SampleBankError::Cancelled)??;
+        for sample in decoded_samples {
             let id = sample.id;
             self.total_resident_bytes += sample.samples.len() * size_of::<f32>();
             self.total_full_equivalent_bytes +=
                 sample.total_frames * sample.channels as usize * size_of::<f32>();
             self.samples.push(Arc::new(sample));
             job_ids.push(id);
+        }
+        if let Some(p) = progress {
+            p.finish_phase();
         }
 
         let count = pipe_plans.len();

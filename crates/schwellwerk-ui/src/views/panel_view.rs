@@ -141,6 +141,8 @@ pub fn console_mode_strip(s: &AppState, k: &Kit) -> Option<El> {
                 .on_press(move |s: &mut AppState| {
                     s.console_mode_controls = false;
                     s.active_panel_index = idx;
+                    s.panel_zoom = 1.0;
+                    s.panel_pan = [0.0, 0.0];
                 })
                 .child(
                     text(panel.name.clone())
@@ -189,21 +191,54 @@ pub fn console_mode_strip(s: &AppState, k: &Kit) -> Option<El> {
             ),
     );
 
+    let zoom_controls = (!s.console_mode_controls).then(|| {
+        let zoomed = s.panel_zoom > 1.02;
+        row()
+            .gap(4.0)
+            .center_y()
+            .children(zoomed.then(|| {
+                row()
+                    .key("panel-zoom-fit")
+                    .h(24.0)
+                    .px(8.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(k.c.surface_base)
+                    .hover_fill(k.c.hover)
+                    .role("button")
+                    .focusable(true)
+                    .help("Reset zoom to fit window")
+                    .on_press(|s: &mut AppState| {
+                        s.panel_zoom = 1.0;
+                        s.panel_pan = [0.0, 0.0];
+                    })
+                    .child(
+                        text(format!("{}% · Fit", (s.panel_zoom * 100.0).round() as u32))
+                            .font(k.ty.text_xsmall_medium)
+                            .color(k.c.text_muted),
+                    )
+            }))
+    });
+
     Some(
         row()
             .key("console-mode-strip")
             .w_full()
             .h(38.0)
             .px(14.0)
+            .gap(12.0)
             .center_y()
-            .justify_center()
-            .fill(if s.console_mode_controls {
-                k.c.bg_deep
-            } else {
-                Color::srgb(0x121214)
-            })
+            .fill(k.c.bg_deep)
             .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
-            .child(pills),
+            .child(el().grow(1.0))
+            .child(pills)
+            .child(
+                row()
+                    .grow(1.0)
+                    .justify_end()
+                    .center_y()
+                    .children(zoom_controls),
+            ),
     )
 }
 
@@ -220,11 +255,21 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
     let area_key = "console-artwork-viewport";
     let space = cx.layout_size(area_key).unwrap_or([panel.width, panel.height]);
-    let scale = fit_scale(space, panel);
+    let base_scale = fit_scale(space, panel);
+    let zoom = s.panel_zoom.clamp(1.0, 3.0);
+    let scale = base_scale * zoom;
     let cw = (panel.width * scale).max(1.0);
     let ch = (panel.height * scale).max(1.0);
     let scale_bits = scale.to_bits();
     let pix_ver = s.panel_pixels_version;
+
+    // Clamp pan so the console artwork never drifts offscreen.
+    let max_pan_x = ((cw - space[0]) * 0.5).max(0.0);
+    let max_pan_y = ((ch - space[1]) * 0.5).max(0.0);
+    let pan_x = s.panel_pan[0].clamp(-max_pan_x, max_pan_x);
+    let pan_y = s.panel_pan[1].clamp(-max_pan_y, max_pan_y);
+    let origin_x = (space[0] - cw) * 0.5 + pan_x;
+    let origin_y = (space[1] - ch) * 0.5 + pan_y;
 
     // 1. Background layers (memoized together)
     let bg_el = memo(
@@ -276,6 +321,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                     .pixels(px);
                 if let Some(lbl) = &ctrl.overlay_text {
                     let fs = (h * 0.38).clamp(8.0, 14.0);
+                    let txt_col = ctrl
+                        .overlay_color
+                        .map(|[r, g, b]| Color::srgb_u8(r, g, b))
+                        .unwrap_or_else(|| Color::srgb(0x141414));
                     base.child(
                         col()
                             .w_full()
@@ -284,7 +333,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                             .child(
                                 text(lbl.clone())
                                     .font(rune::TextStyle::new(fs, 600.0))
-                                    .color(Color::srgb(0x141414)),
+                                    .color(txt_col),
                             ),
                     )
                 } else {
@@ -322,10 +371,17 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                             }
                             other => s.activate_panel_control(&other),
                         }
+                    } else if s.panel_zoom > 1.02 {
+                        s.active_panel_pan_drag = Some(([d.x, d.y], s.panel_pan));
                     }
                 }
                 Phase::Move => {
-                    if let Some((eid, start_y, start_val)) = s.active_panel_drag_enclosure {
+                    if let Some((start_pt, start_pan)) = s.active_panel_pan_drag {
+                        s.panel_pan = [
+                            (start_pan[0] + (d.x - start_pt[0])).clamp(-max_pan_x, max_pan_x),
+                            (start_pan[1] + (d.y - start_pt[1])).clamp(-max_pan_y, max_pan_y),
+                        ];
+                    } else if let Some((eid, start_y, start_val)) = s.active_panel_drag_enclosure {
                         let delta = (start_y - d.y) / (90.0 * scale.max(0.4));
                         s.set_enclosure(eid, (start_val + delta).clamp(0.0, 1.0));
                     } else if let Some(prev_key) = s.active_panel_drag_key {
@@ -355,6 +411,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                         s.panel_note_up(m, n);
                     }
                     s.active_panel_drag_enclosure = None;
+                    s.active_panel_pan_drag = None;
                 }
             }
         })
@@ -377,6 +434,19 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                     }
                     PanelControlTarget::Tremulant(id) => {
                         s.start_control_midi_learn(MidiControlAction::ToggleTremulant(id), label);
+                    }
+                    PanelControlTarget::Combination(cid) => {
+                        if let Some(idx) = s
+                            .organ
+                            .as_ref()
+                            .and_then(|o| o.combinations.iter().position(|c| c.id == cid))
+                            && idx < 10
+                        {
+                            s.start_control_midi_learn(
+                                MidiControlAction::GeneralPiston(idx as u8),
+                                label,
+                            );
+                        }
                     }
                     PanelControlTarget::GeneralCancel => {
                         s.start_control_midi_learn(MidiControlAction::GeneralCancel, label);
@@ -418,18 +488,31 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 s.set_enclosure(eid, (cur + step).clamp(0.0, 1.0));
                 return true;
             }
-            false
+            // Wheel outside swell pedals zooms dense organ consoles smoothly (1.0× .. 3.0×).
+            let factor = if wheel.dy < 0.0 { 1.12 } else { 1.0 / 1.12 };
+            let next = (s.panel_zoom * factor).clamp(1.0, 3.0);
+            s.panel_zoom = if next < 1.03 { 1.0 } else { next };
+            if s.panel_zoom <= 1.0 {
+                s.panel_pan = [0.0, 0.0];
+            }
+            true
         });
 
-    let viewport = col()
+    let matte = if cx.system_dark() {
+        Color::srgb(0x0E0E10)
+    } else {
+        k.c.bg_base
+    };
+
+    let viewport = el()
         .key(area_key)
         .w_full()
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
-        .center()
-        .fill(Color::srgb(0x0E0E10))
-        .child(canvas);
+        .clip_rounded(0.0)
+        .fill(matte)
+        .child(canvas.absolute(origin_x, origin_y));
 
     col()
         .key("console-artwork-root")
@@ -437,7 +520,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .fill(Color::srgb(0x0E0E10))
+        .fill(matte)
         .children(console_mode_strip(s, k))
         .child(viewport)
 }

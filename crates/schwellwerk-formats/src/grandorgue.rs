@@ -830,6 +830,7 @@ fn parse_go_manual_keys(
             image_on: img_on,
             stage_images: Vec::new(),
             overlay_text: None,
+            overlay_color: None,
             z_order: if is_sharp { 2 } else { 1 },
         });
     }
@@ -935,6 +936,7 @@ fn parse_grandorgue_panels(
             overlay_text: get_str(sec, "DispLabelText")
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
+            overlay_color: None,
             z_order: 10,
         })
     };
@@ -966,6 +968,7 @@ fn parse_grandorgue_panels(
             image_on: last,
             stage_images: stages,
             overlay_text: None,
+            overlay_color: None,
             z_order: 10,
         })
     };
@@ -1164,6 +1167,18 @@ fn parse_grandorgue_panels(
                 && let Some(ctrl) = make_enclosure(p_e_sec, eid, enc.name.clone())
             {
                 controls.push(ctrl);
+            }
+        }
+        let n_man = get_u32(psec, "NumberOfManuals", 0);
+        let p_has_ped = get_bool(psec, "HasPedals", false);
+        let m_start = if p_has_ped { 0 } else { 1 };
+        for m_id in m_start..=n_man {
+            if let Some(p_m_sec) = sections.get(&format!("{pkey}manual{m_id:03}")) {
+                let first_midi = organ
+                    .manual(m_id as u16)
+                    .map(|m| m.first_midi_note)
+                    .unwrap_or(36);
+                controls.extend(parse_go_manual_keys(p_m_sec, m_id as u16, first_midi, base_dir));
             }
         }
 

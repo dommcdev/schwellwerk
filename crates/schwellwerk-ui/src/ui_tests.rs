@@ -5,7 +5,7 @@ use crate::state::{AppState, MidiLearnTarget};
 use crate::views;
 use crate::workspace::Tab;
 use rune::{Env, Runtime};
-use schwellwerk_engine::LoadProgress;
+use schwellwerk_engine::{LoadProgress, LoadStage};
 use schwellwerk_formats::import_organ;
 use std::path::{Path, PathBuf};
 
@@ -79,6 +79,34 @@ fn no_organ_toolbar_hides_organ_only_controls() {
     assert!(!has_key("tb-stop-rec"));
     assert!(has_key("toolbar-audio-btn"));
     assert!(has_key("toolbar-kbd-btn"));
+}
+
+#[test]
+fn load_progress_composite_is_monotonic_and_never_stalls_at_100() {
+    let p = LoadProgress::new("Reading organ…");
+    let s0 = p.snapshot();
+    assert!(s0.fraction.is_none());
+
+    p.begin_pipes_phase(44, 1000, 0.04, 0.84);
+    p.advance_units(500, "samples", 22, Some("SW Principal 8'"));
+    let s1 = p.snapshot();
+    assert!((s1.fraction.unwrap() - 0.44).abs() < 0.01);
+    assert!(s1.detail.as_deref().unwrap().contains("22 of 44 ranks"));
+
+    p.finish_phase();
+    let s2 = p.snapshot();
+    assert!((s2.fraction.unwrap() - 0.84).abs() < 0.01, "pipes finish at 84%, not 100%");
+
+    p.begin_phase(LoadStage::PreparingConsole, "Preparing console…", 40, 0.84, 0.96);
+    p.advance_units(20, "images", 0, None);
+    let s3 = p.snapshot();
+    assert!(s3.fraction.unwrap() > s2.fraction.unwrap() && s3.fraction.unwrap() < 0.96);
+    assert_eq!(s3.detail.as_deref(), Some("20 of 40 images"));
+
+    p.cancel();
+    let s4 = p.snapshot();
+    assert!(s4.cancelling);
+    assert!((s4.fraction.unwrap() - s3.fraction.unwrap()).abs() < 0.001);
 }
 
 fn attach_organ_for_preview(s: &mut AppState, path: &Path) -> bool {
@@ -184,7 +212,7 @@ fn render_visual_audit_screenshots() {
     s2.menu_open = Some("audio");
     snap("02_library_audio_popover.png", s2, true, None);
 
-    // 3. Loading progress card (determinate 62%)
+    // 3. Loading progress card (atomic composite progress with rank + sample units)
     let mut s3 = clean_state();
     s3.config.library = vec![OrganLibraryEntry {
         name: "Friesach".into(),
@@ -193,11 +221,9 @@ fn render_visual_audit_screenshots() {
         last_used_epoch: 0,
         favorite: true,
     }];
-    let prog = LoadProgress::new("Loading pipes…");
-    prog.set_total(1000);
-    for _ in 0..620 {
-        prog.inc_completed();
-    }
+    let prog = LoadProgress::new("Reading organ…");
+    prog.begin_pipes_phase(44, 12728, 0.04, 0.84);
+    prog.advance_units(9200, "samples", 31, Some("SW Principal 8'"));
     s3.loading_organ_name = Some("Friesach".into());
     s3.loading_progress = Some(prog);
     snap("03_loading_progress.png", s3, true, None);
@@ -279,4 +305,18 @@ fn render_visual_audit_screenshots() {
 
     // 12. Light mode first launch
     snap("12_first_launch_light.png", clean_state(), false, None);
+
+    // 13. Diagnostics with plain-language health summary
+    let mut s13 = clean_state();
+    if attach_organ_for_preview(&mut s13, friesach) {
+        s13.ws = crate::workspace::Workspace::new(Tab::Diagnostics);
+        snap("13_diagnostics.png", s13, true, None);
+    }
+
+    // 14. Light mode photorealistic Friesach console
+    let mut s14 = clean_state();
+    if attach_organ_for_preview(&mut s14, friesach) {
+        s14.ws = crate::workspace::Workspace::new(Tab::Console);
+        snap("14_console_friesach_light.png", s14, false, None);
+    }
 }
