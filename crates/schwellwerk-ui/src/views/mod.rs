@@ -34,6 +34,7 @@ pub fn open_organ_dialog(s: &AppState, tx: &mut Tx) {
             "Organ_Hauptwerk_xml",
             "CustomOrgan_Hauptwerk_xml",
             "organ",
+            "orgue",
             "xml",
         ],
     );
@@ -117,7 +118,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| {
                         let l = e.to_ascii_lowercase();
-                        l == "xml" || l == "organ" || l.contains("hauptwerk")
+                        l == "xml" || l == "organ" || l == "orgue" || l.contains("hauptwerk")
                     })
             }) {
                 s.start_load_organ(p.clone());

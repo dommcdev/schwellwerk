@@ -412,6 +412,7 @@ fn collect_hw_xmls(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
             if lower == "organ_hauptwerk_xml"
                 || lower == "customorgan_hauptwerk_xml"
                 || lower == "organ"
+                || lower == "orgue"
             {
                 out.push(p);
             }

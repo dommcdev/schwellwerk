@@ -390,7 +390,7 @@ pub fn read_wav_frame_range(
     Ok(decoded / ch)
 }
 
-/// Read a WAV (or lossless FLAC) header plus a prefix range computed from the parsed
+/// Read a WAV (or lossless FLAC / WavPack) header plus a prefix range computed from the parsed
 /// header, in a single `File::open` (halves filesystem syscalls during parallel organ loading).
 pub fn read_wav_header_and_prefix_with<F>(
     path: impl AsRef<Path>,
@@ -400,8 +400,12 @@ where
     F: FnOnce(&WavHeader) -> (usize, usize),
 {
     let path = path.as_ref();
-    if is_flac_path(path) {
-        let full = read_flac(path)?;
+    if is_flac_path(path) || is_wavpack_path(path) {
+        let full = if is_wavpack_path(path) {
+            read_wavpack(path)?
+        } else {
+            read_flac(path)?
+        };
         let num_frames = full.num_frames();
         let hdr = WavHeader {
             audio_format: 3,
@@ -443,12 +447,15 @@ pub fn read_wav_prefix(
     read_wav_header_and_prefix_with(path, |_| (start_frame, max_frames))
 }
 
-/// Read an entire WAV (or lossless FLAC) file from disk, validating all chunk boundaries
+/// Read an entire WAV (or lossless FLAC / WavPack) file from disk, validating all chunk boundaries
 /// and extracting `fmt `, `data`, `smpl`, and `cue ` metadata.
 pub fn read_wav(path: impl AsRef<Path>) -> Result<WavSample, WavError> {
     let path = path.as_ref();
     if is_flac_path(path) {
         return read_flac(path);
+    }
+    if is_wavpack_path(path) {
+        return read_wavpack(path);
     }
     let mut file = File::open(path)?;
     let mut bytes = Vec::new();
@@ -461,6 +468,99 @@ fn is_flac_path(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("flac"))
+}
+
+#[inline]
+fn is_wavpack_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("wv"))
+}
+
+/// Scan raw RIFF chunks (`smpl`, `cue `) embedded inside WavPack wrapper metadata sub-blocks
+/// (`ID_RIFF_HEADER = 0x21`, `ID_RIFF_TRAILER = 0x22`).
+fn scan_riff_wrapper_metadata(
+    data: &[u8],
+    midi_unity_note: &mut Option<u8>,
+    midi_pitch_fraction_cents: &mut Option<f64>,
+    loops: &mut Vec<LoopRegion>,
+    cue_points: &mut Vec<u64>,
+) {
+    let mut pos = if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WAVE" {
+        12usize
+    } else {
+        0usize
+    };
+    while pos + 8 <= data.len() {
+        let id = &data[pos..pos + 4];
+        let size = read_u32_le(&data[pos + 4..pos + 8]) as usize;
+        let p0 = pos + 8;
+        let p1 = p0.saturating_add(size).min(data.len());
+        match id {
+            b"smpl" => parse_smpl_chunk(&data[p0..p1], midi_unity_note, midi_pitch_fraction_cents, loops),
+            b"cue " => parse_cue_chunk(&data[p0..p1], cue_points),
+            _ => {}
+        }
+        pos = p1.saturating_add(size & 1);
+        if p1 == data.len() {
+            break;
+        }
+    }
+}
+
+/// Decode a lossless WavPack (`.wv`) sample file (16/24/32-bit int or 32-bit float,
+/// mono or stereo) into `WavSample`, preserving embedded RIFF `smpl` loops and `cue ` markers.
+pub fn read_wavpack(path: impl AsRef<Path>) -> Result<WavSample, WavError> {
+    let bytes = std::fs::read(path.as_ref())?;
+    let decoded = wavicle::decode_stream(&bytes)
+        .map_err(|e| WavError::Io(std::io::Error::other(format!("WavPack decode: {e}"))))?;
+
+    let channels = decoded.channels as u16;
+    let sample_rate = decoded.sample_rate;
+    let bits = decoded.bits_per_sample as u16;
+
+    let mut samples = Vec::with_capacity(decoded.samples.len());
+    if decoded.is_float {
+        for s in decoded.samples {
+            samples.push(f32::from_bits(s as u32));
+        }
+    } else {
+        let scale = 1.0_f32 / (1u64 << (bits.saturating_sub(1).max(1))) as f32;
+        for s in decoded.samples {
+            samples.push((s as f32) * scale);
+        }
+    }
+
+    // Extract preserved RIFF `smpl` and `cue ` chunks from WavPack RIFF wrapper sub-blocks.
+    let mut midi_unity_note = None;
+    let mut midi_pitch_fraction_cents = None;
+    let mut loops = Vec::new();
+    let mut cue_points = Vec::new();
+    for blk in wavicle::Blocks::new(&bytes).flatten() {
+        for sub in wavicle::metadata::SubBlocks::new(blk.metadata).flatten() {
+            // WavPack spec: 0x21 = ID_RIFF_HEADER, 0x22 = ID_RIFF_TRAILER
+            if sub.id == 0x21 || sub.id == 0x22 {
+                scan_riff_wrapper_metadata(
+                    sub.data,
+                    &mut midi_unity_note,
+                    &mut midi_pitch_fraction_cents,
+                    &mut loops,
+                    &mut cue_points,
+                );
+            }
+        }
+    }
+
+    Ok(WavSample {
+        sample_rate,
+        channels,
+        bits_per_sample: bits,
+        samples,
+        midi_unity_note,
+        midi_pitch_fraction_cents,
+        loops,
+        cue_points,
+    })
 }
 
 /// Decode a lossless FLAC sample file (16-bit or 24-bit mono/stereo) into `WavSample`.

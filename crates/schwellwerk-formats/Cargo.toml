@@ -10,3 +10,5 @@ serde.workspace = true
 thiserror.workspace = true
 quick-xml.workspace = true
 claxon = "0.4"
+wavicle = "0.2"
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }

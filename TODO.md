@@ -29,8 +29,10 @@ Read [PLAN.md](PLAN.md) and [REFERENCES.md](REFERENCES.md) before starting a tas
   - Spectral analysis caught a critical acoustic bug in `SwellBoxProcessor`: the parallel `wall` + `slit` sum created a 250 Hz phase-cancellation notch (`22.57 dB` at 4% vs `17.42 dB` at 0%) and attenuated bass MORE than treble at partial openings (`60–250 Hz: +9.06 dB` vs `4–10 kHz: +3.42 dB`).
   - Replaced with a minimum-phase series Dal Moro/Braasch shutter chain + clean DRR split (`crates/schwellwerk-dsp/src/enclosure.rs`), verified with a new `swell_box_is_monotonic_in_frequency_and_position` test, `bench-swell`, and re-render on Friesach (`60–250 Hz: +4.03 dB` -> `4–10 kHz: +11.61 dB`, `39.2× RT`, `0.9844` mean release NCC, saved to `~/Downloads/friesach-comparison/04_schwellwerk_swell_reed_trem.wav`).
 
-- [ ] **F · WavPack (`.wv`) and `.orgue` package support.**
-  - Add native WavPack decoding and zip-backed `.orgue` archive reading in `schwellwerk-formats` so compressed GrandOrgue sample sets load directly.
+- [x] **F · WavPack (`.wv`) and `.orgue` package support.**
+  - Added pure-Rust lossless WavPack v5 decoding (`wavicle`) in `crates/schwellwerk-formats/src/wav.rs` (`read_wavpack`) supporting 16/24/32-bit int and 32-bit float mono/stereo while extracting embedded RIFF `smpl` loops and `cue ` release markers from WavPack RIFF wrapper sub-blocks (`0x21`/`0x22`).
+  - Added content-addressed `.orgue` ZIP archive package extraction & `organindex.ini` resolution (`crates/schwellwerk-formats/src/orgue.rs`), wired into `import_organ` and the UI Library scanner/file picker.
+  - Verified with `imports_orgue_zip_package_with_wavpack_pipe_sample` round-trip test, zero-warning workspace test suite, and `schwellwerk-ui` check.
 
 ## Phase 3 · Breaking the wet-sample ceiling
 
